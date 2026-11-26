@@ -4,6 +4,7 @@
 
 ## 由 agent 代为部署（用户不在终端里时）
 
+0. 新设备先按仓库里的 `INSTALL.md` 检查工具（`./install.sh --check`）；缺的先问用户是否安装，登录和 API key 由用户本人完成。
 1. 探测环境：`agent-bridge setup --detect`。输出里有本机找到的 agent、路径、Codex 可选模型和推理强度、pandoc 路径。
 2. 用一次提问把下面几项问清楚（给出探测到的默认值）：
    - **数据目录**：存放 agent 之间的全部通信记录（请求、回复、附件副本）。必须问，不能替用户选；首次部署不传 `--data-dir` 会报 `data_dir_required`。告诉用户：默认 `~/.agent-bridge` 以点开头，在 Finder 里是隐藏的；想方便查看可以放在 `~/Documents/agent-bridge-data` 这类位置

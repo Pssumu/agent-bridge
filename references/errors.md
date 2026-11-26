@@ -14,7 +14,7 @@
 | `session_mismatch` | 续接得到的会话 ID 和记录不一致，结果不可信 |
 | `exit_code` | 执行方非 0 退出，常见：未登录、模型名错误、网络 |
 | `not_completed` | 没收到本轮结束事件 |
-| `missing_output` / `bad_json` / `schema_invalid` | 回复缺失或不符合格式 |
+| `missing_output` / `bad_json` / `schema_invalid` | 回复缺失或不符合格式。DeepSeek 偶尔会漏转义双引号；`reply.invalid.json` 里有原文，可以读给用户，但不算正式结果 |
 
 ## 退出码 2（未派发）
 
@@ -27,6 +27,7 @@
 | `project_missing` / `request_unreadable` / `request_empty` | 修正参数 |
 | `attachment_missing` / `attachment_unreadable` / `pandoc_missing` | 见 `attachments.md` |
 | `busy` | 同一个 run 正在跑另一轮，等它结束 |
+| `unsupported_task` / `unknown_task` | 这个执行方不支持该任务类型（如 Codex 不支持 implement） |
 | `run_not_found` / `bad_run_id` | 用 `list` 或 `find` 找正确的 run_id |
 
 退出码 3 见 `sessions.md`；退出码 130 表示运行中被中断（已发 final，status 为 interrupted）。

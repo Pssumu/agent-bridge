@@ -45,5 +45,7 @@ scripts/agent_bridge/
 
 - 只支持 macOS / Linux（`fcntl` 文件锁）。
 - 只读沙箱只限制写，不限制读。
+- OpenCode（DeepSeek）没有系统级沙箱：只读靠 OpenCode 的工具权限（默认拒绝 + 只放开读取类工具）。
+- OpenCode 不强制 JSON schema：模型偶尔输出不合法 JSON，会被记为 bad_json。
 - pdf 不转换。
 - `${CLAUDE_SESSION_ID}` 不稳定或不可用时，靠对话里记下的 run_id 和 `recent_runs` 检查兜底。

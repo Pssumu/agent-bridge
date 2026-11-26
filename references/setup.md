@@ -8,7 +8,7 @@
 2. 用一次提问把下面几项问清楚（给出探测到的默认值）：
    - **数据目录**：存放 agent 之间的全部通信记录（请求、回复、附件副本）。必须问，不能替用户选；首次部署不传 `--data-dir` 会报 `data_dir_required`。告诉用户：默认 `~/.agent-bridge` 以点开头，在 Finder 里是隐藏的；想方便查看可以放在 `~/Documents/agent-bridge-data` 这类位置
    - 主窗口 agent（例如 claude）
-   - 执行方 agent（目前只支持 codex）
+   - 执行方 agent：`codex`，或 `deepseek`（经 OpenCode，自动用 opencode adapter）。`setup --detect` 的 `worker_aliases` 列出这类别名
    - 每个执行方的默认模型和推理强度
    - 每个执行方的分工说明（用户自己写，可留空；不要替用户编）
    - 附件副本清理方式：`manual`（用户要求时才清理）或 `auto`（再问保留几天）
@@ -22,7 +22,9 @@ agent-bridge setup --non-interactive [--force] \
   --cleanup manual|auto [--keep-days 30] --timeout-minutes 20
 ```
 
-可选：`--bin codex=<路径>`（探测不到时）、`--pandoc <路径>`、`--recent-hours 12`（同项目最近有别的对话时先问用户；0 关闭）。
+多个执行方：`--workers codex,deepseek --model deepseek=deepseek/deepseek-v4-pro --effort deepseek=high`（DeepSeek 推理强度为 low / high / max）。
+
+可选：`--bin codex=<路径>`（探测不到时）、`--adapter <名字>=<adapter>`（自定义名字）、`--pandoc <路径>`、`--recent-hours 12`（同项目最近有别的对话时先问用户；0 关闭）。
 
 4. 跑 `agent-bridge doctor`，把结果告诉用户，**写明数据目录的完整路径**和怎么打开（`open <数据目录>`）。
 

@@ -18,6 +18,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "scripts", "agent-bridge")
 FAKE = os.path.join(ROOT, "tests", "fake_codex.py")
+FAKE_OC = os.path.join(ROOT, "tests", "fake_opencode.py")
 PANDOC = shutil.which("pandoc") or os.path.expanduser("~/.local/bin/pandoc")
 
 
@@ -99,6 +100,28 @@ class Bridge(unittest.TestCase):
         self.assertLess(argv.index("-C"), argv.index("resume"))
         self.assertEqual(argv[-2], sid)
         rc, ev = self.run_cli("find", "--host-session", "s1")
+        self.assertEqual(ev[0]["run_id"], run_id)
+
+    def test_success_receipt_has_no_error_fields(self):
+        rc, ev = self.send()
+        self.assertNotIn("error", ev[-1])
+        self.assertNotIn("evidence", ev[-1])
+
+    def test_legacy_binding_still_blocks_and_migrates(self):
+        rc, ev = self.send()
+        run_id = ev[-1]["run_id"]
+        path = os.path.join(self.data, "sessions.json")
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        data["bindings"] = {"claude:s1": {"run_id": run_id, "bound": "x"}}  # 0.1.0 的旧格式
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        rc, ev = self.send()
+        self.assertEqual(rc, 3)
+        self.assertEqual(ev[0]["code"], "binding_exists")
+        self.run_cli("resume", "--run", run_id, "--request-file", self.req, "--host-session", "s1")
+        rc, ev = self.run_cli("find", "--host-session", "s1")
+        self.assertEqual(len(ev[0]["runs"]), 1)
         self.assertEqual(ev[0]["run_id"], run_id)
 
     def test_bound_session_needs_user(self):
@@ -330,6 +353,129 @@ class Bridge(unittest.TestCase):
         self.assertIn("agent-bridge 附件副本", text)
         self.assertIn("第一点", text)
         self.assertIn(copy, self.calls()[0]["stdin"])
+
+
+class DeepSeekViaOpenCode(Bridge):
+    """执行方 deepseek，经 opencode adapter。复用 Bridge 的辅助方法，但只跑这里的测试。"""
+
+    def setUp(self):
+        super().setUp()
+        self.oc_log = os.path.join(self.tmp, "oc.log")
+        self.env["FAKE_OC_LOG"] = self.oc_log
+        os.chmod(FAKE_OC, os.stat(FAKE_OC).st_mode | stat.S_IXUSR)
+        rc, ev = self.run_cli("setup", "--non-interactive", "--force", "--workers", "codex,deepseek",
+                              "--bin", f"codex={FAKE}", "--bin", f"deepseek={FAKE_OC}",
+                              "--model", "deepseek=deepseek/deepseek-v4-pro", "--effort", "deepseek=high",
+                              "--recent-hours", "0")
+        self.assertEqual(rc, 0, ev)
+
+    def oc_calls(self):
+        with open(self.oc_log, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh]
+
+    def ds(self, *extra, mode="ok"):
+        return self.run_cli("send", "--worker", "deepseek", "--project", self.project,
+                            "--request-file", self.req, *extra, env={"FAKE_OC_MODE": mode})
+
+    def test_send_resume_readonly_agent(self):
+        rc, ev = self.ds()
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[-1]["verdict"], "approve")
+        run_id, sid = ev[-1]["run_id"], ev[-1]["native_session_id"]
+        call = self.oc_calls()[0]
+        argv = call["argv"]
+        self.assertEqual(argv[argv.index("--agent") + 1], "bridge-review")
+        self.assertEqual(argv[argv.index("-m") + 1], "deepseek/deepseek-v4-pro")
+        self.assertEqual(argv[argv.index("--variant") + 1], "high")
+        self.assertIn("JSON Schema", call["stdin"])
+        perm = json.loads(call["config"])["agent"]["bridge-review"]["permission"]
+        self.assertEqual(perm["*"], "deny")
+        self.assertNotIn("edit", [k for k, v in perm.items() if v == "allow"])
+        rc, ev = self.run_cli("resume", "--run", run_id, "--request-file", self.req, env={"FAKE_OC_MODE": "ok"})
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[-1]["native_session_id"], sid)
+        argv = self.oc_calls()[1]["argv"]
+        self.assertEqual(argv[argv.index("--session") + 1], sid)
+
+    def test_fenced_json_is_extracted(self):
+        rc, ev = self.ds(mode="fenced")
+        self.assertEqual(rc, 0, ev)
+
+    def test_multiple_fences_pick_valid_json(self):
+        rc, ev = self.ds(mode="two_fences")
+        self.assertEqual(rc, 0, ev)
+
+    def test_prose_reply_fails_validation(self):
+        rc, ev = self.ds(mode="prose")
+        self.assertEqual(rc, 1)
+        self.assertEqual(ev[-1]["error"]["code"], "bad_json")
+
+    def test_not_stopped_is_not_completed(self):
+        rc, ev = self.ds(mode="no_stop")
+        self.assertEqual(rc, 1)
+        self.assertEqual(ev[-1]["error"]["code"], "not_completed")
+
+    def test_implement_task_writes_only_project_and_reports_actual_changes(self):
+        rc, ev = self.ds("--task", "implement")
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[-1]["result"], "done")
+        self.assertEqual(ev[-1]["changes"]["added"], ["hello.txt"])
+        call = self.oc_calls()[-1]
+        argv = call["argv"]
+        self.assertEqual(argv[argv.index("--agent") + 1], "bridge-implement")
+        perm = json.loads(call["config"])["agent"]["bridge-implement"]["permission"]
+        self.assertEqual(perm["external_directory"], "deny")
+        self.assertEqual(perm["bash"], "deny")
+        self.assertEqual(perm["edit"], "allow")
+
+    def test_implement_claim_mismatch_flagged(self):
+        rc, ev = self.ds("--task", "implement", mode="lie")
+        self.assertEqual(rc, 0, ev)
+        with open(ev[-1]["reply_md"], encoding="utf-8") as fh:
+            self.assertIn("与实际不一致", fh.read())
+
+    def test_implement_failure_keeps_changes_and_evidence(self):
+        rc, ev = self.ds("--task", "implement", mode="prose")
+        self.assertEqual(rc, 1, ev)
+        self.assertEqual(ev[-1]["error"]["code"], "bad_json")
+        self.assertIn("evidence", ev[-1])
+        self.assertEqual(ev[-1]["changes"]["added"], ["hello.txt"])
+        self.assertTrue(os.path.exists(os.path.join(ev[-1]["evidence"], "reply.invalid.json")))
+
+    def test_codex_rejects_implement(self):
+        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,
+                              "--request-file", self.req, "--task", "implement")
+        self.assertEqual(rc, 2)
+        self.assertEqual(ev[0]["code"], "unsupported_task")
+
+    def test_same_conversation_two_workers(self):
+        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,
+                              "--request-file", self.req, "--host-session", "S")
+        self.assertEqual(rc, 0, ev)
+        rc, ev = self.run_cli("send", "--worker", "deepseek", "--project", self.project, "--task", "implement",
+                              "--request-file", self.req, "--host-session", "S", env={"FAKE_OC_MODE": "ok"})
+        self.assertEqual(rc, 0, ev)
+        rc, ev = self.run_cli("find", "--host-session", "S")
+        self.assertEqual(sorted((r["worker"], r["task"]) for r in ev[0]["runs"]),
+                         [("codex", "review"), ("deepseek", "implement")])
+        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,
+                              "--request-file", self.req, "--host-session", "S")
+        self.assertEqual(rc, 3)
+
+    def test_session_mismatch(self):
+        rc, ev = self.ds()
+        rc, ev = self.run_cli("resume", "--run", ev[-1]["run_id"], "--request-file", self.req,
+                              env={"FAKE_OC_MODE": "mismatch"})
+        self.assertEqual(ev[-1]["error"]["code"], "session_mismatch")
+
+
+def load_tests(loader, tests, pattern):
+    suite = unittest.TestSuite()
+    suite.addTests(loader.loadTestsFromTestCase(Bridge))
+    for name in loader.getTestCaseNames(DeepSeekViaOpenCode):
+        if name in DeepSeekViaOpenCode.__dict__:
+            suite.addTest(DeepSeekViaOpenCode(name))
+    return suite
 
 
 if __name__ == "__main__":

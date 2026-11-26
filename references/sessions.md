@@ -1,6 +1,6 @@
 # 会话：续接与找回
 
-规则：同一个主窗口对话 ↔ 同一个执行方会话（一个 run）。新对话开新 run。找不回时先问用户，绝不自动新开。
+规则：同一个主窗口对话里，**同一执行方 + 同一任务类型**对应一个 run（一个执行方会话）。同一对话可以同时有“Codex 审核”和“DeepSeek 写入”两个话题。新对话开新 run。找不回时先问用户，绝不自动新开。
 
 ## 选 send 还是 resume
 
@@ -23,6 +23,6 @@
 
 ## 找回
 
-- `agent-bridge find --host-session <会话ID>`：当前对话绑定的 run。
+- `agent-bridge find --host-session <会话ID>`：当前对话绑定的所有 run（每个带 worker 和 task）。
 - `agent-bridge list [--project <dir>]`：最近的 run。
 - 对话被压缩后，以对话里记下的 run_id 为准；也找不到就问用户。

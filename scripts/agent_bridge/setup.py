@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 
 from .adapters import REGISTRY
@@ -16,6 +17,10 @@ from .fsutil import expand
 
 EXTRA_PATHS = ["~/.local/node/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"]
 KNOWN_AGENTS = ["claude", "codex", "opencode"]
+# 执行方名字 → adapter。名字是给用户看的（如 deepseek），adapter 决定怎么调用（deepseek 走 opencode）。
+ADAPTER_ALIASES = {"deepseek": "opencode"}
+# 按名字过滤模型列表（只显示该名字对应提供方的模型）
+MODEL_PREFIX = {"deepseek": "deepseek/"}
 
 
 def _search_path():
@@ -78,6 +83,48 @@ def _codex_models():
     return models, default_model, default_effort
 
 
+def _json_objects_after(text, key):
+    i = text.find(key)
+    j = text.find("{", i)
+    if i < 0 or j < 0:
+        return None
+    depth = 0
+    for k in range(j, len(text)):
+        depth += text[k] == "{"
+        depth -= text[k] == "}"
+        if depth == 0:
+            try:
+                return json.loads(text[j:k + 1])
+            except ValueError:
+                return None
+    return None
+
+
+def _opencode_models(bin_path):
+    models, default_model = [], None
+    try:
+        proc = subprocess.run([bin_path, "models", "--verbose"], capture_output=True, text=True, timeout=60)
+        names = re.findall(r"^([\w.-]+/[\w.:-]+)\s*$", proc.stdout, re.M)
+        for name in dict.fromkeys(names):
+            info = _json_objects_after(proc.stdout, name) or {}
+            models.append({"model": name, "name": info.get("name") or name,
+                           "efforts": list((info.get("variants") or {}).keys())})
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for cfg_name in ("opencode.json", "opencode.jsonc"):
+        path = os.path.expanduser(os.path.join("~/.config/opencode", cfg_name))
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        m = re.search(r'"model"\s*:\s*"([^"]+)"', text)
+        if m:
+            default_model = m.group(1)
+            break
+    return models, default_model, None
+
+
 def detect():
     agents = {}
     for name in KNOWN_AGENTS:
@@ -87,6 +134,8 @@ def detect():
         info = {"bin": path, "adapter_available": name in REGISTRY, "node_bin": node_for(path)}
         if name == "codex":
             info["models"], info["default_model"], info["default_effort"] = _codex_models()
+        elif name == "opencode":
+            info["models"], info["default_model"], info["default_effort"] = _opencode_models(path)
         agents[name] = info
     return {
         "config_path": config_path(),
@@ -96,6 +145,7 @@ def detect():
         "python": sys.version.split()[0],
         "agents": agents,
         "workers_supported_now": sorted(REGISTRY),
+        "worker_aliases": ADAPTER_ALIASES,
     }
 
 
@@ -132,6 +182,7 @@ def run(args):
     interactive = not args.non_interactive
     bins, models, efforts, roles = _kv(args.bin, "--bin"), _kv(args.model, "--model"), \
         _kv(args.effort, "--effort"), _kv(args.role, "--role")
+    adapters = dict(ADAPTER_ALIASES, **_kv(getattr(args, "adapter", None), "--adapter"))
 
     if interactive:
         print("agent-bridge 首次部署（回车采用方括号里的默认值）\n")
@@ -141,7 +192,9 @@ def run(args):
         cfg["data_dir"] = _ask("数据目录", args.data_dir or cfg.get("data_dir"))
         cfg["main_agents"] = [s.strip() for s in _ask(
             "主窗口 agent（逗号分隔）", ",".join(args.main_agents or cfg["main_agents"])).split(",") if s.strip()]
-        print(f"本机探测到的 agent：{', '.join(found['agents']) or '无'}；目前可当执行方的：{', '.join(REGISTRY)}")
+        aliases = "、".join(f"{k}（经 {v}）" for k, v in ADAPTER_ALIASES.items())
+        print(f"本机探测到的 agent：{', '.join(found['agents']) or '无'}；"
+              f"目前可当执行方的：{', '.join(REGISTRY)}，以及 {aliases}")
         workers = [s.strip() for s in _ask(
             "执行方 agent（逗号分隔）", ",".join(args.workers or [w for w in REGISTRY if w in found["agents"]])
         ).split(",") if s.strip()]
@@ -161,18 +214,25 @@ def run(args):
 
     cfg["workers"] = {}
     for name in workers:
-        if name not in REGISTRY:
-            raise BridgeError("unsupported_worker", f"{name} 暂时不能当执行方（第二版再加）", supported=sorted(REGISTRY))
-        info = found["agents"].get(name, {})
+        adapter = adapters.get(name) or (name if name in REGISTRY else None)
+        if adapter not in REGISTRY:
+            raise BridgeError("unsupported_worker", f"{name} 暂时不能当执行方",
+                              supported=sorted(REGISTRY), aliases=ADAPTER_ALIASES)
+        info = dict(found["agents"].get(adapter, {}))
+        prefix = MODEL_PREFIX.get(name)
+        if prefix:
+            info["models"] = [m for m in info.get("models", []) if m["model"].startswith(prefix)]
+            if not (info.get("default_model") or "").startswith(prefix):
+                info["default_model"] = info["models"][0]["model"] if info["models"] else None
         wcfg = {
-            "adapter": name,
+            "adapter": adapter,
             "bin": bins.get(name) or info.get("bin"),
             "model": models.get(name, info.get("default_model")),
             "effort": efforts.get(name, info.get("default_effort")),
             "role_note": roles.get(name, ""),
         }
         if interactive:
-            print(f"\n== {name} ==")
+            print(f"\n== {name}（adapter：{adapter}）==")
             if info.get("models"):
                 print("可选模型：" + "；".join(f"{m['model']}（{'/'.join(filter(None, m['efforts']))}）"
                                           for m in info["models"]))

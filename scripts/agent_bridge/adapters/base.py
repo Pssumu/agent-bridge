@@ -20,6 +20,7 @@ class RoundRequest:
     model: Optional[str] = None
     effort: Optional[str] = None
     native_session_id: Optional[str] = None   # None = 新会话；否则续接
+    task: str = "review"                       # review = 只读；implement = 只能写 project_dir
     on_session_id: Callable[[str], None] = lambda _sid: None
 
 
@@ -36,6 +37,7 @@ class RoundResult:
 class Adapter:
     name = "base"
     tasks = ("review",)
+    enforces_schema = True   # False：执行方不强制 JSON schema，桥接层会把 schema 写进提示
 
     def __init__(self, worker_cfg):
         self.cfg = worker_cfg

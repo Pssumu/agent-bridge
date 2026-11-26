@@ -17,10 +17,47 @@ from .config import skill_file, worker_config
 from .errors import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, BridgeError, NeedsUser
 from .fsutil import atomic_write_text, file_lock, now, now_iso, parse_iso
 from .receipt import emit, render_reply_md
-from .sessions import SessionStore, host_key
+from .sessions import SessionStore, binding_key, host_key
 from .validate import validate
 
-SCHEMA = "schemas/review.schema.json"
+# 任务类型：schema 和开场白模板。新增任务类型在这里登记，并在 adapter.tasks 里声明支持。
+TASKS = {
+    "review": {"schema": "schemas/review.schema.json",
+               "first": "review-preamble.md", "next": "review-followup.md"},
+    "implement": {"schema": "schemas/implement.schema.json",
+                  "first": "implement-preamble.md", "next": "implement-followup.md"},
+}
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
+
+
+def _task_spec(task):
+    spec = TASKS.get(task)
+    if not spec:
+        raise BridgeError("unknown_task", f"不支持的任务类型：{task}", supported=sorted(TASKS))
+    return spec
+
+
+def _snapshot(root):
+    """记录目录里每个文件的大小和修改时间，用于核对执行方实际改了什么（不信任它的自述）。"""
+    snap = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            snap[os.path.relpath(path, root)] = (st.st_size, st.st_mtime_ns)
+    return snap
+
+
+def _diff_snapshots(before, after):
+    return {
+        "added": sorted(set(after) - set(before)),
+        "modified": sorted(k for k in set(after) & set(before) if after[k] != before[k]),
+        "deleted": sorted(set(before) - set(after)),
+    }
 
 
 def _render(template_name, values):
@@ -84,10 +121,17 @@ def send(cfg, data_dir, args):
     if problems:
         raise BridgeError("worker_unavailable", "执行方不可用，请检查配置或重新 setup", problems=problems)
     project = _project_dir(args.project)
+    task = args.task or "review"
+    _task_spec(task)
+    if task not in adapter.tasks:
+        raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {task} 任务", supported=list(adapter.tasks))
+    if task == "implement" and project in (os.path.realpath(os.path.expanduser("~")), "/"):
+        raise BridgeError("bad_argument", "写入任务不能把整个主目录或根目录作为可写目录")
     _timeout_minutes(cfg, args)
     body = _read_request(args.request_file)
     attachments = convert.check_readable(args.attach or [], cfg.get("pandoc_bin"))
     key = host_key(args.host, args.host_session)
+    bkey = binding_key(key, worker, task)
 
     if (cfg.get("cleanup") or {}).get("mode") == "auto":
         keep = (cfg.get("cleanup") or {}).get("keep_days")
@@ -101,8 +145,8 @@ def send(cfg, data_dir, args):
     store = SessionStore(data_dir)
     title = args.title or _title_from(body, "review")
     with store.locked() as sessions:
-        if key and key in sessions["bindings"] and not args.new:
-            bound = sessions["bindings"][key]["run_id"]
+        bound = _bound_run(data_dir, sessions, key, worker, task)
+        if bound and not args.new:
             raise NeedsUser(
                 "binding_exists",
                 "当前对话已经有一个话题；续接请用 resume，确认要新开请问过用户后加 --new",
@@ -110,7 +154,7 @@ def send(cfg, data_dir, args):
             )
         hours = cfg.get("recent_hours") or 0
         if not args.new and hours > 0:
-            recent = _recent_runs(data_dir, project, worker, hours, exclude_key=key)
+            recent = _recent_runs(data_dir, project, worker, task, hours, exclude_key=key)
             if recent:
                 raise NeedsUser(
                     "recent_runs",
@@ -119,7 +163,7 @@ def send(cfg, data_dir, args):
                 )
         meta = {
             "title": title,
-            "task": "review",
+            "task": task,
             "host": args.host,
             "host_session": key,
             "worker": worker,
@@ -133,7 +177,7 @@ def send(cfg, data_dir, args):
             "rounds": [],
         }
         run_id, run_dir, meta = mailbox.create_run(data_dir, title, meta)
-        SessionStore.bind(sessions, key, run_id)
+        SessionStore.bind(sessions, bkey, run_id)
 
     with file_lock(mailbox.run_lock(run_dir), blocking=False):
         return _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachments, args,
@@ -150,6 +194,8 @@ def resume(cfg, data_dir, args):
     problems = adapter.check()
     if problems:
         raise BridgeError("worker_unavailable", "执行方不可用，请检查配置或重新 setup", problems=problems)
+    if meta.get("task", "review") not in adapter.tasks:
+        raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {meta.get('task')} 任务")
     if not os.path.isdir(meta["project_dir"]):
         raise BridgeError("project_missing", f"这个 run 的项目目录不存在了：{meta['project_dir']}")
     if args.project and _project_dir(args.project) != meta["project_dir"]:
@@ -173,7 +219,11 @@ def resume(cfg, data_dir, args):
                     rnd.update(status="interrupted", ended=now_iso())
         if key:
             with SessionStore(data_dir).locked() as sessions:
-                SessionStore.bind(sessions, key, meta["run_id"])
+                SessionStore.bind(sessions, binding_key(key, meta["worker"], meta.get("task", "review")),
+                                  meta["run_id"])
+                legacy = sessions["bindings"].get(key)
+                if legacy and legacy.get("run_id") == meta["run_id"]:
+                    del sessions["bindings"][key]   # 旧键迁移到新键，避免 find 重复列出
             meta["host_session"] = key
         meta["status"] = "accepted"
         mailbox.save_meta(run_dir, meta)
@@ -184,6 +234,9 @@ def resume(cfg, data_dir, args):
 
 
 def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort):
+    task = meta.get("task", "review")
+    spec = _task_spec(task)
+    schema_path = skill_file(spec["schema"])
     n = len(meta["rounds"]) + 1
     rdir = mailbox.round_dir(run_dir, n)
     os.makedirs(rdir, exist_ok=True)
@@ -213,7 +266,13 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
         "cleaned_note": _cleaned_note(meta) if n > 1 else "",
         "round": str(n), "request": body.strip(),
     }
-    prompt = _render("review-preamble.md" if n == 1 else "review-followup.md", values)
+    prompt = _render(spec["first"] if n == 1 else spec["next"], values)
+    if not getattr(adapter, "enforces_schema", True):
+        with open(schema_path, encoding="utf-8") as fh:
+            schema_text = fh.read().strip()
+        prompt += ("\n\n=== 回复格式（必须遵守）===\n最后只输出一个符合下面 JSON Schema 的 JSON 对象，"
+                   "不要输出其他文字、不要用 Markdown 包裹。字符串里出现的双引号必须写成 \\\"（包括代码和反引号里的），"
+                   "换行写成 \\n。输出前自己检查一遍能否被 JSON 解析。\n" + schema_text + "\n")
     atomic_write_text(os.path.join(rdir, "prompt.md"), prompt)
 
     rnd["status"] = "running"
@@ -221,7 +280,7 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     mailbox.save_meta(run_dir, meta)
     timeout_min = _timeout_minutes(cfg, args)
     emit({
-        "event": "accepted", "run_id": meta["run_id"], "round": n, "worker": meta["worker"],
+        "event": "accepted", "run_id": meta["run_id"], "round": n, "worker": meta["worker"], "task": task,
         "model": model, "effort": effort, "run_dir": run_dir,
         "timeout_minutes": timeout_min,
         "warnings": [w for e in new_entries for w in e.get("warnings", [])][:5],
@@ -236,12 +295,13 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
             mailbox.save_meta(run_dir, meta)
 
     request = RoundRequest(
-        prompt=prompt, project_dir=meta["project_dir"], schema_path=skill_file(SCHEMA),
+        prompt=prompt, project_dir=meta["project_dir"], schema_path=schema_path, task=task,
         reply_tmp=reply_tmp, stdout_path=os.path.join(rdir, "stdout.jsonl"),
         stderr_path=os.path.join(rdir, "stderr.log"), timeout_s=int(timeout_min * 60),
         model=model, effort=effort,
         native_session_id=expected, on_session_id=on_session_id,
     )
+    before = _snapshot(meta["project_dir"]) if task == "implement" else None
     try:
         result = adapter.run_round(request)
     except Exception as exc:  # 启动或读输出失败：也要写终态并发 final 回执
@@ -249,14 +309,22 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
         status, error, reply = "failed", {"code": "launch_failed", "message": f"执行方启动或运行出错：{exc}"}, None
     except BaseException as exc:  # 被中断（Ctrl+C / SIGTERM）：写终态后继续退出
         rnd.update(status="interrupted", ended=now_iso())
+        if before is not None:
+            try:
+                rnd["changes"] = _diff_snapshots(before, _snapshot(meta["project_dir"]))
+            except OSError:
+                pass
         meta["status"] = "interrupted"
         mailbox.save_meta(run_dir, meta)
         emit({"event": "final", "run_id": meta["run_id"], "round": n, "status": "interrupted",
               "native_session_id": meta.get("native_session_id"), "evidence": rdir})
         code = exc.code if isinstance(exc, SystemExit) else EXIT_INTERRUPTED
         raise SystemExit(code) from None  # 已发 final，CLI 不再追加错误行
+    changes = _diff_snapshots(before, _snapshot(meta["project_dir"])) if before is not None else None
+    if changes is not None:
+        rnd["changes"] = changes   # 桥接层实测的改动，以此为准
     if result is not None:
-        status, error, reply = _evaluate(result, expected, reply_tmp)
+        status, error, reply = _evaluate(result, expected, reply_tmp, schema_path)
         rnd.update(exit_code=result.exit_code, native_session_id=result.native_session_id)
         if result.diagnostics:
             rnd["diagnostics"] = result.diagnostics[-5:]
@@ -267,20 +335,26 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
         os.replace(reply_tmp, os.path.join(rdir, "reply.json"))
         md_path = os.path.join(rdir, "reply.md")
         atomic_write_text(md_path, render_reply_md(reply, meta, rnd))
-        final.update(verdict=reply["verdict"], summary=reply["summary"][:300],
-                     issues=len(reply["issues"]), questions=len(reply["questions"]), reply_md=md_path)
+        if task == "review":
+            final.update(verdict=reply["verdict"], summary=reply["summary"][:300],
+                         issues=len(reply["issues"]), questions=len(reply["questions"]), reply_md=md_path)
+        else:
+            final.update(result=reply["status"], summary=reply["summary"][:300],
+                         questions=len(reply["questions"]), reply_md=md_path)
     else:
         rnd["error"] = error
         if os.path.exists(reply_tmp):
             os.replace(reply_tmp, os.path.join(rdir, "reply.invalid.json"))
         final.update(error=error, evidence=rdir)
+    if changes is not None:
+        final["changes"] = changes   # 成功或失败都附上：写入任务失败时也要知道改了什么
     meta["status"] = status
     mailbox.save_meta(run_dir, meta)
     emit(final)
     return EXIT_OK if status == "completed" else EXIT_FAILED
 
 
-def _evaluate(result, expected, reply_tmp):
+def _evaluate(result, expected, reply_tmp, schema_path):
     if expected and result.native_session_id and result.native_session_id != expected:
         return "failed", {"code": "session_mismatch", "message": "续接得到的会话 ID 与记录不一致",
                           "expected": expected, "got": result.native_session_id}, None
@@ -303,11 +377,30 @@ def _evaluate(result, expected, reply_tmp):
         return "failed", {"code": "missing_output", "message": "执行方没有写出回复"}, None
     except ValueError as exc:
         return "failed", {"code": "bad_json", "message": f"回复不是合法 JSON：{exc}"}, None
-    with open(skill_file(SCHEMA), encoding="utf-8") as fh:
+    with open(schema_path, encoding="utf-8") as fh:
         errors = validate(reply, json.load(fh))
     if errors:
         return "failed", {"code": "schema_invalid", "message": "回复不符合 schema", "errors": errors[:10]}, None
     return "completed", None, reply
+
+
+def _bound_run(data_dir, sessions, key, worker, task):
+    """当前对话在这个执行方、这个任务类型上绑定的 run。兼容 0.1.0 的旧键（只有会话 ID）。"""
+    if not key:
+        return None
+    bindings = sessions["bindings"]
+    hit = bindings.get(binding_key(key, worker, task))
+    if hit:
+        return hit["run_id"]
+    legacy = bindings.get(key)
+    if legacy:
+        try:
+            meta = mailbox.load_meta(mailbox.run_path(data_dir, legacy["run_id"]))
+        except BridgeError:
+            return None
+        if meta.get("worker") == worker and meta.get("task", "review") == task:
+            return legacy["run_id"]
+    return None
 
 
 def _cleaned_note(meta):
@@ -318,14 +411,15 @@ def _cleaned_note(meta):
     return f"注意：之前轮次的附件副本已被清理（{names}）。如果需要它们的内容，请在 questions 里请用户重新提供。\n"
 
 
-def _recent_runs(data_dir, project, worker, hours, exclude_key):
+def _recent_runs(data_dir, project, worker, task, hours, exclude_key):
     cutoff = now().timestamp() - hours * 3600
     found = []
     for meta in mailbox.iter_metas(data_dir):
         created = parse_iso(meta.get("created"))
         if not created or created.timestamp() < cutoff:
             continue
-        if meta.get("project_dir") != project or meta.get("worker") != worker:
+        if meta.get("project_dir") != project or meta.get("worker") != worker \
+                or meta.get("task", "review") != task:
             continue
         if exclude_key and meta.get("host_session") == exclude_key:
             continue

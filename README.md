@@ -1,12 +1,12 @@
 # agent-bridge
 
-在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。第一版支持：主窗口 Claude Code → 执行方 Codex，任务类型为只读审核。
+在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。目前支持：主窗口 Claude Code → 执行方 Codex，或 DeepSeek（经 OpenCode）。任务类型：只读审核（`review`，两者都支持），受限写入（`implement`，只有 DeepSeek，只能写指定目录）。
 
 设计参考 Orca 的“信箱 → 开场白 → 叫醒 → 交差”，详见 [docs/design.md](docs/design.md)。
 
 ## 安装
 
-需要：Python 3.9+、已登录的 Codex CLI；docx 附件需要 [pandoc](https://pandoc.org)。仅支持 macOS / Linux。
+需要：Python 3.9+；执行方至少一个：已登录的 Codex CLI，或已配置 DeepSeek 的 [OpenCode](https://opencode.ai)；docx 附件需要 [pandoc](https://pandoc.org)。仅支持 macOS / Linux。
 
 ```bash
 ./install.sh
@@ -57,13 +57,19 @@ agent-bridge show --run <run_id>
 agent-bridge list
 ```
 
-单次换模型：`--model gpt-6.2-sol --effort xhigh`。
+单次换模型：`--model gpt-6.2-sol --effort xhigh`。指定执行方：`--worker deepseek`（默认用配置里的 `default_worker`）。
+
+| 执行方 | adapter | 只读怎么保证 | 回复格式 |
+|---|---|---|---|
+| codex | codex | Codex 系统级只读沙箱（`-s read-only`） | Codex 按 schema 强制输出 |
+| deepseek | opencode | 临时只读 agent：默认全部拒绝，只放开 read/grep/glob/list；不是系统沙箱 | 格式要求写进请求，桥接层校验，不合格记为失败 |
 
 ## 规则
 
 - 只在你明确要求时派发。
 - 只读：执行方可以读整台电脑上你有权限读的文件，但不能写。
-- 同一对话续接同一个执行方会话；找不回时先问你，不会自动新开。
+- 同一对话里，同一执行方 + 同一任务类型续接同一个执行方会话；找不回时先问你，不会自动新开。
+- 写入任务（`--task implement`）只能写 `--project` 目录，改了什么由 agent-bridge 实测核对。
 - 失败、超时不自动重试，由你决定。
 - 执行方的意见先汇报给你，不会直接照改。
 

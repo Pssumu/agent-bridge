@@ -37,6 +37,8 @@ def build_parser():
     p.add_argument("--project", required=True, help="项目目录（执行方的工作目录）")
     p.add_argument("--title", help="话题标题（默认取请求第一行）")
     p.add_argument("--new", action="store_true", help="用户已确认新开话题")
+    p.add_argument("--task", choices=["review", "implement"], default="review",
+                   help="review=只读审核（默认）；implement=只能在 --project 目录里写文件（需执行方支持）")
     _round_opts(p)
 
     p = sub.add_parser("resume", help="续接同一话题，新增一轮")
@@ -71,6 +73,7 @@ def build_parser():
     p.add_argument("--workers", type=lambda s: [x.strip() for x in s.split(",") if x.strip()])
     p.add_argument("--default-worker")
     p.add_argument("--bin", action="append", help="执行方路径：名称=路径")
+    p.add_argument("--adapter", action="append", help="执行方使用的 adapter：名称=adapter（如 deepseek=opencode）")
     p.add_argument("--model", action="append", help="默认模型：名称=模型")
     p.add_argument("--effort", action="append", help="默认推理强度：名称=强度")
     p.add_argument("--role", action="append", help="分工说明：名称=文字")
@@ -171,8 +174,20 @@ def main(argv=None):
             return EXIT_OK
         if args.cmd == "find":
             key = host_key(args.host, args.host_session)
-            binding = SessionStore(data_dir).read()["bindings"].get(key) if key else None
-            emit({"event": "find", "host_session": key, "run_id": binding and binding["run_id"]})
+            bindings = SessionStore(data_dir).read()["bindings"] if key else {}
+            found, seen = [], set()
+            for bkey, value in bindings.items():
+                if not (bkey == key or bkey.startswith(key + "#")) or value["run_id"] in seen:
+                    continue
+                seen.add(value["run_id"])
+                try:  # 执行方和任务类型以 run 自己的记录为准（兼容旧键）
+                    m = mailbox.load_meta(mailbox.run_path(data_dir, value["run_id"]))
+                    worker, task = m.get("worker"), m.get("task", "review")
+                except BridgeError:
+                    worker = task = None
+                found.append({"worker": worker, "task": task, "run_id": value["run_id"]})
+            emit({"event": "find", "host_session": key, "runs": found,
+                  "run_id": found[0]["run_id"] if len(found) == 1 else None})
             return EXIT_OK
         if args.cmd == "clean":
             core.clean(data_dir, older_than_days=_days(args.older_than), run_id=args.run, dry_run=args.dry_run)

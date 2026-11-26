@@ -1,6 +1,8 @@
 # 扩展指南
 
-## 新增执行方（例如 Claude、OpenCode/DeepSeek）
+## 新增执行方（例如 Claude）
+
+可参考已有的两个实现：`adapters/codex.py`（执行方强制 schema、有系统沙箱）和 `adapters/opencode.py`（`enforces_schema = False`，用工具权限实现只读，执行方名字 deepseek 通过 `setup.ADAPTER_ALIASES` 映射到它）。
 
 1. 新建 `scripts/agent_bridge/adapters/<name>.py`，继承 `adapters/base.py` 的 `Adapter`：
    - `check()`：返回问题列表。

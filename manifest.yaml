@@ -1,5 +1,5 @@
 name: agent-bridge
-version: 0.1.0
+version: 0.2.0
 description: >
   SKILL.md 是唯一必读入口，只放触发条件、铁律、最短流程和路由表。
   其他内容按需读取，避免每次触发都消耗 token。
@@ -18,6 +18,8 @@ references:
       path: references/attachments.md
     - condition: 用户要求清理附件副本
       path: references/cleanup.md
+    - condition: 用户要执行方写文件（--task implement）
+      path: references/implement.md
     - condition: 报错代码的含义和处理
       path: references/errors.md
     - condition: 主窗口不是 Claude Code，或不确定怎么等待结果

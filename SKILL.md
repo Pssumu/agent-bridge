@@ -1,6 +1,6 @@
 ---
 name: agent-bridge
-description: 把任务交给本机另一个 agent（目前是 Codex）执行，取回结构化结果；同一对话里多轮续接同一会话。仅在用户明确要求让 Codex（或别的 agent）审核、复查、配合时使用，不要主动调用。
+description: 把任务交给本机另一个 agent（目前是 Codex 或 DeepSeek）执行，取回结构化结果；同一对话里多轮续接同一会话。仅在用户明确要求让 Codex、DeepSeek（或别的 agent）审核、复查、配合时使用，不要主动调用。
 ---
 
 # agent-bridge
@@ -38,5 +38,6 @@ description: 把任务交给本机另一个 agent（目前是 Codex）执行，�
 | 续接、`needs_user`、找回会话 | `references/sessions.md` |
 | docx / pdf 附件、读不到文件 | `references/attachments.md` |
 | 用户要求清理附件 | `references/cleanup.md` |
+| 用户要执行方写文件（`--task implement`） | `references/implement.md` |
 | 报错代码 | `references/errors.md` |
 | 不同主窗口怎么等待 | `references/hosts.md` |

@@ -14,6 +14,11 @@ def host_key(host, session_id):
     return f"{host}:{sid}"
 
 
+def binding_key(key, worker, task="review"):
+    """绑定按 主窗口会话 + 执行方 + 任务类型 区分：同一对话里可同时有“Codex 审核”和“DeepSeek 写代码”两个话题。"""
+    return f"{key}#{worker}#{task}" if key else None
+
+
 class SessionStore:
     def __init__(self, data_dir):
         self.path = os.path.join(data_dir, "sessions.json")

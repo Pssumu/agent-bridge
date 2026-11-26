@@ -2,9 +2,11 @@
 
 from ..errors import BridgeError
 from .codex import CodexAdapter
+from .opencode import OpenCodeAdapter
 
 REGISTRY = {
     "codex": CodexAdapter,
+    "opencode": OpenCodeAdapter,   # DeepSeek 等模型通过 OpenCode 接入
 }
 
 

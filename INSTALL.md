@@ -10,7 +10,7 @@
 ./install.sh --check
 ```
 
-它只检查、不安装，逐项输出 `ok` / `missing` / `warn`，最后一行是总结。也可以按下表手动检查。
+它只检查、不安装，逐项输出 `ok` / `missing` / `warn`，最后一行是总结。各类 agent 是选装，只标为 `agent` 并显示状态，不算缺失、也不用提醒用户。也可以按下表手动检查。
 
 ## 2. 需要的工具
 
@@ -18,11 +18,10 @@
 |---|---|---|---|
 | git | 必需 | `git --version` | 下载和更新本仓库 |
 | Python 3.9+ | 必需 | `python3 --version` | 运行 agent-bridge（只用标准库，不用 pip 装任何包） |
-| 主窗口 agent（如 Claude Code） | 必需 | `claude --version` | 和用户聊天、调用 agent-bridge |
-| 至少一个执行方 | 必需 | 见下面两行 | 实际干活的 agent |
-| └ Codex CLI | 可选其一 | `codex --version`、`codex login status` | 执行方 codex |
-| └ OpenCode（接 DeepSeek） | 可选其一 | `opencode --version`、`opencode auth list` | 执行方 deepseek |
-| Node.js 16+ | 用 npm 安装 Codex / OpenCode 时需要 | `node --version` | 运行 Codex CLI |
+| Claude Code 等主窗口 agent | 选装 | `claude --version` | 和用户聊天、调用 agent-bridge |
+| Codex CLI | 选装 | `codex --version`、`codex login status` | 执行方 codex |
+| OpenCode（接 DeepSeek） | 选装 | `opencode --version`、`opencode auth list` | 执行方 deepseek |
+| Node.js 16+ | 选装（用 npm 装 Codex / OpenCode 时才需要） | `node --version` | 运行 Codex CLI |
 | pandoc | 可选 | `pandoc --version` | 把 docx 附件转成 Markdown；不装时 docx 附件会报错，其他功能正常 |
 | pgrep | 系统自带 | `which pgrep` | 超时后清理执行方进程 |
 
@@ -30,7 +29,7 @@
 
 ## 3. 安装方式（只用官方渠道）
 
-问用户时，把下面对应的方式列出来让用户选。用户同意后再执行；需要管理员密码或图形界面的步骤，请用户自己完成。
+缺必需项（git、Python）时，问用户是否安装。各类 agent 是选装：不要主动提醒或推荐；用户说要用哪个 agent 时，再给出它的安装方式。用户同意后再执行；需要管理员密码或图形界面的步骤，请用户自己完成。
 
 | 工具 | 官方安装方式 | 需要用户亲自做 |
 |---|---|---|

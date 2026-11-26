@@ -6,7 +6,7 @@
 
 ## 安装
 
-需要：Python 3.9+；执行方至少一个：已登录的 Codex CLI，或已配置 DeepSeek 的 [OpenCode](https://opencode.ai)；docx 附件需要 [pandoc](https://pandoc.org)。仅支持 macOS / Linux。
+必需：git、Python 3.9+，仅支持 macOS / Linux。选装：各类 agent（Claude Code、Codex CLI、接 DeepSeek 的 [OpenCode](https://opencode.ai)），按需要装；docx 附件需要 [pandoc](https://pandoc.org)。
 
 > **新设备部署：** 先读 [INSTALL.md](INSTALL.md)（所需工具清单、检查命令、官方安装方式，以及哪些步骤必须由用户本人完成）。agent 代为部署时，应先运行 `./install.sh --check`，把缺失的工具告诉用户并征得同意后再安装。
 

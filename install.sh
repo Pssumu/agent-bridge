@@ -26,30 +26,34 @@ check_tools() {
   # 只检查、不安装。缺什么、怎么装见 INSTALL.md
   local extra="$HOME/.local/node/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin"
   local PATH="$PATH:$extra"
-  local missing=0 workers=0
+  local missing=0
   row() { printf '%-8s %-12s %s\n' "$1" "$2" "$3"; }
   echo "agent-bridge 依赖检查（不会安装任何东西；安装方式见 INSTALL.md）"
   if command -v git >/dev/null; then row ok git "$(git --version)"; else row missing git "必需"; missing=1; fi
   if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
     row ok python3 "$(python3 --version 2>&1)"
   else row missing python3 "必需 3.9+"; missing=1; fi
-  if command -v claude >/dev/null; then row ok claude "$(claude --version 2>/dev/null | head -1)"
-  else row warn claude "未找到 Claude Code（如果主窗口用别的 agent 可以忽略）"; fi
+  # 各类 agent（主窗口、执行方）都是选装：只列出状态，不提醒、不算缺失
+  local cv ov
+  cv="未安装（选装）"; if command -v claude >/dev/null; then cv="$(claude --version 2>/dev/null | head -1)"; fi
+  row agent claude "$cv"
+  cv="未安装（选装）"
   if command -v codex >/dev/null; then
-    if codex login status >/dev/null 2>&1; then row ok codex "$(codex --version 2>/dev/null | head -1)，已登录"; workers=1
-    else row warn codex "已安装但未登录：请用户运行 codex login"; fi
-  else row missing codex "可选执行方：npm install -g @openai/codex"; fi
+    cv="$(codex --version 2>/dev/null | head -1)"
+    if codex login status >/dev/null 2>&1; then cv="$cv，已登录"; else cv="$cv，未登录"; fi
+  fi
+  row agent codex "$cv"
+  ov="未安装（选装）"
   if command -v opencode >/dev/null; then
-    if opencode auth list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -qi deepseek; then
-      row ok opencode "$(opencode --version 2>/dev/null | head -1)，已配置 DeepSeek"; workers=1
-    else row warn opencode "已安装但没有 DeepSeek 凭据：请用户运行 opencode auth login"; fi
-  else row missing opencode "可选执行方（DeepSeek）：npm install -g opencode-ai"; fi
-  if command -v node >/dev/null; then row ok node "$(node --version)"
-  else row warn node "用 npm 安装 Codex / OpenCode 时需要 Node.js（https://nodejs.org/）"; fi
+    ov="$(opencode --version 2>/dev/null | head -1)"
+    if opencode auth list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -qi deepseek; then ov="$ov，已配置 DeepSeek"
+    else ov="$ov，未配置 DeepSeek"; fi
+  fi
+  row agent opencode "$ov"
+  if command -v node >/dev/null; then row agent node "$(node --version)"; else row agent node "未安装（用 npm 装 Codex / OpenCode 时才需要）"; fi
   if command -v pandoc >/dev/null; then row ok pandoc "$(pandoc --version | head -1)"
   else row warn pandoc "可选：docx 附件需要它"; fi
   if command -v pgrep >/dev/null; then row ok pgrep "系统自带"; else row missing pgrep "系统工具缺失"; missing=1; fi
-  [ $workers -eq 0 ] && { echo "总结：没有可用的执行方（Codex 已登录，或 OpenCode 已配置 DeepSeek，至少一个）"; missing=1; }
   [ $missing -eq 0 ] && echo "总结：必需项齐全，可以运行 ./install.sh" || echo "总结：有必需项缺失，见上面的 missing"
   return $missing
 }

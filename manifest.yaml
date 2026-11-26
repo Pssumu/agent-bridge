@@ -1,0 +1,29 @@
+name: agent-bridge
+version: 0.1.0
+description: >
+  SKILL.md 是唯一必读入口，只放触发条件、铁律、最短流程和路由表。
+  其他内容按需读取，避免每次触发都消耗 token。
+
+always_load: []   # SKILL.md 本身之外不需要预读
+
+references:
+  on_demand:
+    - condition: 首次部署、没有配置（not_configured）、用户要改设置
+      path: references/setup.md
+    - condition: 写请求、指定模型或推理强度、理解回执和退出码
+      path: references/send-review.md
+    - condition: 续接、needs_user、会话 ID 变化、找回 run
+      path: references/sessions.md
+    - condition: 附件（docx / md / pdf）、读不到文件、macOS 隐私权限
+      path: references/attachments.md
+    - condition: 用户要求清理附件副本
+      path: references/cleanup.md
+    - condition: 报错代码的含义和处理
+      path: references/errors.md
+    - condition: 主窗口不是 Claude Code，或不确定怎么等待结果
+      path: references/hosts.md
+
+developer_docs:   # 给维护者看，agent 运行时不需要读
+  - README.md
+  - docs/design.md
+  - docs/extending.md

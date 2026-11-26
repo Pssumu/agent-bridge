@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Bridge"
+  short_description: "把任务交给本机另一个 agent 并取回结构化结果"
+  default_prompt: "Use $agent-bridge to ask another agent to review this and report back."

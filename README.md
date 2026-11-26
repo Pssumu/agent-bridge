@@ -1,0 +1,97 @@
+# agent-bridge
+
+在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。第一版支持：主窗口 Claude Code → 执行方 Codex，任务类型为只读审核。
+
+设计参考 Orca 的“信箱 → 开场白 → 叫醒 → 交差”，详见 [docs/design.md](docs/design.md)。
+
+## 安装
+
+需要：Python 3.9+、已登录的 Codex CLI；docx 附件需要 [pandoc](https://pandoc.org)。仅支持 macOS / Linux。
+
+```bash
+./install.sh
+```
+
+默认会：
+
+- 把 skill 复制到 `~/.agents/skills/agent-bridge`（Codex 读这里）；
+- 在 `~/.claude/skills/agent-bridge` 建软链接（Claude Code 读这里）；
+- 把命令链接到 `~/.local/bin/agent-bridge`；
+- 进入交互式首次设置。
+
+装到别的位置：
+
+```bash
+./install.sh --skills-dir <skill目录> --link-to <宿主skills目录> --bin-dir <命令目录> --data-dir <数据目录>
+```
+
+开发时用 `--mode link`，skill 目录直接链接到本仓库，改代码立即生效。
+
+## 首次设置
+
+`agent-bridge setup` 一次问完，写进 `~/.config/agent-bridge/config.json`（可用环境变量 `AGENT_BRIDGE_CONFIG` 改位置），以后不再询问：
+
+| 项目 | 默认 |
+|---|---|
+| 数据目录（全部通信记录） | **必问**；回车采用 `~/.agent-bridge`（Finder 中隐藏），可改为如 `~/Documents/agent-bridge-data` |
+| 主窗口 agent | claude |
+| 执行方 agent、路径 | 自动探测 |
+| 每个执行方的默认模型、推理强度 | 读执行方自己的默认设置 |
+| 每个执行方的分工说明 | 空（由你填写，skill 不预设） |
+| 附件副本清理 | 手动（`manual`）；可选自动（`auto` + 保留天数） |
+| **默认超时** | **20 分钟** |
+| 同项目最近有别的对话时先问你 | 12 小时内（0 关闭） |
+
+改设置：`agent-bridge setup --force`。检查环境：`agent-bridge doctor`。
+
+数据目录的优先级：`--data-dir` > 环境变量 `AGENT_BRIDGE_HOME` > 配置里的 `data_dir` > `~/.agent-bridge`。
+
+## 怎么用
+
+在主窗口里直接说，例如“让 Codex 审一下这个计划”。agent 会写好请求、在后台派发、结束后汇报。也可以手动：
+
+```bash
+agent-bridge send --project ~/proj --request-file plan.md --attach 大纲.docx
+agent-bridge resume --run <run_id> --request-file round2.md
+agent-bridge show --run <run_id>
+agent-bridge list
+```
+
+单次换模型：`--model gpt-6.2-sol --effort xhigh`。
+
+## 规则
+
+- 只在你明确要求时派发。
+- 只读：执行方可以读整台电脑上你有权限读的文件，但不能写。
+- 同一对话续接同一个执行方会话；找不回时先问你，不会自动新开。
+- 失败、超时不自动重试，由你决定。
+- 执行方的意见先汇报给你，不会直接照改。
+
+## 数据目录
+
+```
+<数据目录>/
+  sessions.json                   主窗口会话 → run
+  runs/<时间>-<话题>-<随机>/
+    meta.json                     状态、执行方会话 ID、模型、轮次
+    inputs/                       附件 Markdown 副本（可清理）
+    rounds/NN/                    request.md prompt.md stdout.jsonl stderr.log reply.json reply.md
+```
+
+清理附件副本：`agent-bridge clean [--older-than 30d] [--run <id>] [--dry-run]`。只删 `inputs/`，记录和回执保留。
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+使用假的 Codex（`tests/fake_codex.py`），不消耗额度。
+
+## 卸载
+
+删除 skill 目录、各宿主 skills 目录里的软链接、`~/.local/bin/agent-bridge`，需要的话再删配置文件和数据目录。
+
+## 扩展
+
+新增执行方、主窗口、跨设备等见 [docs/extending.md](docs/extending.md)。

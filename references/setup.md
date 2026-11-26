@@ -1,0 +1,41 @@
+# 首次部署 / 改设置
+
+所有设置在首次部署时一次完成，写进配置文件（默认 `~/.config/agent-bridge/config.json`）。之后运行时只读配置。要改设置，再跑一次 setup（加 `--force`）。
+
+## 由 agent 代为部署（用户不在终端里时）
+
+1. 探测环境：`agent-bridge setup --detect`。输出里有本机找到的 agent、路径、Codex 可选模型和推理强度、pandoc 路径。
+2. 用一次提问把下面几项问清楚（给出探测到的默认值）：
+   - **数据目录**：存放 agent 之间的全部通信记录（请求、回复、附件副本）。必须问，不能替用户选；首次部署不传 `--data-dir` 会报 `data_dir_required`。告诉用户：默认 `~/.agent-bridge` 以点开头，在 Finder 里是隐藏的；想方便查看可以放在 `~/Documents/agent-bridge-data` 这类位置
+   - 主窗口 agent（例如 claude）
+   - 执行方 agent（目前只支持 codex）
+   - 每个执行方的默认模型和推理强度
+   - 每个执行方的分工说明（用户自己写，可留空；不要替用户编）
+   - 附件副本清理方式：`manual`（用户要求时才清理）或 `auto`（再问保留几天）
+   - 默认超时（默认 20 分钟）
+3. 写入：
+
+```
+agent-bridge setup --non-interactive [--force] \
+  --data-dir <目录> --main-agents claude --workers codex \
+  --model codex=<模型> --effort codex=<强度> --role "codex=<分工>" \
+  --cleanup manual|auto [--keep-days 30] --timeout-minutes 20
+```
+
+可选：`--bin codex=<路径>`（探测不到时）、`--pandoc <路径>`、`--recent-hours 12`（同项目最近有别的对话时先问用户；0 关闭）。
+
+4. 跑 `agent-bridge doctor`，把结果告诉用户，**写明数据目录的完整路径**和怎么打开（`open <数据目录>`）。
+
+## 用户在终端里
+
+`install.sh` 会自动进入交互式 setup；也可以单独运行 `agent-bridge setup`。
+
+## 换位置部署
+
+- 配置文件位置：环境变量 `AGENT_BRIDGE_CONFIG`。
+- 数据目录：`--data-dir` > `AGENT_BRIDGE_HOME` > 配置里的 `data_dir` > `~/.agent-bridge`。
+- skill 安装位置：`install.sh --skills-dir <目录> --link-to <宿主的 skills 目录>`。
+
+## 改数据目录
+
+`setup --force --data-dir <新目录>` 只改配置，**不会搬已有记录**。要保留记录：先确认没有运行中的 run（`list` 里没有 running），把旧目录整个移到新位置，再把各 `runs/*/meta.json` 里 `attachments[].copy` 的旧路径前缀换成新路径，最后 `doctor` 和 `list` 验证。

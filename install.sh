@@ -59,7 +59,7 @@ if [ "$MODE" = link ]; then
   [ -L "$TARGET" ] || ln -s "$SRC" "$TARGET"
 else
   mkdir -p "$TARGET"
-  for item in SKILL.md manifest.yaml README.md agents references templates schemas scripts docs; do
+  for item in SKILL.md manifest.yaml README.md LICENSE agents references templates schemas scripts docs; do
     [ -e "$SRC/$item" ] && cp -R "$SRC/$item" "$TARGET/"
   done
   find "$TARGET" -name '__pycache__' -type d -prune -exec rm -rf {} +

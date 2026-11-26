@@ -2,7 +2,7 @@
 
 在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。目前支持：主窗口 Claude Code → 执行方 Codex，或 DeepSeek（经 OpenCode）。任务类型：只读审核（`review`，两者都支持），受限写入（`implement`，只有 DeepSeek，只能写指定目录）。
 
-设计参考 Orca 的“信箱 → 开场白 → 叫醒 → 交差”，详见 [docs/design.md](docs/design.md)。
+核心功能参考 [Orca](https://github.com/stablyai/orca)（MIT 许可证）的 agent 协作机制：“信箱 → 开场白 → 叫醒 → 交差”，对应关系见 [docs/design.md](docs/design.md)。
 
 ## 安装
 
@@ -101,3 +101,11 @@ python3 -m unittest discover -s tests -v
 ## 扩展
 
 新增执行方、主窗口、跨设备等见 [docs/extending.md](docs/extending.md)。
+
+## 致谢
+
+核心功能参考 [Orca](https://github.com/stablyai/orca)（Copyright (c) 2026 Lovecast Inc.，MIT 许可证）的 agent 间通信与协作设计：信箱存储消息、派任务时注入开场白、任务结束时叫醒协调方、执行方交差。agent-bridge 是按这一设计独立实现的，没有复制 Orca 的代码。
+
+## 许可证
+
+[MIT](LICENSE) © 2026 Pssumu

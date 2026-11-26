@@ -2,6 +2,8 @@
 
 ## 对应 Orca
 
+核心功能参考 [Orca](https://github.com/stablyai/orca)（MIT）的 agent 协作机制，独立实现，未复制其代码。
+
 | Orca | agent-bridge |
 |---|---|
 | SQLite 信箱 | 文件信箱 `<数据目录>/runs/`，信件用 agent-hub 格式 |

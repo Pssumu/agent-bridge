@@ -104,6 +104,26 @@ python3 -m unittest discover -s tests -v
 
 使用假的 Codex / OpenCode / Claude（`tests/fake_*.py`），不消耗额度。
 
+## 从 0.3.1 升级到 0.4.0、回退
+
+0.4.0 重写了执行方的进程管理和接入方式（公共进程运行器、执行方注册表、agent 身份），数据格式向后兼容：
+新字段都是追加的（run 记录里的 `agent`；每轮的 `stop_reason`、`cleanup`、`cleanup_pending` / `cleanup_released`；配置里执行方的 `agent`），0.3.1 能 `list` / `show` / `find` / `resume` 0.4.0 产生的记录。
+
+行为变化（升级前请知悉）：
+
+- **版本门槛收紧**：`allow_unverified_version` 只放行读得出版本、但没验证过的版本；读不出版本（`version_probe_failed`）一律拒绝。以前 Claude 执行方开了覆盖时，读不出版本也放行，现在不再放行。版本问题的错误码从 `worker_unavailable` 改为 `version_unverified` / `version_probe_failed`。
+- **OpenCode（deepseek-oc）新增硬门槛**：只放行实测过的 1.19.x（≥ 1.19.6），其他版本需要 `allow_unverified_version`。
+- Codex：低于 0.172.0 拒绝（覆盖也放行不了）；更新的版本照常派发，accepted 里提醒。dsh：0.2.x 且 ≥ 0.2.2-rc.5。
+- 启动不了的可执行文件在派发前就被拦下（以前是 accepted 之后报 `launch_failed`）。
+- 执行方进程停不干净时留下清理记录，续接报 `cleanup_unconfirmed`，要用户核实后 `agent-bridge release --run <id> --marker <标记>`；写入任务按目录加锁。
+- 输出上限：stdout / stderr 各 8 MiB、单行 2 MiB（实测最长的 Codex 审核约 317 KB、单行约 54 KB）；超限报 `output_limit_exceeded`。
+- 合法 JSON 但不是对象的输出行一律忽略（以前 Codex / OpenCode 会记成 `reader_failed`）；stdout.jsonl 按原始字节保存。
+- “不派给自己”按实际启动的 agent 程序判断，配置里执行方的 `agent` 必须和它的 adapter 一致。
+
+升级：暂停派发、确认 `list` 里没有运行中的 run → 备份配置和数据目录 → `./install.sh --mode copy --no-setup --force` → `agent-bridge doctor`（会显示每个执行方的版本状态和隔离机制）。
+
+回退到 0.3.1（rollback tag：`pre-phase2`）：**先处理完所有未解除的清理记录**（`list` 里带 `cleanup_pending` 的 run：核实进程已停后 `release`）——0.3.1 不认这些记录，会直接续接，可能和还没停的执行方同时跑。然后确认没有遗留的执行方进程，重新安装 0.3.1，配置和数据目录不用动（0.3.1 会忽略新字段；setup 写进配置的 `agent` 字段旧版也会忽略）。
+
 ## 从 0.2.0 升级、回退
 
 0.3.0 的数据格式和 0.2.0 兼容：`sessions.json` 版本、绑定键格式、run 目录结构都没变，只在配置里新增了可选字段（`default_worker_by_host`、`claude` 执行方）。0.2.0 能 `list` / `show` 0.3.0 产生的记录，但读到 0.3.0 的配置时 `doctor` 会报“不支持的执行方类型：claude”，所以回退时要连配置一起恢复。

@@ -5,7 +5,7 @@
 ## 由 agent 代为部署（用户不在终端里时）
 
 0. 新设备先按仓库里的 `INSTALL.md` 检查工具（`./install.sh --check`）；缺的先问用户是否安装，登录和 API key 由用户本人完成。
-1. 探测环境：`agent-bridge setup --detect`。输出里有本机找到的 agent、路径、Codex 可选模型和推理强度、pandoc 路径。
+1. 探测环境：`agent-bridge setup --detect`（加 `--no-models` 跳过模型发现，更快）。输出里有本机找到的 agent、路径、Codex 可选模型和推理强度、pandoc 路径。
 2. 用一次提问把下面几项问清楚（给出探测到的默认值）：
    - **数据目录**：存放 agent 之间的全部通信记录（请求、回复、附件副本）。必须问，不能替用户选；首次部署不传 `--data-dir` 会报 `data_dir_required`。告诉用户：默认 `~/.agent-bridge` 以点开头，在 Finder 里是隐藏的；想方便查看可以放在 `~/Documents/agent-bridge-data` 这类位置
    - 主窗口 agent：`claude`、`codex`，可以都选（两边都能发起派发）
@@ -35,7 +35,7 @@ DeepSeek（dsh）：需要 DeepSeek Harness ≥ 0.2.2，并把 `DEEPSEEK_API_KEY
 
 可选：`--bin codex=<路径>`（探测不到时）、`--adapter <名字>=<adapter>`（自定义名字）、`--pandoc <路径>`、`--recent-hours 12`（同项目最近有别的对话时先问用户；0 关闭）。
 
-4. 跑 `agent-bridge doctor`，把结果告诉用户，**写明数据目录的完整路径**和怎么打开（`open <数据目录>`）。
+4. 跑 `agent-bridge doctor`，把结果告诉用户，**写明数据目录的完整路径**和怎么打开（`open <数据目录>`）。`doctor` 的 `workers` 按执行方列出：实际启动的 agent、每个任务的隔离机制（`sandbox` / `tool_permissions`，是静态机制，不代表当前环境已验证）、版本状态（`ok` / `unverified-allowed` / `unverified-blocked` / `probe_failed`）、沙箱预检结果、当前可用的任务。
 
 ## 用户在终端里
 

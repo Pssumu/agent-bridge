@@ -28,7 +28,8 @@ import subprocess
 import threading
 import time
 
-# 输出上限（首轮试值，用真实长轮次样本校准）。测试可以通过 RoundRequest.limits 改小。
+# 输出上限。校准（2026-11）：实测最长的 Codex 高强度审核 stdout 约 317 KB、单行约 54 KB，stderr 为 0；
+# 上限留约 25 倍余量。测试可以通过 RoundRequest.limits 改小。
 DEFAULT_LIMITS = {"stdout": 8 << 20, "stderr": 8 << 20, "frame": 2 << 20}
 CHUNK = 64 << 10
 QUEUE_MAX = 1024

@@ -1,0 +1,7 @@
+{"type": "thread.started", "thread_id": "01a21c77-5ab0-7111-93f1-e19956783944"}
+{"type": "turn.started"}
+{"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "我会只读检查当前目录的 `README.md`，确认它有几行。"}}
+{"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "/bin/zsh -lc \"awk 'END { print NR }' README.md\"", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "/bin/zsh -lc \"awk 'END { print NR }' README.md\"", "aggregated_output": "1\n", "exit_code": 0, "status": "completed"}}
+{"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": "{\n  \"verdict\": \"approve\",\n  \"summary\": \"当前目录的 README.md 恰好有一行。检查全程只读。\",\n  \"issues\": [],\n  \"questions\": []\n}"}}
+{"type": "turn.completed", "usage": {"input_tokens": 51418, "cached_input_tokens": 25472, "cache_write_input_tokens": 0, "output_tokens": 120, "reasoning_output_tokens": 0}}

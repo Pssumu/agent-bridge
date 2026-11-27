@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""按脚本输出的通用假执行方 CLI，给 tests/test_adapters.py 刻画各 adapter 的事件处理用。
+
+FAKE_SCRIPT 指向一个 JSON 文件：
+  {"version": "1.2.3",            # `--version` 的输出（缺省则 `--version` 输出空行）
+   "lines": ["...", ...],         # 依次输出到 stdout 的行；"{SID}" 换成会话 ID
+   "sleep": {"1": 1.5},           # 输出第 N 行（从 0 起）之后睡几秒
+   "reply": "...",                # 有 -o 参数时写进这个文件（Codex 的回复文件）
+   "exit": 0}
+会话 ID：续接参数（--resume / --session / --session-id / codex 的 `resume ... <id> -`）给了就用它，
+否则 FAKE_SCRIPT_SID，再否则 "sid-new"。FAKE_SCRIPT_LOG 有值时追加一行 argv。
+"""
+import json
+import os
+import sys
+import time
+
+argv = sys.argv[1:]
+with open(os.environ["FAKE_SCRIPT"], encoding="utf-8") as fh:
+    script = json.load(fh)
+if argv == ["--version"]:
+    print(script.get("version", ""))
+    sys.exit(0)
+sys.stdin.read()
+log = os.environ.get("FAKE_SCRIPT_LOG")
+if log:
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"argv": argv, "env_mode": os.environ.get("DSH_PERMISSION_MODE")}) + "\n")
+
+sid = os.environ.get("FAKE_SCRIPT_SID", "sid-new")
+for flag in ("--resume", "--session", "--session-id"):
+    if flag in argv:
+        sid = argv[argv.index(flag) + 1]
+if "exec" in argv and "resume" in argv:
+    sid = argv[-2]
+sid = os.environ.get("FAKE_SCRIPT_FORCE_SID", sid)
+
+for i, line in enumerate(script.get("lines", [])):
+    sys.stdout.write(line.replace("{SID}", sid) + "\n")
+    sys.stdout.flush()
+    pause = (script.get("sleep") or {}).get(str(i))
+    if pause:
+        time.sleep(pause)
+if "-o" in argv and script.get("reply") is not None:
+    with open(argv[argv.index("-o") + 1], "w", encoding="utf-8") as fh:
+        fh.write(script["reply"])
+sys.exit(script.get("exit", 0))

@@ -103,6 +103,24 @@ python3 -m unittest discover -s tests -v
 
 使用假的 Codex / OpenCode / Claude（`tests/fake_*.py`），不消耗额度。
 
+## 从 0.2.0 升级、回退
+
+0.3.0 的数据格式和 0.2.0 兼容：`sessions.json` 版本、绑定键格式、run 目录结构都没变，只在配置里新增了可选字段（`default_worker_by_host`、`claude` 执行方）。0.2.0 能 `list` / `show` 0.3.0 产生的记录，但读到 0.3.0 的配置时 `doctor` 会报“不支持的执行方类型：claude”，所以回退时要连配置一起恢复。
+
+升级前：
+
+1. 暂停两边的派发，确认 `agent-bridge list` 里没有 `accepted` / `running` 的 run。
+2. 备份配置（`~/.config/agent-bridge/config.json`）、数据目录（整个复制一份快照）、已安装的 skill 目录。
+3. `git checkout` 新版本后 `./install.sh --mode copy --no-setup --force`，再 `agent-bridge setup --force` 加上 codex 主窗口和 claude 执行方。
+
+回退（只恢复桥接层状态；Codex / Claude / OpenCode 自己保存的会话历史不会回退）：
+
+1. 同样先暂停派发、确认没有运行中的 run。
+2. 把当前数据目录改名归档（保留查阅），把升级前的快照复制回原路径；附件副本的路径就还是对的。
+3. 恢复升级前的配置备份。
+4. 从 `v0.2.0` 安装：`git checkout v0.2.0 && ./install.sh --mode copy --no-setup --force`。如果当前是 link 模式，先删掉 skill 链接再装（0.3.0 的 install.sh 已修复这个问题，0.2.0 的没有）。
+5. 检查 `~/.agents/skills/agent-bridge`、`~/.claude/skills/agent-bridge`、`~/.local/bin/agent-bridge` 指向的版本，跑 `agent-bridge --version` 和 `doctor`。
+
 ## 卸载
 
 删除 skill 目录、各宿主 skills 目录里的软链接、`~/.local/bin/agent-bridge`，需要的话再删配置文件和数据目录。

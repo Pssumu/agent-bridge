@@ -269,6 +269,43 @@ class Phase2(unittest.TestCase):
         self.assertIn(final["cleanup"]["state"], ("gone", "zombies_only"))
         self.assertNotIn("cleanup_pending", self.meta(final["run_id"])["rounds"][0])
 
+    def test_sigterm_during_spawn_registration_clears_marker(self):
+        """在补写进程信息（on_spawn）时被中断：仍发 interrupted 的 final，确认进程组已停后清除清理记录。"""
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        from unittest import mock
+        from agent_bridge import cli, core
+        real_save = core.mailbox.save_meta
+
+        def save(run_dir, meta):
+            marker = (meta["rounds"][-1] if meta.get("rounds") else {}).get("cleanup_pending") or {}
+            if marker.get("pgid") and not getattr(save, "fired", False):
+                save.fired = True
+                raise KeyboardInterrupt          # 模拟 SIGTERM 落在补写进程信息这一步
+            return real_save(run_dir, meta)
+
+        self.script(dict(CODEX_OK, lines=CODEX_OK["lines"][:1], hang=60))
+        env_backup = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.env)
+        out = []
+        start = time.monotonic()
+        try:
+            with mock.patch.object(core.mailbox, "save_meta", side_effect=save), \
+                    mock.patch("agent_bridge.core.emit", side_effect=out.append):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.main(["send", "--host", "claude", "--project", self.project, "--request-file", self.req,
+                              "--host-session", "s1"])
+        finally:
+            os.environ.clear()
+            os.environ.update(env_backup)
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertEqual(cm.exception.code, 130)
+        final = out[-1]
+        self.assertEqual((final["status"], final["stop_reason"]), ("interrupted", "signal"))
+        self.assertIn(final["cleanup"]["state"], ("gone", "zombies_only"))
+        self.assertNotIn("cleanup_pending", final)
+        self.assertNotIn("cleanup_pending", self.meta(final["run_id"])["rounds"][0])
+
     # --- 写入任务的目录锁 ---
 
     def impl_send(self, session, *extra):

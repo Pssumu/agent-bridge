@@ -472,6 +472,76 @@ class RunnerLimitsAndTermination(Harness):
         self.assertFalse(alive(self.child_pid()))
 
 
+class RunnerEdgeCases(unittest.TestCase):
+    """codex-mac 验收时复现的三个运行器边界问题（2026-11-27）。直接调用 run_stream，用 python -c 当执行方。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ab-edge-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_stream(self, code, on_event=None, **settings):
+        from agent_bridge.adapters import runner
+        req = RoundRequest(prompt="", project_dir=self.tmp, schema_path="", reply_tmp="",
+                           stdout_path=os.path.join(self.tmp, "out"), stderr_path=os.path.join(self.tmp, "err"),
+                           timeout_s=30, **settings)
+        seen = []
+        run = runner.run_stream(req, [sys.executable, "-c", code], dict(os.environ),
+                                on_event or (lambda e, _r: seen.append(e)))
+        return run, seen
+
+    def size(self, name):
+        return os.path.getsize(os.path.join(self.tmp, name))
+
+    def test_exactly_at_stdout_limit_then_more(self):
+        code = "import os,time; os.write(1, b'{\"n\": 1}\\n'); time.sleep(0.3); os.write(1, b'{\"n\": 2}\\n')"
+        run, seen = self.run_stream(code, limits={"stdout": 9})
+        self.assertEqual(run.stop_reason, "output_limit_exceeded")
+        self.assertEqual(run.output_limit["stream"], "stdout")
+        self.assertEqual(self.size("out"), 9)
+        self.assertEqual(seen, [{"n": 1}])          # 限额以外的事件不交给 adapter
+
+    def test_exactly_at_stdout_limit_and_stop_is_fine(self):
+        run, seen = self.run_stream("import os; os.write(1, b'{\"n\": 1}\\n')", limits={"stdout": 9})
+        self.assertEqual(run.stop_reason, "completed")
+        self.assertIsNone(run.output_limit)
+        self.assertEqual(seen, [{"n": 1}])
+
+    def test_exactly_at_stderr_limit_then_more(self):
+        code = "import os,time; os.write(2, b'abcd'); time.sleep(0.3); os.write(2, b'efgh')"
+        run, _ = self.run_stream(code, limits={"stderr": 4})
+        self.assertEqual((run.stop_reason, run.output_limit["stream"]), ("output_limit_exceeded", "stderr"))
+        self.assertEqual(self.size("err"), 4)
+
+    def test_exactly_at_stderr_limit_and_stop_is_fine(self):
+        run, _ = self.run_stream("import os; os.write(2, b'abcd')", limits={"stderr": 4})
+        self.assertEqual(run.stop_reason, "completed")
+
+    def test_complete_oversized_line_is_stopped_before_parsing(self):
+        line = json.dumps({"message": "f" * 64})
+        run, seen = self.run_stream(f"print({line!r})", limits={"frame": 32})
+        self.assertEqual((run.stop_reason, run.output_limit["limit"]), ("output_limit_exceeded", "frame"))
+        self.assertEqual(seen, [])
+
+    def test_oversized_last_line_without_newline(self):
+        line = json.dumps({"message": "f" * 64})
+        run, seen = self.run_stream(f"import sys; sys.stdout.write({line!r})", limits={"frame": 32})
+        self.assertEqual(run.output_limit["limit"], "frame")
+        self.assertEqual(seen, [])
+
+    def test_interrupt_during_on_spawn_keeps_interrupt_and_cleanup(self):
+        def boom(_info):
+            raise KeyboardInterrupt
+        observed = {}
+        start = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_stream("import time; time.sleep(60)", on_spawn=boom, observed=observed)
+        self.assertLess(time.monotonic() - start, 15)
+        self.assertEqual(observed["stop_reason"], "signal")
+        self.assertIn(observed["cleanup"]["state"], ("gone", "zombies_only"))
+
+
 def fixture_dirs(kind):
     return sorted(d for d in glob.glob(os.path.join(FIXTURES, kind, "*"))
                   if os.path.isfile(os.path.join(d, "round1.jsonl")))

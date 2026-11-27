@@ -168,35 +168,49 @@ def run_stream(req, cmd, env, on_event):
                                 "bytes": nbytes, "truncated": truncated}
         run.request_stop("output_limit_exceeded")
 
+    def keep_within(stream, fh, total, chunk):
+        """把这一块里限额以内的部分写进证据日志；超出限额（含“恰好写满之后再来的字节”）就报超限。
+        返回这一块里能交给解析器的部分（超限后为空）。"""
+        room = limits[stream] - total
+        if len(chunk) <= room:
+            fh.write(chunk)
+            fh.flush()
+            return chunk
+        if room > 0:
+            fh.write(chunk[:room])
+            fh.flush()
+        over_limit(stream, stream, total + len(chunk), True)
+        return b""
+
     def read_stdout():
-        total, partial, cut_frame = 0, b"", False
+        total, partial = 0, b""
         try:
             fd = proc.stdout.fileno()
             while True:
                 chunk = os.read(fd, CHUNK)
                 if not chunk:
                     break
-                if total < limits["stdout"]:
-                    keep = chunk[: limits["stdout"] - total]
-                    out.write(keep)
-                    out.flush()
-                    if len(keep) < len(chunk):
-                        over_limit("stdout", "stdout", total + len(chunk), True)
+                usable = keep_within("stdout", out, total, chunk)
                 total += len(chunk)
                 if run.output_limit:
                     continue                      # 超限后只排空管道，不再解析
-                partial += chunk
+                partial += usable
                 while b"\n" in partial:
                     line, partial = partial.split(b"\n", 1)
-                    if cut_frame:                  # 超长帧的剩余部分：丢弃，不交给解析器
-                        cut_frame = False
-                        continue
+                    if len(line) > limits["frame"]:   # 完整的一行也要先按字节检查，再交给解析器
+                        over_limit("stdout", "frame", len(line), True)
+                        break
                     _deliver(line)
+                if run.output_limit:
+                    continue
+                if len(partial) > limits["frame"]:    # 还没读到换行的超长帧
+                    over_limit("stdout", "frame", len(partial), True)
+                    partial = b""
+            if partial and not run.output_limit:
                 if len(partial) > limits["frame"]:
                     over_limit("stdout", "frame", len(partial), True)
-                    partial, cut_frame = b"", True
-            if partial and not cut_frame and not run.output_limit:
-                _deliver(partial)
+                else:
+                    _deliver(partial)
         except Exception as exc:
             run.error = run.error or f"读取执行方输出失败：{exc}"
             run.request_stop("reader_failed", quick=True)
@@ -223,12 +237,8 @@ def run_stream(req, cmd, env, on_event):
                 chunk = os.read(fd, CHUNK)
                 if not chunk:
                     break
-                if total < limits["stderr"]:
-                    keep = chunk[: limits["stderr"] - total]
-                    err.write(keep)
-                    err.flush()
-                    if len(keep) < len(chunk):
-                        over_limit("stderr", "stderr", total + len(chunk), True)
+                if not run.output_limit or run.output_limit.get("stream") != "stderr":
+                    keep_within("stderr", err, total, chunk)
                 total += len(chunk)
         except Exception as exc:
             run.diag.append({"type": "stderr", "message": f"读取执行方 stderr 失败：{exc}"})
@@ -256,12 +266,15 @@ def run_stream(req, cmd, env, on_event):
 
     threads = [threading.Thread(target=f, daemon=True) for f in (read_stdout, read_stderr, feed)]
     dog = threading.Thread(target=watchdog, daemon=True)
+    started = []                      # 真正启动了的线程：收尾只等它们（中断可能发生在启动之前）
     interrupted = None
     try:
         _notify_spawn(req, run, proc)
         for t in threads:
             t.start()
+            started.append(t)
         dog.start()
+        started.append(dog)
         _consume(run, proc, events, done, on_event)
     except BaseException as exc:      # 父进程被中断（Ctrl+C / SIGTERM）：先停执行方，再原样抛出
         interrupted = exc
@@ -269,13 +282,14 @@ def run_stream(req, cmd, env, on_event):
     finally:
         run.frozen = True
         try:
-            _finish(run, proc, pgid, done, stopped, finished, dog)
+            _finish(run, proc, pgid, done, stopped, finished, dog, dog in started, threads[0] in started)
         except BaseException as exc:   # 收尾时又被中断：终止状态记成无法确认，不丢
             interrupted = interrupted or exc
             if not run.cleanup_ok:
                 run.cleanup = {"state": "unverified", "pgid": pgid, "detail": "interrupted_during_cleanup"}
-        for t in threads:
-            t.join(timeout=0.5)
+        for t in started:
+            if t is not dog:
+                _join(t, 0.5)
         for pipe in (proc.stdout, proc.stderr, proc.stdin):
             if pipe is None:
                 continue
@@ -358,13 +372,15 @@ def _wait_streams(run, proc, done, events):
     return False      # 管道还没 EOF：_finish 里确认进程组状态后再判定是不是被占着
 
 
-def _finish(run, proc, pgid, done, stopped, finished, dog):
-    """收尾：确认进程组的终止状态。停止期间再次收到中断也不放弃清理（有界）。"""
-    if run._stop_request.is_set():
+def _finish(run, proc, pgid, done, stopped, finished, dog, dog_started=True, readers_started=True):
+    """收尾：确认进程组的终止状态。停止期间再次收到中断也不放弃清理（有界）。
+    看门狗还没启动（例如在 on_spawn 回调里就被中断）时不等它，下面直接停进程组。"""
+    if run._stop_request.is_set() and dog_started:
         _wait_event(stopped, TERM_GRACE + KILL_WAIT + 10)
     finished.set()
     run._wake.set()
-    _join(dog, 2)
+    if dog_started:
+        _join(dog, 2)
     if not run.cleanup_ok:
         state = group_state(pgid) if proc.poll() is not None else "alive"
         if state in CLEAN_STATES:
@@ -374,7 +390,8 @@ def _finish(run, proc, pgid, done, stopped, finished, dog):
             again = stop_group(proc, grace=QUICK_GRACE)
             again["signals"] = (run.cleanup or {}).get("signals", []) + again["signals"]
             run.cleanup = again
-    if run.cleanup_ok and not (done["stdout"].is_set() and done["stderr"].is_set()):
+    # 读线程没启动（启动前就被中断）时不检查管道：EOF 事件永远不会来，不能据此判成“管道被占着”
+    if run.cleanup_ok and readers_started and not (done["stdout"].is_set() and done["stderr"].is_set()):
         # 进程组没了，管道却还没 EOF：给读线程一小段时间（正常路径里已经等过 READER_JOIN 的不再久等）
         wait = 1.0 if run._eof_deadline is not None else READER_JOIN
         end = time.monotonic() + wait

@@ -28,6 +28,7 @@ Codex 在受限沙箱（如 workspace-write + on-request）里时，下面几步
 | `find` / `send` / `resume` / `clean` | 写数据目录（会话锁、`sessions.json`、run 目录） |
 | 启动 claude / opencode | 执行外部程序、联网 |
 | Claude 执行方保存会话 | Claude 自己写 `~/.claude/projects/…`（续接要用） |
+| DeepSeek（dsh）执行方启动 | 写 `~/.dsh`（headless 每次启动都会重写 `~/.dsh/profiles/headless/cordis.yml`，并保存会话）；没有写权限时报 `EPERM … cordis.yml`，看起来像配置错误，其实是沙箱拦截 |
 
 `list` 和 `show` 只读数据目录，不需要写权限。策略不能放行时，卡在第一个要写数据目录的命令上，报错会带路径。
 
@@ -46,6 +47,17 @@ Claude 执行方只做只读审核，靠的是参数组合，不是系统沙箱�
 - 只在已验证的版本范围（2.1.x，≥ 2.1.316）启用；版本不符时 `doctor` 报问题，send 报 `worker_unavailable`。重新实测后可在配置里给这个执行方加 `"allow_unverified_version": true`。
 - 企业托管策略（管理员下发的 hooks / MCP / 辅助命令）不受这些参数控制。本地发现托管配置文件就拒绝启用；**服务器下发的策略本地检测不到**，如果你的组织有这类策略，要自己确认。
 - 用户级 hook 的隔离来自 `--safe-mode` 和 `--setting-sources ""`，没有在真实用户配置上做过阳性对照（不能改你的 `~/.claude`）。
+
+## DeepSeek（dsh）执行方的隔离
+
+`deepseek` 默认走 DeepSeek 官方 harness 的 headless 模式（`dsh --profile headless --json`）：
+
+- 只读审核用 read-only 预设，写入任务用 workspace-write 预设，并加 `--approval-policy never`（headless 没有批准通道，需要升级的操作直接拒绝）。macOS 上由 Seatbelt 系统沙箱执行：read-only 禁止一切写入；workspace-write 只能写项目目录和系统临时目录。读不受限制。
+- 每轮生成一个 patch 覆盖层（在 run 目录的 `rounds/NN/dsh.patch.yml`），关掉执行命令、后台任务、联网搜索和抓取、子 agent、agent-team、workflow / PTC、skills、项目里的 AGENTS.md、MCP 资源，只留文件读写、搜索、工作目录和 todo 工具。
+- 认证：headless 不读桌面版的登录，只读 `DEEPSEEK_API_KEY`（环境变量、`<项目>/.env`、`~/.dsh/.env`）。没有时报 `MISSING_CREDENTIAL`。
+- 只在已验证的版本范围（0.2.x，≥ 0.2.2）启用。
+
+已实测（dsh 0.2.2-rc.5）：只读时写文件被沙箱拒绝、没有命令和联网工具、能读项目外文件、不读项目的 AGENTS.md；续接记得上一轮内容；写入任务只能写项目目录（home 下的目录外写入被拒绝），但临时目录可写。
 
 ## 其他宿主
 

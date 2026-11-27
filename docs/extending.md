@@ -2,7 +2,7 @@
 
 ## 新增执行方
 
-可参考已有的三个实现：`adapters/claude.py`（`--json-schema` 强制 schema，参数组合实现只读和隔离）、`adapters/codex.py`（执行方强制 schema、有系统沙箱）和 `adapters/opencode.py`（`enforces_schema = False`，用工具权限实现只读，执行方名字 deepseek 通过 `setup.ADAPTER_ALIASES` 映射到它）。
+可参考已有的四个实现：`adapters/dsh.py`（权限预设 + 系统沙箱，每轮生成 patch 关掉多余插件，不强制 schema）、`adapters/claude.py`（`--json-schema` 强制 schema，参数组合实现只读和隔离）、`adapters/codex.py`（执行方强制 schema、有系统沙箱）和 `adapters/opencode.py`（`enforces_schema = False`，用工具权限实现只读，执行方名字 deepseek 通过 `setup.ADAPTER_ALIASES` 映射到它）。
 
 1. 新建 `scripts/agent_bridge/adapters/<name>.py`，继承 `adapters/base.py` 的 `Adapter`：
    - `check()`：返回问题列表。

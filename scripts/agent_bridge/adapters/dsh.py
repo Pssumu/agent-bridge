@@ -30,8 +30,8 @@ from .codex import CodexAdapter
 from .opencode import extract_json
 
 DEFAULT_PROVIDER = "deepseek-official"
-# 实测通过的版本：不低于这个版本、且 major.minor 相同才启用（真实实测后更新）。
-VERIFIED_VERSION = (0, 2, 2)
+# 实测通过的版本：不低于这个版本、且 major.minor 相同才启用。
+VERIFIED_VERSION = (0, 2, 2)   # 实测：0.2.2-rc.5（2026-11-26）
 # 新版本才有的命令行开关（旧版本只能靠 DSH_PERMISSION_MODE）
 FLAGS_SINCE = (0, 2, 2)
 APP_BIN = "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"

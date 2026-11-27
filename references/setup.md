@@ -9,7 +9,7 @@
 2. 用一次提问把下面几项问清楚（给出探测到的默认值）：
    - **数据目录**：存放 agent 之间的全部通信记录（请求、回复、附件副本）。必须问，不能替用户选；首次部署不传 `--data-dir` 会报 `data_dir_required`。告诉用户：默认 `~/.agent-bridge` 以点开头，在 Finder 里是隐藏的；想方便查看可以放在 `~/Documents/agent-bridge-data` 这类位置
    - 主窗口 agent：`claude`、`codex`，可以都选（两边都能发起派发）
-   - 执行方 agent：`codex`、`claude`，或 `deepseek`（经 OpenCode，自动用 opencode adapter）。`setup --detect` 的 `worker_aliases` 列出这类别名
+   - 执行方 agent：`codex`、`claude`，`deepseek`（DeepSeek 官方 harness，自动用 dsh adapter），或 `deepseek-oc`（经 OpenCode 的旧实现）。`setup --detect` 的 `worker_aliases` 列出这类别名
    - 有多个主窗口时，每个主窗口的默认执行方（例如 claude→codex、codex→claude）。不能是它自己
    - 每个执行方的默认模型和推理强度
    - 每个执行方的分工说明（用户自己写，可留空；不要替用户编）
@@ -27,7 +27,11 @@ agent-bridge setup --non-interactive [--force] \
 
 `--force` 时没列出的已有执行方会保留，列出的执行方沿用已有的路径、模型、强度和分工，只改参数里明确给出的项。
 
-多个执行方：`--workers codex,deepseek --model deepseek=deepseek/deepseek-v4-pro --effort deepseek=high`（DeepSeek 推理强度为 low / high / max）。Claude 执行方：`--model claude=<模型或别名> --effort claude=<强度>`，不写就用 Claude 自己的默认。
+DeepSeek（dsh）：需要 DeepSeek Harness ≥ 0.2.2，并把 `DEEPSEEK_API_KEY=<key>` 写进 `~/.dsh/.env`（`chmod 600`；headless 不读桌面版的登录，key 由用户本人填写）。模型不写就用 dsh 的默认（`deepseek-flash`），写法 `--model deepseek=<模型>` 或 `--model deepseek=<provider>/<模型>`。
+
+已有的 `deepseek` 是 OpenCode 实现、想换成 dsh：`setup --non-interactive --force --workers deepseek --adapter deepseek=dsh --bin deepseek=<dsh 路径>`。
+
+多个执行方：`--workers codex,deepseek-oc --model deepseek-oc=deepseek/deepseek-v4-pro --effort deepseek-oc=high`（OpenCode 里 DeepSeek 推理强度为 low / high / max）。Claude 执行方：`--model claude=<模型或别名> --effort claude=<强度>`，不写就用 Claude 自己的默认。
 
 可选：`--bin codex=<路径>`（探测不到时）、`--adapter <名字>=<adapter>`（自定义名字）、`--pandoc <路径>`、`--recent-hours 12`（同项目最近有别的对话时先问用户；0 关闭）。
 

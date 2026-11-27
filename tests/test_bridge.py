@@ -364,7 +364,7 @@ class DeepSeekViaOpenCode(Bridge):
         self.env["FAKE_OC_LOG"] = self.oc_log
         os.chmod(FAKE_OC, os.stat(FAKE_OC).st_mode | stat.S_IXUSR)
         rc, ev = self.run_cli("setup", "--non-interactive", "--force", "--workers", "codex,deepseek",
-                              "--bin", f"codex={FAKE}", "--bin", f"deepseek={FAKE_OC}",
+                              "--bin", f"codex={FAKE}", "--bin", f"deepseek={FAKE_OC}", "--adapter", "deepseek=opencode",
                               "--model", "deepseek=deepseek/deepseek-v4-pro", "--effort", "deepseek=high",
                               "--recent-hours", "0")
         self.assertEqual(rc, 0, ev)

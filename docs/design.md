@@ -52,7 +52,8 @@ scripts/agent_bridge/
 
 - 只支持 macOS / Linux（`fcntl` 文件锁）。
 - 只读沙箱只限制写，不限制读。
-- OpenCode（DeepSeek）没有系统级沙箱：只读靠 OpenCode 的工具权限（默认拒绝 + 只放开读取类工具）。
+- OpenCode（deepseek-oc）没有系统级沙箱：只读靠 OpenCode 的工具权限（默认拒绝 + 只放开读取类工具）。
+- dsh（deepseek）的写入任务允许写系统临时目录（官方 workspace-write 设计）；桥接层的改动核对只看 `--project` 目录。dsh 不强制 JSON schema。
 - OpenCode 不强制 JSON schema：模型偶尔输出不合法 JSON，会被记为 bad_json。
 - Claude 执行方的只读靠 CLI 参数（`--safe-mode`、`--tools` 等），不是系统沙箱；企业托管策略不受控制，服务器下发的策略本地检测不到。只在已验证的 CLI 版本上启用。
 - 回退到 0.2.0 时只恢复桥接层状态（数据目录快照、配置）；执行方自己保存的会话历史不回退。

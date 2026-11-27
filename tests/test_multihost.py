@@ -41,7 +41,7 @@ class MultiHost(unittest.TestCase):
         rc, out = self.run_cli(
             "setup", "--non-interactive", "--main-agents", "claude,codex",
             "--workers", "codex,claude,deepseek",
-            "--bin", f"codex={FAKE_CODEX}", "--bin", f"claude={FAKE_CLAUDE}", "--bin", f"deepseek={FAKE_OC}",
+            "--bin", f"codex={FAKE_CODEX}", "--bin", f"claude={FAKE_CLAUDE}", "--bin", f"deepseek={FAKE_OC}", "--adapter", "deepseek=opencode",
             "--model", "codex=gpt-test", "--model", "claude=sonnet", "--effort", "claude=high",
             "--model", "deepseek=deepseek/test", "--role", "claude=负责复查",
             "--default-worker", "codex", "--data-dir", "data", "--recent-hours", "12")

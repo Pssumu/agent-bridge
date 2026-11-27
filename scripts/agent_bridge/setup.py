@@ -20,9 +20,11 @@ KNOWN_AGENTS = ["claude", "codex", "opencode", "dsh"]
 # 不在 PATH 里时的已知安装位置（DeepSeek Harness 桌面版把 CLI 放在 app 包里）
 KNOWN_LOCATIONS = {"dsh": ["/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"]}
 # 执行方名字 → adapter。名字是给用户看的（如 deepseek），adapter 决定怎么调用（deepseek 走 opencode）。
-ADAPTER_ALIASES = {"deepseek": "opencode"}
+# deepseek 默认走 DeepSeek 官方 harness（dsh）；经 OpenCode 的旧实现保留为 deepseek-oc。
+# 只影响新加的执行方：已有配置里的执行方保留原来的 adapter（见 run() 里的解析顺序）。
+ADAPTER_ALIASES = {"deepseek": "dsh", "deepseek-oc": "opencode"}
 # 按名字过滤模型列表（只显示该名字对应提供方的模型）
-MODEL_PREFIX = {"deepseek": "deepseek/"}
+MODEL_PREFIX = {"deepseek-oc": "deepseek/"}
 
 
 def _search_path():

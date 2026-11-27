@@ -151,6 +151,21 @@ class Dsh(unittest.TestCase):
         self.assertNotIn("agent-default-model", build_patch(None, None))
         self.assertEqual(build_patch(None, None).count("disabled: true"), len(DISABLED_ROWS))
 
+    def test_default_aliases(self):
+        rc, ev = self.run_cli("setup", "--non-interactive", "--force", "--workers", "deepseek-oc",
+                              "--bin", f"deepseek-oc={FAKE_OC}")
+        self.assertEqual(rc, 0, ev)
+        with open(self.cfg_path, encoding="utf-8") as fh:
+            workers = json.load(fh)["workers"]
+        self.assertEqual(workers["deepseek-oc"]["adapter"], "opencode")
+        self.assertEqual(workers["deepseek"]["adapter"], "dsh")      # 已有的保留
+        tmp_cfg = os.path.join(self.tmp, "cfg2", "config.json")
+        rc, ev = self.run_cli("setup", "--non-interactive", "--workers", "deepseek", "--bin", f"deepseek={FAKE_DSH}",
+                              "--data-dir", "d2", env={"AGENT_BRIDGE_CONFIG": tmp_cfg})
+        self.assertEqual(rc, 0, ev)
+        with open(tmp_cfg, encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["workers"]["deepseek"]["adapter"], "dsh")   # 新装默认走 dsh
+
     def test_setup_force_does_not_switch_existing_adapter(self):
         # 已有 opencode 实现的 deepseek：--force 不会因为内置别名改动而换实现
         with open(self.cfg_path, encoding="utf-8") as fh:

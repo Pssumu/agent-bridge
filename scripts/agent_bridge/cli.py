@@ -11,6 +11,7 @@ from . import __version__, core, mailbox
 from .adapters import get_adapter
 from .config import config_path, load_config, resolve_data_dir
 from .errors import EXIT_FAILED, EXIT_OK, BridgeError
+from .hosts import binding_hosts, resolve_host, run_owner
 from .receipt import emit
 from .sessions import SessionStore, host_key
 
@@ -20,7 +21,7 @@ def _round_opts(p):
     p.add_argument("--attach", action="append", help="附件，可重复")
     p.add_argument("--model", help="本次使用的模型（覆盖默认）")
     p.add_argument("--effort", help="本次使用的推理强度（覆盖默认）")
-    p.add_argument("--host", default=os.environ.get("AGENT_BRIDGE_HOST", "claude"), help="主窗口 agent 名称")
+    p.add_argument("--host", help="主窗口 agent 名称（claude / codex；默认取 AGENT_BRIDGE_HOST，再默认 claude）")
     p.add_argument("--host-session", help="主窗口会话 ID")
     p.add_argument("--timeout-minutes", type=float)
     p.add_argument("--track-changes", choices=["all", "accept", "reject"], help="docx 修订处理方式")
@@ -56,8 +57,8 @@ def build_parser():
     p.add_argument("--limit", type=int, default=10)
 
     p = sub.add_parser("find", help="按主窗口会话 ID 查绑定的 run")
-    p.add_argument("--host", default=os.environ.get("AGENT_BRIDGE_HOST", "claude"))
-    p.add_argument("--host-session", required=True)
+    p.add_argument("--host", help="主窗口 agent 名称（同 send）")
+    p.add_argument("--host-session", help="主窗口会话 ID；没有时请改用 list --project")
 
     p = sub.add_parser("clean", help="清理附件副本（只删 inputs/）")
     p.add_argument("--older-than", help="例如 30d；不写则清理所有已结束 run 的附件")
@@ -123,6 +124,47 @@ def _show(data_dir, args):
     return EXIT_OK if rnd.get("status") in mailbox.ACTIVE_STATES else EXIT_FAILED
 
 
+def _find(data_dir, args):
+    """当前对话绑定的 run。同一 (执行方, 任务) 优先用新格式键（host:会话#执行方#任务），
+    旧键（host:会话，0.1.0）只在对应新键缺失时补位。顶层 run_id 只指向唯一一个可续接（归属当前主窗口）的 run。"""
+    host = resolve_host(args.host)
+    key = host_key(host, args.host_session)
+    if not key:
+        emit({"event": "find", "host": host, "host_session": None, "runs": [], "run_id": None,
+              "hint": "没有可用的会话 ID：请用 list --project <项目目录> 或对话里记下的 run_id，确定不了就问用户"})
+        return EXIT_OK
+    bindings = SessionStore(data_dir).snapshot()["bindings"]
+    bound = binding_hosts(bindings)
+    new, legacy = {}, []
+    for bkey, value in bindings.items():
+        if bkey.startswith(key + "#"):
+            _, worker, task = bkey.rsplit("#", 2)
+            new[(worker, task)] = value["run_id"]
+        elif bkey == key:
+            legacy.append(value["run_id"])
+    found = []
+    for run_id in legacy + list(new.values()):
+        try:  # 执行方、任务类型和归属以 run 自己的记录为准
+            m = mailbox.load_meta(mailbox.run_path(data_dir, run_id))
+        except BridgeError:
+            m = None
+        worker, task = (m.get("worker"), m.get("task", "review")) if m else (None, None)
+        if run_id in legacy and new.get((worker, task)) not in (None, run_id):
+            continue   # 新键已经覆盖这个 (执行方, 任务)，旧键不再补位
+        if any(f["run_id"] == run_id for f in found):
+            continue
+        owner = run_owner(m, bound.get(run_id, ())) if m else {"host": None, "conflict": False}
+        item = {"worker": worker, "task": task, "run_id": run_id, "host": owner["host"],
+                "resumable": bool(m) and not owner["conflict"] and owner["host"] == host}
+        if owner.get("conflict"):
+            item["owner_conflict"] = owner["evidence"]
+        found.append(item)
+    resumable = [f for f in found if f["resumable"]]
+    emit({"event": "find", "host": host, "host_session": key, "runs": found,
+          "run_id": resumable[0]["run_id"] if len(resumable) == 1 else None})
+    return EXIT_OK
+
+
 def _doctor(cfg, data_dir):
     problems = []
     for name, wcfg in (cfg.get("workers") or {}).items():
@@ -168,27 +210,14 @@ def main(argv=None):
             return _show(data_dir, args)
         if args.cmd == "list":
             project = os.path.realpath(os.path.expanduser(args.project)) if args.project else None
-            runs = [mailbox.summarize(m) for m in mailbox.iter_metas(data_dir)
+            bound = binding_hosts(SessionStore(data_dir).snapshot()["bindings"])
+            runs = [mailbox.summarize(m, run_owner(m, bound.get(m.get("run_id"), ())))
+                    for m in mailbox.iter_metas(data_dir)
                     if not project or m.get("project_dir") == project]
             emit({"event": "list", "data_dir": data_dir, "runs": runs[: args.limit]})
             return EXIT_OK
         if args.cmd == "find":
-            key = host_key(args.host, args.host_session)
-            bindings = SessionStore(data_dir).read()["bindings"] if key else {}
-            found, seen = [], set()
-            for bkey, value in bindings.items():
-                if not (bkey == key or bkey.startswith(key + "#")) or value["run_id"] in seen:
-                    continue
-                seen.add(value["run_id"])
-                try:  # 执行方和任务类型以 run 自己的记录为准（兼容旧键）
-                    m = mailbox.load_meta(mailbox.run_path(data_dir, value["run_id"]))
-                    worker, task = m.get("worker"), m.get("task", "review")
-                except BridgeError:
-                    worker = task = None
-                found.append({"worker": worker, "task": task, "run_id": value["run_id"]})
-            emit({"event": "find", "host_session": key, "runs": found,
-                  "run_id": found[0]["run_id"] if len(found) == 1 else None})
-            return EXIT_OK
+            return _find(data_dir, args)
         if args.cmd == "clean":
             core.clean(data_dir, older_than_days=_days(args.older_than), run_id=args.run, dry_run=args.dry_run)
             return EXIT_OK

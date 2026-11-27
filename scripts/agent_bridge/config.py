@@ -19,6 +19,7 @@ DEFAULTS = {
     "data_dir": DEFAULT_DATA_DIR,
     "main_agents": ["claude"],
     "default_worker": None,
+    "default_worker_by_host": {},   # 可选：按主窗口设置默认执行方，如 {"claude": "codex", "codex": "claude"}
     "workers": {},
     "timeout_minutes": 20,
     "recent_hours": 12,
@@ -74,8 +75,11 @@ def resolve_data_dir(cli_value=None, cfg=None):
     return expand(DEFAULT_DATA_DIR)
 
 
-def worker_config(cfg, name=None):
-    name = name or cfg.get("default_worker")
+def worker_config(cfg, name=None, host=None):
+    """执行方解析顺序：显式 --worker > default_worker_by_host[主窗口] > 全局 default_worker。"""
+    by_host = cfg.get("default_worker_by_host") or {}
+    name = name or (by_host.get(host) if host and isinstance(by_host, dict) else None) \
+        or cfg.get("default_worker")
     if not name:
         raise BridgeError("no_worker", "没有指定执行方，配置里也没有默认执行方")
     wcfg = (cfg.get("workers") or {}).get(name)
@@ -84,6 +88,13 @@ def worker_config(cfg, name=None):
             "unknown_worker", f"配置里没有执行方 {name}", available=sorted(cfg.get("workers") or {})
         )
     return name, wcfg
+
+
+def check_not_self(host, worker, wcfg):
+    """执行方和主窗口是同一个 agent 时拒绝。按 adapter 身份比较，别名（如 deepseek → opencode）也能识别。"""
+    if host and wcfg.get("adapter") == host:
+        raise BridgeError("self_dispatch", f"执行方 {worker} 和主窗口 {host} 是同一个 agent，不能派给自己；"
+                          "请用 --worker 指定别的执行方", worker=worker, host=host)
 
 
 def skill_file(*parts):

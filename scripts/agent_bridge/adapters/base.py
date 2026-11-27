@@ -7,6 +7,8 @@ adapter 只管“怎么调用这个 agent”：信箱布局、回执格式、会
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from ..hosts import child_env
+
 
 @dataclass
 class RoundRequest:
@@ -32,6 +34,9 @@ class RoundResult:
     completed: bool                  # 执行方报告本轮正常结束
     diagnostics: list = field(default_factory=list)
     error: Optional[str] = None      # adapter 自身出错（如读取输出失败）
+    # 会话 ID 冲突：{"first": 首个确认的 ID（续接时为预期 ID）, "got": 冲突 ID, "event": 事件类型}。
+    # adapter 发现冲突要立即停止执行方进程组；native_session_id 仍返回首个确认的 ID。
+    session_conflict: Optional[dict] = None
 
 
 class Adapter:
@@ -42,9 +47,16 @@ class Adapter:
     def __init__(self, worker_cfg):
         self.cfg = worker_cfg
 
+    # 除宿主标记（hosts.HOST_MARKERS）外，这个执行方还要移除的变量
+    extra_env_remove = ()
+
     def check(self):
         """返回问题列表（空 = 可用）。"""
         return []
+
+    def base_env(self):
+        """子进程环境：继承当前环境，移除上层宿主标记（认证、策略、沙箱提示保留）。"""
+        return child_env(self.extra_env_remove)
 
     def run_round(self, req: RoundRequest) -> RoundResult:
         raise NotImplementedError

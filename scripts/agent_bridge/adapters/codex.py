@@ -65,7 +65,7 @@ class CodexAdapter(Adapter):
         return node
 
     def env(self):
-        env = os.environ.copy()
+        env = self.base_env()
         node = self.node_bin()
         extra = [os.path.dirname(node)] if node else []
         env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
@@ -73,7 +73,8 @@ class CodexAdapter(Adapter):
 
     def run_round(self, req: RoundRequest) -> RoundResult:
         cmd = self.build_cmd(req)
-        state = {"sid": None, "completed": False, "diag": [], "mismatch": False, "error": None}
+        state = {"sid": None, "completed": False, "diag": [], "mismatch": False, "error": None,
+                 "conflict": None}
         deadline = time.monotonic() + req.timeout_s
         with open(req.stdout_path, "w", encoding="utf-8") as out, \
                 open(req.stderr_path, "w", encoding="utf-8") as err:
@@ -99,14 +100,18 @@ class CodexAdapter(Adapter):
                     except ValueError:
                         continue
                     kind = event.get("type")
-                    if kind == "thread.started" and event.get("thread_id") and not state["sid"]:
-                        state["sid"] = event["thread_id"]
-                        if req.native_session_id and state["sid"] != req.native_session_id:
-                            # 续接到了别的会话：立即停止，不等超时
+                    if kind == "thread.started" and event.get("thread_id"):
+                        tid = event["thread_id"]
+                        first = state["sid"] or req.native_session_id
+                        if first and tid != first:
+                            # 续接到了别的会话，或同一轮里出现第二个会话 ID：立即停止，不等超时
                             state["mismatch"] = True
+                            state["conflict"] = {"first": first, "got": tid, "event": kind}
                             self._stop(proc)
                             return
-                        req.on_session_id(state["sid"])
+                        if not state["sid"]:
+                            state["sid"] = tid
+                            req.on_session_id(tid)
                     elif kind == "turn.completed":
                         state["completed"] = True
                     elif kind in ("turn.failed", "error"):
@@ -151,6 +156,7 @@ class CodexAdapter(Adapter):
             completed=state["completed"] and not state["error"],
             diagnostics=state["diag"],
             error=state["error"],
+            session_conflict=state["conflict"],
         )
 
     @staticmethod

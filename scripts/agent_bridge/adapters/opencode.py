@@ -101,7 +101,7 @@ class OpenCodeAdapter(Adapter):
         return cmd
 
     def env(self):
-        env = os.environ.copy()
+        env = self.base_env()
         node = self.cfg.get("node_bin")   # opencode 1.19 是原生程序，一般为空；脚本版启动器才需要
         if node:
             env["PATH"] = os.pathsep.join([os.path.dirname(node), env.get("PATH", "")])
@@ -111,7 +111,7 @@ class OpenCodeAdapter(Adapter):
     def run_round(self, req: RoundRequest) -> RoundResult:
         cmd = self.build_cmd(req)
         state = {"sid": None, "last_reason": None, "texts": [], "step_texts": [], "diag": [],
-                 "mismatch": False, "error": None}
+                 "mismatch": False, "error": None, "conflict": None}
         deadline = time.monotonic() + req.timeout_s
         with open(req.stdout_path, "w", encoding="utf-8") as out, \
                 open(req.stderr_path, "w", encoding="utf-8") as err:
@@ -122,13 +122,17 @@ class OpenCodeAdapter(Adapter):
 
             def handle(event):
                 sid = event.get("sessionID")
-                if sid and not state["sid"]:
-                    state["sid"] = sid
-                    if req.native_session_id and sid != req.native_session_id:
+                if sid:
+                    first = state["sid"] or req.native_session_id
+                    if first and sid != first:
+                        # 续接到了别的会话，或主会话事件里出现第二个 ID（子任务已被禁用）：立即停止
                         state["mismatch"] = True
+                        state["conflict"] = {"first": first, "got": sid, "event": event.get("type")}
                         CodexAdapter._stop(proc)
                         return False
-                    req.on_session_id(sid)
+                    if not state["sid"]:
+                        state["sid"] = sid
+                        req.on_session_id(sid)
                 kind = event.get("type")
                 part = event.get("part") or {}
                 if kind == "step_start":
@@ -202,4 +206,5 @@ class OpenCodeAdapter(Adapter):
             completed=completed,
             diagnostics=state["diag"],
             error=state["error"],
+            session_conflict=state["conflict"],
         )

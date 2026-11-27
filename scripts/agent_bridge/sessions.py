@@ -35,6 +35,11 @@ class SessionStore:
         with file_lock(self.lock_path):
             return read_json(self.path, {"version": 1, "bindings": {}})
 
+    def snapshot(self):
+        """不加锁的只读快照：sessions.json 是原子发布的，读到的总是某个完整版本。
+        用于 list / find 这类只读命令，归档目录只读时也能用。"""
+        return read_json(self.path, {"version": 1, "bindings": {}})
+
     @staticmethod
     def bind(data, key, run_id):
         if key:

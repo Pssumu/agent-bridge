@@ -89,12 +89,15 @@ def iter_metas(data_dir):
     return metas
 
 
-def summarize(meta):
+def summarize(meta, owner=None):
+    """owner 是 hosts.run_owner 的结果；不传则只显示记录里的 host。"""
     rounds = meta.get("rounds") or []
-    return {
+    out = {
         "run_id": meta.get("run_id"),
         "title": meta.get("title"),
+        "host": owner["host"] if owner else meta.get("host"),
         "worker": meta.get("worker"),
+        "task": meta.get("task", "review"),
         "project_dir": meta.get("project_dir"),
         "status": meta.get("status"),
         "rounds": len(rounds),
@@ -102,3 +105,6 @@ def summarize(meta):
         "updated": meta.get("updated"),
         "host_session": meta.get("host_session"),
     }
+    if owner and owner.get("conflict"):
+        out["owner_conflict"] = owner["evidence"]
+    return out

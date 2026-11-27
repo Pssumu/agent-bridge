@@ -13,9 +13,10 @@ import shutil
 from . import convert, mailbox
 from .adapters import get_adapter
 from .adapters.base import RoundRequest
-from .config import skill_file, worker_config
+from .config import check_not_self, skill_file, worker_config
 from .errors import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, BridgeError, NeedsUser
 from .fsutil import atomic_write_text, file_lock, now, now_iso, parse_iso
+from .hosts import binding_hosts, resolve_host, run_owner
 from .receipt import emit, render_reply_md
 from .sessions import SessionStore, binding_key, host_key
 from .validate import validate
@@ -115,7 +116,9 @@ def _timeout_minutes(cfg, args):
 # ---------------------------------------------------------------- send / resume
 
 def send(cfg, data_dir, args):
-    worker, wcfg = worker_config(cfg, args.worker)
+    host = resolve_host(args.host)
+    worker, wcfg = worker_config(cfg, args.worker, host)
+    check_not_self(host, worker, wcfg)
     adapter = get_adapter(wcfg)
     problems = adapter.check()
     if problems:
@@ -130,7 +133,7 @@ def send(cfg, data_dir, args):
     _timeout_minutes(cfg, args)
     body = _read_request(args.request_file)
     attachments = convert.check_readable(args.attach or [], cfg.get("pandoc_bin"))
-    key = host_key(args.host, args.host_session)
+    key = host_key(host, args.host_session)
     bkey = binding_key(key, worker, task)
 
     if (cfg.get("cleanup") or {}).get("mode") == "auto":
@@ -154,17 +157,18 @@ def send(cfg, data_dir, args):
             )
         hours = cfg.get("recent_hours") or 0
         if not args.new and hours > 0:
-            recent = _recent_runs(data_dir, project, worker, task, hours, exclude_key=key)
+            recent = _recent_runs(data_dir, project, worker, task, hours, exclude_key=key,
+                                  host=host, bound=binding_hosts(sessions["bindings"]))
             if recent:
                 raise NeedsUser(
                     "recent_runs",
-                    f"这个项目最近 {hours} 小时内有别的对话的 {worker} 话题；请问用户接哪一个（resume）或新开（--new）",
+                    f"这个项目最近 {hours} 小时内有同一主窗口（{host}）别的对话的 {worker} 话题；请问用户接哪一个（resume）或新开（--new）",
                     runs=recent,
                 )
         meta = {
             "title": title,
             "task": task,
-            "host": args.host,
+            "host": host,
             "host_session": key,
             "worker": worker,
             "adapter": wcfg.get("adapter"),
@@ -187,7 +191,9 @@ def send(cfg, data_dir, args):
 def resume(cfg, data_dir, args):
     run_dir = mailbox.run_path(data_dir, args.run)
     meta = mailbox.load_meta(run_dir)
+    host = resolve_host(args.host)
     worker, wcfg = worker_config(cfg, meta["worker"])
+    check_not_self(host, worker, wcfg)
     if wcfg.get("adapter") != meta.get("adapter"):
         raise BridgeError("worker_changed", "这个 run 的执行方类型与当前配置不一致", run_adapter=meta.get("adapter"))
     adapter = get_adapter(wcfg)
@@ -208,23 +214,28 @@ def resume(cfg, data_dir, args):
     _timeout_minutes(cfg, args)
     body = _read_request(args.request_file)
     attachments = convert.check_readable(args.attach or [], cfg.get("pandoc_bin"))
-    key = host_key(args.host, args.host_session)
+    key = host_key(host, args.host_session)
 
     with file_lock(mailbox.run_lock(run_dir), blocking=False):
         meta = mailbox.load_meta(run_dir)
-        if meta.get("status") in mailbox.ACTIVE_STATES:
-            # 上一轮在运行中崩溃（锁已释放）：标记中断，不重发上一轮。
-            for rnd in meta["rounds"]:
-                if rnd.get("status") in mailbox.ACTIVE_STATES:
-                    rnd.update(status="interrupted", ended=now_iso())
-        if key:
-            with SessionStore(data_dir).locked() as sessions:
+        with SessionStore(data_dir).locked() as sessions:
+            # 用持锁的同一份快照先判定归属、再写绑定；不一致就抛出（locked() 不会回写，meta 也没保存）
+            _check_owner(meta, sessions, host)
+            if key:
                 SessionStore.bind(sessions, binding_key(key, meta["worker"], meta.get("task", "review")),
                                   meta["run_id"])
                 legacy = sessions["bindings"].get(key)
                 if legacy and legacy.get("run_id") == meta["run_id"]:
                     del sessions["bindings"][key]   # 旧键迁移到新键，避免 find 重复列出
+        if not meta.get("host"):
+            meta["host"] = host   # 旧记录缺 host：归属已经确认，补上
+        if key:
             meta["host_session"] = key
+        if meta.get("status") in mailbox.ACTIVE_STATES:
+            # 上一轮在运行中崩溃（锁已释放）：标记中断，不重发上一轮。
+            for rnd in meta["rounds"]:
+                if rnd.get("status") in mailbox.ACTIVE_STATES:
+                    rnd.update(status="interrupted", ended=now_iso())
         meta["status"] = "accepted"
         mailbox.save_meta(run_dir, meta)
         # 默认沿用首轮（meta 顶层）的模型；单次覆盖只作用于这一轮，不改默认。
@@ -355,6 +366,10 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
 
 
 def _evaluate(result, expected, reply_tmp, schema_path):
+    if result.session_conflict:
+        # adapter 在流里看到了与首个确认 ID 不同的会话 ID（首轮或续接都可能）；冲突 ID 只进诊断
+        return "failed", dict({"code": "session_mismatch", "message": "执行方输出里出现了不一致的会话 ID"},
+                              **result.session_conflict), None
     if expected and result.native_session_id and result.native_session_id != expected:
         return "failed", {"code": "session_mismatch", "message": "续接得到的会话 ID 与记录不一致",
                           "expected": expected, "got": result.native_session_id}, None
@@ -411,7 +426,23 @@ def _cleaned_note(meta):
     return f"注意：之前轮次的附件副本已被清理（{names}）。如果需要它们的内容，请在 questions 里请用户重新提供。\n"
 
 
-def _recent_runs(data_dir, project, worker, task, hours, exclude_key):
+def _check_owner(meta, sessions, host):
+    owner = run_owner(meta, binding_hosts(sessions["bindings"]).get(meta["run_id"], ()))
+    if owner["conflict"] or not owner["host"]:
+        raise NeedsUser("host_unknown",
+                        "无法确定这个 run 属于哪个主窗口（记录缺失或互相矛盾），不能自动续接；"
+                        "请把证据告诉用户，由用户决定回原窗口续接还是新开",
+                        run_id=meta["run_id"], current_host=host, evidence=owner["evidence"])
+    if owner["host"] != host:
+        raise NeedsUser("host_mismatch",
+                        f"这个 run 属于主窗口 {owner['host']}，当前是 {host}，不支持跨主窗口续接；"
+                        "请回原窗口续接，或问过用户后在当前窗口新开（send --new）",
+                        run_id=meta["run_id"], run_host=owner["host"], current_host=host)
+    return owner
+
+
+def _recent_runs(data_dir, project, worker, task, hours, exclude_key, host=None, bound=None):
+    """同项目、同执行方、同任务、同一主窗口（归属明确）最近的 run。"""
     cutoff = now().timestamp() - hours * 3600
     found = []
     for meta in mailbox.iter_metas(data_dir):
@@ -423,7 +454,10 @@ def _recent_runs(data_dir, project, worker, task, hours, exclude_key):
             continue
         if exclude_key and meta.get("host_session") == exclude_key:
             continue
-        found.append(mailbox.summarize(meta))
+        owner = run_owner(meta, (bound or {}).get(meta.get("run_id"), ()))
+        if host and (owner["conflict"] or owner["host"] != host):
+            continue
+        found.append(mailbox.summarize(meta, owner))
     return found[:5]
 
 

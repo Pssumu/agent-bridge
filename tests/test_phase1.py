@@ -821,6 +821,57 @@ class Phase1(unittest.TestCase):
         rc, ev = self.send()
         self.assertEqual(rc, 0, ev)
 
+    # ---------------------------------------------------------------- 第 6 轮复审补的测试
+
+    def test_disk_full_during_resume_keeps_current_binding(self):
+        rc, ev = self.send(session="to")
+        run_a = ev[-1]["run_id"]
+        rc, ev = self.send(session="other")
+        run_b = ev[-1]["run_id"]
+        before_b = self.meta(run_b)
+        real_save = core.mailbox.save_meta
+        calls = {"n": 0}
+
+        def save(run_dir, meta):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return real_save(run_dir, meta)   # running 的 meta 写进去了
+            raise StorageError("data_io_failed", "No space left on device", path=run_dir)   # 恢复原记录也失败
+        boom = StorageError("data_io_failed", "No space left on device", path="sessions.json")
+        rc, ev = self.run_inproc("resume", "--host", "claude", "--host-session", "to", "--run", run_b,
+                                 "--request-file", self.req,
+                                 patches=[("agent_bridge.core.mailbox.save_meta", {"side_effect": save}),
+                                          ("agent_bridge.core.atomic_write_json", {"side_effect": boom})])
+        self.assertEqual((rc, ev[-1]["code"]), (2, "data_io_failed"))
+        self.assertEqual(self.sessions()["bindings"]["claude:to#codex#review"]["run_id"], run_a)
+        rc, ev = self.run_cli("find", "--host", "claude", "--host-session", "to")
+        self.assertEqual(ev[-1]["run_id"], run_a)
+        self.assertEqual(len(self.calls(self.codex_log)), 2)   # 执行方没被启动
+        # 恢复失败时 B 停在 running；下次续接会把那一轮标成 interrupted，再正常续接
+        self.assertEqual(self.meta(run_b)["status"], "running")
+        rc, ev = self.run_cli("resume", "--host", "claude", "--host-session", "other", "--run", run_b,
+                              "--request-file", self.req)
+        self.assertEqual(rc, 0, ev)
+        statuses = [r["status"] for r in self.meta(run_b)["rounds"]]
+        self.assertEqual(statuses, ["completed", "interrupted", "completed"])
+        self.assertEqual(before_b["rounds"][0]["status"], "completed")
+
+    def test_resume_sessions_write_failure_restores_meta(self):
+        rc, ev = self.send(session="to")
+        run_a = ev[-1]["run_id"]
+        rc, ev = self.send(session="other")
+        run_b = ev[-1]["run_id"]
+        before_b = self.meta(run_b)
+        boom = StorageError("data_io_failed", "No space left on device", path="sessions.json")
+        rc, ev = self.run_inproc("resume", "--host", "claude", "--host-session", "to", "--run", run_b,
+                                 "--request-file", self.req,
+                                 patches=[("agent_bridge.core.atomic_write_json", {"side_effect": boom})])
+        self.assertEqual((rc, ev[-1]["code"]), (2, "data_io_failed"))
+        self.assertEqual(self.sessions()["bindings"]["claude:to#codex#review"]["run_id"], run_a)
+        after = self.meta(run_b)
+        after.pop("updated"), before_b.pop("updated")
+        self.assertEqual(after, before_b)
+
 
 if __name__ == "__main__":
     unittest.main()

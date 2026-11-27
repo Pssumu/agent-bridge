@@ -244,13 +244,17 @@ def _not_dispatched(meta):
     return (meta.get("error") or {}).get("code") == "not_dispatched"
 
 
-def _commit_dispatch(data_dir, run_dir, meta, bkey, worker, task, progress, check=None, drop_key=None):
+def _commit_dispatch(data_dir, run_dir, meta, bkey, worker, task, progress, check=None, drop_key=None,
+                     meta_first=False):
     """派发登记：在同一段会话锁里完成 最终复核 → 写绑定（sessions.json）→ 把 meta 存成 running。
     别的进程在锁里要么看到全部、要么什么都看不到，也就不会把一条还没提交的绑定当成自己的“原值”。
 
-    顺序是先绑定、后 meta：meta 是 running 就说明登记已经完整提交。反过来，meta 写不进去（如磁盘满）时
-    绑定会尽力撤回；撤不回的话，绑定指向的 run 仍是 preparing——_bound_run 和 recent_runs 都不把
-    preparing 的 run 当有效话题，不会挡住下一次派发。
+    两步写盘的顺序按“哪一步留下半截更无害”来定：
+    - send（新 run）：先绑定、后 meta。meta 写不进去（如磁盘满）时绑定尽力撤回；撤不回的话，绑定指向的
+      run 仍是 preparing——_bound_run 和 recent_runs 都不把 preparing 当有效话题，不会挡住下一次派发。
+    - resume（meta_first）：先 meta、后绑定。续接的是已有 run，状态本来就是 completed 之类，
+      “preparing 不算”的保护用不上；所以绑定必须等 meta 写成功后才动。绑定写不进去时当前对话仍指向原 run，
+      由调用方尽力把 meta 恢复成原记录（恢复不了，这一轮停在 running，下次续接会标成 interrupted）。
     返回 undo：登记之后、真正启动执行方之前失败（例如输出 accepted 时管道断了）时撤销绑定。"""
     dropped, prev = None, None
     store = SessionStore(data_dir)
@@ -269,15 +273,22 @@ def _commit_dispatch(data_dir, run_dir, meta, bkey, worker, task, progress, chec
             old = sessions["bindings"].get(drop_key) if drop_key else None
             if old and old.get("run_id") == meta["run_id"] and "worker" not in old:
                 dropped = sessions["bindings"].pop(drop_key)
-            atomic_write_json(store.path, sessions)   # 失败 → 什么都没提交
-        try:
+        if meta_first:
             mailbox.save_meta(run_dir, meta)
-        except BaseException:
+            progress["meta_saved"] = True
             if bkey:
-                with contextlib.suppress(BridgeError):
-                    atomic_write_json(store.path, before)   # 尽力撤回绑定（撤不回也无害，见上）
-            raise
-        progress["meta_saved"] = True
+                atomic_write_json(store.path, sessions)   # 失败 → 绑定没动，调用方恢复 meta
+        else:
+            if bkey:
+                atomic_write_json(store.path, sessions)   # 失败 → 什么都没提交
+            try:
+                mailbox.save_meta(run_dir, meta)
+            except BaseException:
+                if bkey:
+                    with contextlib.suppress(BridgeError):
+                        atomic_write_json(store.path, before)   # 尽力撤回绑定（撤不回也无害，见上）
+                raise
+            progress["meta_saved"] = True
     # 走到这里：sessions.json 已提交
 
     def undo():
@@ -350,7 +361,8 @@ def resume(cfg, data_dir, args):
             # 最终复核用原记录（没被补写 host 的那份）+ 最新的会话数据；没有会话 ID 也照样复核
             return _commit_dispatch(data_dir, run_dir, meta, binding_key(key, meta["worker"], task) if key else None,
                                     meta["worker"], task, progress,
-                                    check=lambda sessions: _check_owner(original, sessions, host), drop_key=key)
+                                    check=lambda sessions: _check_owner(original, sessions, host), drop_key=key,
+                                    meta_first=True)
 
         # 默认沿用首轮（meta 顶层）的模型；单次覆盖只作用于这一轮，不改默认。
         model = _effective(args.model, meta.get("model"))

@@ -20,18 +20,17 @@
 
 import json
 import os
-import re
-import subprocess
 
 from .base import Adapter, RoundRequest, RoundResult  # noqa: F401
 from .runner import run_stream
+from .spec import AdapterSpec, TaskSpec, VersionPolicy
 from .textjson import extract_json
+from .versions import at_least
 
 DEFAULT_PROVIDER = "deepseek-official"
-# 实测通过的版本：不低于这个版本、且 major.minor 相同才启用。
-VERIFIED_VERSION = (0, 2, 2)   # 实测：0.2.2-rc.5（2026-11-26）
-# 新版本才有的命令行开关（旧版本只能靠 DSH_PERMISSION_MODE）
-FLAGS_SINCE = (0, 2, 2)
+# 新版本才有的命令行开关（旧版本只能靠 DSH_PERMISSION_MODE）。实测 0.2.2-rc.5 已支持；
+# 按语义化版本 0.2.2-rc.5 < 0.2.2，所以下限写成实测的预发行版本本身。
+FLAGS_SINCE = "0.2.2-rc.5"
 APP_BIN = "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
 
 # 每轮都关掉的插件行（id 来自 headless profile 的 --dump-default-config）
@@ -48,11 +47,6 @@ DISABLED_ROWS = (
     "tool-goal", "goal-round-driver", "command-goal", "goal",  # 自动续跑目标
 )
 MODES = {"review": "read-only", "implement": "workspace-write"}
-
-
-def parse_version(text):
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
-    return tuple(int(x) for x in m.groups()) if m else None
 
 
 def _yaml_str(value):
@@ -76,40 +70,33 @@ def build_patch(model=None, effort=None):
 
 
 class DshAdapter(Adapter):
-    name = "dsh"
-    tasks = ("review", "implement")
-    enforces_schema = False
+    spec = AdapterSpec(
+        id="dsh", agent="deepseek", bin_names=("dsh",), known_locations=(APP_BIN,),
+        tasks={"review": TaskSpec("sandbox", "DSH_PERMISSION_MODE=read-only（≥ 0.2.2-rc.5 另加 --permission-mode "
+                                             "read-only --approval-policy never）+ --patch 关掉执行命令、联网、子 agent"),
+               "implement": TaskSpec("sandbox", "DSH_PERMISSION_MODE=workspace-write（同上）+ 同一 --patch")},
+        reply_protocol="text_json",
+        # 实测通过：0.2.2-rc.5（2026-11-26）。只认 0.2.x 且不低于它；预发行按语义化版本比较
+        version_policy=VersionPolicy(floors=("0.2.2-rc.5",), newer="reject", probe_timeout=60),
+        setup_aliases={"deepseek": {}},
+    )
     extra_env_remove = ("DSH_PERMISSION_MODE", "DSH_TOOLS_MODE")
-
-    @property
-    def bin(self):
-        return self.cfg.get("bin")
-
-    def version(self):
-        try:
-            out = subprocess.run([self.bin, "--version"], capture_output=True, text=True, timeout=60,
-                                 env=self.base_env()).stdout
-        except (OSError, subprocess.TimeoutExpired):
-            return None, ""
-        return parse_version(out), out.strip()
 
     def check(self):
         if not self.bin or not os.access(self.bin, os.X_OK):
             return [f"dsh 不可执行：{self.bin}"]
-        version, raw = self.version()
-        if not version:
-            return [f"读不到 dsh 版本：{raw or '无输出'}"]
-        if not self.cfg.get("allow_unverified_version"):
-            ok = version[:2] == VERIFIED_VERSION[:2] and version >= VERIFIED_VERSION
-            if not ok:
-                return [f"dsh 版本 {raw} 不在已验证范围（{'.'.join(map(str, VERIFIED_VERSION[:2]))}.x，"
-                        f"≥ {'.'.join(map(str, VERIFIED_VERSION))}）；只读隔离需要重新实测。确认后可在配置里"
-                        "给这个执行方加 \"allow_unverified_version\": true"]
         return []
 
-    def build_cmd(self, req: RoundRequest, patch_path, version):
+    def flags_supported(self):
+        """同一份探测结果决定启动参数：认得出、且不低于 FLAGS_SINCE 才传命令行开关。"""
+        if self.probe is None:
+            self.version_check()
+        parsed = self.probe.parsed if self.probe else None
+        return bool(parsed) and at_least(parsed, FLAGS_SINCE)
+
+    def build_cmd(self, req: RoundRequest, patch_path, flags):
         cmd = [self.bin, "--profile", "headless", "--patch", patch_path, "--json"]
-        if version and version >= FLAGS_SINCE:
+        if flags:
             cmd += ["--permission-mode", MODES[req.task], "--approval-policy", "never"]
         if req.native_session_id:
             cmd += ["--session-id", req.native_session_id]
@@ -122,11 +109,11 @@ class DshAdapter(Adapter):
         return env
 
     def run_round(self, req: RoundRequest) -> RoundResult:
-        version, _raw = self.version()
+        flags = self.flags_supported()
         patch_path = os.path.join(os.path.dirname(req.stdout_path), "dsh.patch.yml")
         with open(patch_path, "w", encoding="utf-8") as fh:
             fh.write(build_patch(req.model, req.effort))
-        cmd = self.build_cmd(req, patch_path, version)
+        cmd = self.build_cmd(req, patch_path, flags)
         state = {"reason": None, "final": None, "texts": []}
 
         def on_event(event, run):

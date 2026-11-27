@@ -3,6 +3,7 @@
 
 FAKE_OC_MODE: ok | lie | fenced | prose | no_stop | mismatch
 FAKE_OC_LOG:  每次调用追加一行 JSON（argv、stdin、OPENCODE_CONFIG_CONTENT）。
+FAKE_OC_VERSION: `--version` 的输出（默认 1.19.6）
 """
 import json
 import os
@@ -10,6 +11,9 @@ import sys
 import uuid
 
 argv = sys.argv[1:]
+if argv == ["--version"]:
+    print(os.environ.get("FAKE_OC_VERSION", "1.19.6"))
+    sys.exit(0)
 stdin = sys.stdin.read()
 mode = os.environ.get("FAKE_OC_MODE", "ok")
 log = os.environ.get("FAKE_OC_LOG")

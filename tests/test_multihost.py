@@ -232,10 +232,11 @@ class MultiHost(unittest.TestCase):
         self.assertEqual(ev[-1]["status"], "timeout")
 
     def test_claude_version_gate(self):
-        for version in ("2.2.0 (Claude Code)", "2.1.300 (Claude Code)", "garbage"):
+        for version, code in (("2.2.0 (Claude Code)", "version_unverified"),
+                              ("2.1.300 (Claude Code)", "version_unverified"), ("garbage", "version_probe_failed")):
             rc, ev = self.send("codex", "--new", env={"FAKE_CLAUDE_VERSION": version})
             self.assertEqual(rc, 2, version)
-            self.assertEqual(ev[-1]["code"], "worker_unavailable", version)
+            self.assertEqual(ev[-1]["code"], code, version)
         rc, ev = self.send("codex", env={"FAKE_CLAUDE_VERSION": "2.1.400 (Claude Code)"})
         self.assertEqual(rc, 0, ev)
         with open(self.cfg_path, encoding="utf-8") as fh:
@@ -245,6 +246,9 @@ class MultiHost(unittest.TestCase):
             json.dump(cfg, fh)
         rc, ev = self.send("codex", "--new", env={"FAKE_CLAUDE_VERSION": "3.0.0 (Claude Code)"})
         self.assertEqual(rc, 0, ev)
+        self.assertTrue(any("version_unverified" in w for w in ev[0]["warnings"]))
+        rc, ev = self.send("codex", "--new", env={"FAKE_CLAUDE_VERSION": "garbage"})
+        self.assertEqual((rc, ev[-1]["code"]), (2, "version_probe_failed"))   # 覆盖放行不了探测失败
 
     def test_claude_rejects_implement(self):
         rc, ev = self.send("codex", "--task", "implement")
@@ -389,6 +393,47 @@ class InstallScript(unittest.TestCase):
         self.assertFalse(os.path.islink(target))
         self.assertTrue(os.path.isfile(os.path.join(target, "SKILL.md")))
         self.assertFalse(os.path.exists(os.path.join(ROOT, ".agent-bridge-install")))   # 没写进仓库
+
+    def check(self, path_dirs):
+        env = dict(os.environ, PATH=os.pathsep.join(path_dirs), HOME=self.tmp)
+        p = subprocess.run(["/bin/bash", os.path.join(ROOT, "install.sh"), "--check"], capture_output=True,
+                           text=True, timeout=120, env=env)
+        return p.returncode, p.stdout + p.stderr
+
+    def shim_dir(self, name, tools, python=None):
+        """只放指定工具的 PATH 目录。python 给出时，用一个报告该版本的假 python3。"""
+        d = os.path.join(self.tmp, name)
+        os.makedirs(d)
+        for tool in tools:
+            real = shutil.which(tool)
+            if real:
+                os.symlink(real, os.path.join(d, tool))
+        if python:
+            fake = os.path.join(d, "python3")
+            with open(fake, "w") as fh:
+                fh.write(f"#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'Python {python}'; exit 0; fi\nexit 1\n")
+            os.chmod(fake, 0o755)
+        return d
+
+    def test_check_lists_workers_from_registry(self):
+        d = self.shim_dir("all", ["git", "ps", "head", "sed", "grep", "python3", "dirname", "printf"])
+        rc, out = self.check([d, "/usr/bin", "/bin"])
+        self.assertEqual(rc, 0, out)
+        for kind in ("codex", "claude", "dsh", "opencode"):
+            self.assertIn(kind, out)
+
+    def test_check_old_python_reports_missing_and_skips_workers(self):
+        d = self.shim_dir("oldpy", ["git", "ps", "head", "dirname"], python="3.8.10")
+        rc, out = self.check([d, "/bin"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing  python3", out)
+        self.assertIn("需要 Python 3.9+", out)
+
+    def test_check_missing_git(self):
+        d = self.shim_dir("nogit", ["ps", "python3", "head", "dirname"])
+        rc, out = self.check([d, "/bin"])
+        self.assertEqual(rc, 1, out)
+        self.assertIn("missing  git", out)
 
     def test_named_copy(self):
         rc, out = self.install("--mode", "copy", "--name", "agent-bridge-dev")

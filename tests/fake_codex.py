@@ -4,6 +4,7 @@
 FAKE_CODEX_MODE: ok | mismatch_hang | orphan | bad_json | schema_invalid | timeout | exit_before_uuid | mismatch | no_complete | fail
                  | second_thread | sandbox_real | blocked | lock_rdir | lock_rundir | unreadable_reply
 FAKE_CODEX_LOG:  每次调用追加一行 JSON（argv、stdin），供测试检查参数。
+FAKE_CODEX_VERSION: `--version` 的输出（默认 codex-cli 0.172.0）
 """
 import json
 import os
@@ -12,6 +13,9 @@ import time
 import uuid
 
 argv = sys.argv[1:]
+if argv == ["--version"]:
+    print(os.environ.get("FAKE_CODEX_VERSION", "codex-cli 0.172.0"))
+    sys.exit(0)
 stdin = sys.stdin.read()
 mode = os.environ.get("FAKE_CODEX_MODE", "ok")
 log = os.environ.get("FAKE_CODEX_LOG")

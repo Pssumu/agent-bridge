@@ -52,7 +52,8 @@ def j(obj):
 
 # 每个 adapter 一份“正常一轮”的脚本：会话事件 / 回复 / 完成事件
 OK_SCRIPTS = {
-    "codex": {"lines": [j({"type": "thread.started", "thread_id": "{SID}"}), j({"type": "turn.started"}),
+    "codex": {"version": "codex-cli 0.172.0",
+              "lines": [j({"type": "thread.started", "thread_id": "{SID}"}), j({"type": "turn.started"}),
                         j({"type": "turn.completed", "usage": {}})], "reply": REPLY_TEXT},
     "claude": {"version": "2.1.316 (Claude Code)",
                "lines": [j({"type": "system", "subtype": "init", "session_id": "{SID}"}),
@@ -63,7 +64,8 @@ OK_SCRIPTS = {
                       j({"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}}),
                       j({"type": "final", "sessionId": "{SID}", "reason": {"kind": "completed"},
                          "text": REPLY_TEXT})]},
-    "opencode": {"lines": [j({"type": "step_start", "sessionID": "{SID}", "part": {}}),
+    "opencode": {"version": "1.19.6",
+                 "lines": [j({"type": "step_start", "sessionID": "{SID}", "part": {}}),
                            j({"type": "text", "sessionID": "{SID}", "part": {"text": REPLY_TEXT}}),
                            j({"type": "step_finish", "sessionID": "{SID}", "part": {"reason": "stop"}})]},
 }
@@ -259,25 +261,58 @@ class Characterize(Harness):
                 self.assertFalse(r.completed)
                 self.assertLess(time.monotonic() - start, 30)
 
-    # --- 版本门槛（第 5 步统一前的现状差异）---
+    # --- 版本门槛（第 5 步：一套策略，按 adapter 声明）---
 
-    def test_claude_unverified_override_accepts_unparsable(self):
-        self.script({"version": "garbage"})
-        self.assertTrue(self.adapter("claude").check())   # 默认拒绝
-        problems = self.adapter("claude", allow_unverified_version=True).check()
-        self.assertFalse([p for p in problems if "版本" in p])   # 覆盖后连无法解析的输出也放行
+    def version(self, kind, text, **cfg):
+        self.script({"version": text})
+        return self.adapter(kind, **cfg).version_check()
 
-    def test_dsh_unverified_override_still_rejects_unparsable(self):
-        self.script({"version": "garbage"})
-        self.assertTrue(self.adapter("dsh", allow_unverified_version=True).check())
+    def test_probe_failure_never_overridable(self):
+        for kind in CLASSES:
+            with self.subTest(kind):
+                r = self.version(kind, "garbage", allow_unverified_version=True)
+                self.assertEqual((r["status"], r["code"]), ("blocked", "version_probe_failed"))
 
-    def test_dsh_permission_flags_depend_on_probe(self):
-        a = self.adapter("dsh")
+    def test_version_policies(self):
+        cases = [
+            # (adapter, 版本, 覆盖, 结果)
+            ("codex", "codex-cli 0.172.0", False, "ok"),
+            ("codex", "codex-cli 0.180.1", False, "allowed"),   # 更新的发行线：放行并提醒
+            ("codex", "codex-cli 0.171.9", False, "blocked"),
+            ("codex", "codex-cli 0.171.9", True, "blocked"),    # 覆盖改变不了 Codex 的下限
+            ("claude", "2.1.316 (Claude Code)", False, "ok"),
+            ("claude", "2.1.400 (Claude Code)", False, "ok"),
+            ("claude", "2.1.300 (Claude Code)", False, "blocked"),
+            ("claude", "2.2.0 (Claude Code)", False, "blocked"),
+            ("claude", "3.0.0 (Claude Code)", True, "allowed"),
+            ("dsh", "0.2.2-rc.5", False, "ok"),
+            ("dsh", "0.2.2", False, "ok"),
+            ("dsh", "0.2.2-rc.4", False, "blocked"),            # 预发行按语义化版本比较
+            ("dsh", "0.2.1-rc.5", True, "allowed"),
+            ("opencode", "1.19.6", False, "ok"),
+            ("opencode", "1.19.5", False, "blocked"),
+            ("opencode", "1.20.0", False, "blocked"),
+            ("opencode", "2.0.14", True, "allowed"),
+        ]
+        for kind, text, override, want in cases:
+            with self.subTest(kind=kind, version=text, override=override):
+                cfg = {"allow_unverified_version": True} if override else {}
+                r = self.version(kind, text, **cfg)
+                self.assertEqual(r["status"], want, r)
+                if want != "ok":
+                    self.assertEqual(r["code"], "version_unverified")
+
+    def test_dsh_permission_flags_follow_the_same_probe(self):
+        a = self.adapter("dsh", allow_unverified_version=True)
         req = RoundRequest(prompt="", project_dir=self.project, schema_path=SCHEMA, reply_tmp="r",
                            stdout_path="o", stderr_path="e", timeout_s=1)
-        self.assertIn("--permission-mode", a.build_cmd(req, "p.yml", (0, 2, 2)))
-        self.assertNotIn("--permission-mode", a.build_cmd(req, "p.yml", None))   # 探测失败：只靠环境变量
-        self.assertNotIn("--permission-mode", a.build_cmd(req, "p.yml", (0, 2, 1)))
+        self.assertIn("--permission-mode", a.build_cmd(req, "p.yml", True))
+        self.assertNotIn("--permission-mode", a.build_cmd(req, "p.yml", False))
+        for text, flags in (("0.2.2", True), ("0.2.2-rc.5", True), ("0.2.1-rc.5", False)):
+            self.script({"version": text})
+            a = self.adapter("dsh", allow_unverified_version=True)
+            a.version_check()
+            self.assertEqual(a.flags_supported(), flags, text)
         self.assertEqual(a.env("review")["DSH_PERMISSION_MODE"], "read-only")
 
 
@@ -467,6 +502,44 @@ class Replay(Harness):
                         self.assertIsNone(r2.session_conflict)
                         self.assertEqual(r2.native_session_id, r1.native_session_id)
                         self.assertEqual(validate(self.reply(r2), schema), [])
+
+
+class Registry(unittest.TestCase):
+    """注册表在导入时校验声明。"""
+
+    def make(self, **kw):
+        from agent_bridge.adapters.spec import AdapterSpec, TaskSpec, VersionPolicy
+        base = dict(id="x", agent="x", bin_names=("x",), reply_protocol="text_json",
+                    tasks={"review": TaskSpec("sandbox", "flags")},
+                    version_policy=VersionPolicy(floors=("1.0.0",)))
+        base.update(kw)
+        return type("X", (), {"spec": AdapterSpec(**base)})
+
+    def test_rejects_bad_declarations(self):
+        from agent_bridge.adapters.spec import RegistryError, TaskSpec, VersionPolicy, build_registry
+        bad = [
+            [self.make(), self.make()],                                              # 重复 ID
+            [self.make(setup_aliases={"y": {}}), self.make(id="y")],                 # 别名和 ID 冲突
+            [self.make(tasks={"deploy": TaskSpec("sandbox", "f")})],                 # 未知任务
+            [self.make(tasks={"implement": TaskSpec("vibes", "f")})],                # 不认识的隔离机制
+            [self.make(tasks={"review": TaskSpec("sandbox", "")})],                  # 缺权限启动配置
+            [self.make(reply_protocol="guess")],
+            [self.make(version_policy=VersionPolicy(floors=("1.0.0", "1.0.5")))],    # 同一发行线两个下限
+            [self.make(version_policy=VersionPolicy(floors=()))],
+        ]
+        for classes in bad:
+            with self.subTest(classes=[c.spec for c in classes]):
+                with self.assertRaises(RegistryError):
+                    build_registry(classes)
+
+    def test_builtin_declarations(self):
+        from agent_bridge.adapters import SETUP_ALIASES
+        self.assertEqual(SETUP_ALIASES, {"deepseek": "dsh", "deepseek-oc": "opencode"})
+        for kind, cls in REGISTRY.items():
+            for task, tspec in cls.spec.tasks.items():
+                self.assertIn(tspec.isolation, ("sandbox", "tool_permissions"), (kind, task))
+        self.assertEqual({k: c.spec.agent for k, c in REGISTRY.items()},
+                         {"codex": "codex", "claude": "claude", "dsh": "deepseek", "opencode": "opencode"})
 
 
 class Contract(unittest.TestCase):

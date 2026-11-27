@@ -12,6 +12,7 @@ import sys
 
 from .base import Adapter, RoundRequest, RoundResult  # noqa: F401
 from .runner import run_stream
+from .spec import AdapterSpec, TaskSpec, VersionPolicy
 
 
 SANDBOX_APPLY_FAILED = "sandbox_apply: Operation not permitted"
@@ -67,6 +68,39 @@ def probe_nested_sandbox():
             "exit_code": p.returncode, "stderr": stderr[:300]}
 
 
+def codex_models():
+    """setup 用：从 ~/.codex 读可选模型和默认值（不启动 codex）。"""
+    import json
+    import re
+    home = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
+    models, default_model, default_effort = [], None, None
+    try:
+        with open(os.path.join(home, "models_cache.json"), encoding="utf-8") as fh:
+            data = json.load(fh)
+        for m in data.get("models", []) if isinstance(data, dict) else data:
+            if not isinstance(m, dict) or m.get("visibility") == "hide":
+                continue
+            levels = m.get("supported_reasoning_levels") or []
+            models.append({
+                "model": m.get("slug"),
+                "name": m.get("display_name"),
+                "efforts": [lv.get("effort") if isinstance(lv, dict) else lv for lv in levels],
+            })
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(os.path.join(home, "config.toml"), encoding="utf-8") as fh:
+            text = fh.read()
+        top = text.split("\n[", 1)[0]
+        mm = re.search(r'^model\s*=\s*"([^"]+)"', top, re.M)
+        me = re.search(r'^model_reasoning_effort\s*=\s*"([^"]+)"', top, re.M)
+        default_model = mm.group(1) if mm else None
+        default_effort = me.group(1) if me else None
+    except OSError:
+        pass
+    return models, default_model, default_effort
+
+
 def mentions_sandbox_failure(event):
     """执行方在回复文字里转述了沙箱报错：只是迹象（模型可能在引用文件内容），不据此判失败。"""
     item = event.get("item") if isinstance(event, dict) else None
@@ -77,12 +111,18 @@ def mentions_sandbox_failure(event):
 
 
 class CodexAdapter(Adapter):
-    name = "codex"
-    tasks = ("review",)
+    spec = AdapterSpec(
+        id="codex", agent="codex", bin_names=("codex",),
+        tasks={"review": TaskSpec("sandbox", "-s read-only -c approval_policy=never（每轮都显式写）")},
+        reply_protocol="enforced_schema",
+        # 低于 0.172.0（参数核对过的版本）拒绝，覆盖也放行不了；更新的发行线放行并提醒：
+        # 只读来自 OS 沙箱，派发前还有嵌套沙箱预检（仅 macOS）
+        version_policy=VersionPolicy(floors=("0.172.0",), newer="warn", override=False),
+    )
 
-    @property
-    def bin(self):
-        return self.cfg.get("bin")
+    @classmethod
+    def detect_models(cls, bin_path):
+        return codex_models()
 
     def check(self):
         problems = []
@@ -133,6 +173,8 @@ class CodexAdapter(Adapter):
         extra = [os.path.dirname(node)] if node else []
         env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
         return env
+
+    env_for_version = env
 
     def run_round(self, req: RoundRequest) -> RoundResult:
         state = {"completed": False, "warnings": []}

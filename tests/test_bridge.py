@@ -184,7 +184,8 @@ class Bridge(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(ev[-1]["error"]["code"], "session_mismatch")
 
-    def test_launch_failure_still_emits_final(self):
+    def test_unlaunchable_binary_rejected_before_dispatch(self):
+        """启动不了的可执行文件：0.4.0 起在派发前的版本探测就拦下（以前是 accepted 之后报 launch_failed）。"""
         bad = os.path.join(self.tmp, "not-a-binary")
         os.makedirs(bad)  # 目录可“执行”但无法启动
         cfg_path = self.env["AGENT_BRIDGE_CONFIG"]
@@ -194,11 +195,10 @@ class Bridge(unittest.TestCase):
         with open(cfg_path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh)
         rc, ev = self.send()
-        self.assertEqual(rc, 1, ev)
-        self.assertEqual(ev[-1]["event"], "final")
-        self.assertEqual(ev[-1]["error"]["code"], "launch_failed")
+        self.assertEqual(rc, 2, ev)
+        self.assertEqual(ev[-1]["code"], "version_probe_failed")
         rc, ev = self.run_cli("list")
-        self.assertEqual(ev[0]["runs"][0]["status"], "failed")
+        self.assertEqual(ev[0]["runs"], [])   # 没有派发，不留 run
 
     def test_model_override_is_per_round(self):
         rc, ev = self.send()

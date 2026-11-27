@@ -20,11 +20,11 @@
 | Python 3.9+ | 必需 | `python3 --version` | 运行 agent-bridge（只用标准库，不用 pip 装任何包） |
 | Claude Code 等主窗口 agent | 选装 | `claude --version` | 和用户聊天、调用 agent-bridge |
 | Codex CLI | 选装 | `codex --version`、`codex login status` | 执行方 codex |
-| DeepSeek Harness ≥ 0.2.2 | 选装 | 桌面版 app 里的 `runtime/cli/bin/dsh --version` | 执行方 deepseek（另需 `~/.dsh/.env` 里的 `DEEPSEEK_API_KEY`，由用户本人填写） |
+| DeepSeek Harness 0.2.x（≥ 0.2.2-rc.5） | 选装 | 桌面版 app 里的 `runtime/cli/bin/dsh --version` | 执行方 deepseek（另需 `~/.dsh/.env` 里的 `DEEPSEEK_API_KEY`，由用户本人填写） |
 | OpenCode（接 DeepSeek） | 选装 | `opencode --version`、`opencode auth list` | 执行方 deepseek-oc |
 | Node.js 16+ | 选装（用 npm 装 Codex / OpenCode 时才需要） | `node --version` | 运行 Codex CLI |
 | pandoc | 可选 | `pandoc --version` | 把 docx 附件转成 Markdown；不装时 docx 附件会报错，其他功能正常 |
-| pgrep | 系统自带 | `which pgrep` | 超时后清理执行方进程 |
+| ps | 系统自带 | `which ps` | 确认执行方进程组已经退出（超时、中断后清理） |
 
 系统：macOS 或 Linux。Windows 暂不支持（可以在 WSL 里用）。
 

@@ -1,6 +1,7 @@
 """执行方 adapter 接口。
 
-新增一个执行方 = 新建 adapters/<name>.py，实现 Adapter，再在 adapters/__init__.py 的 REGISTRY 里登记。
+新增一个执行方 = 新建 adapters/<name>.py，实现 Adapter 并在类上声明 spec（见 spec.py），
+再在 adapters/__init__.py 的 ADAPTERS 里登记。
 adapter 只管“怎么调用这个 agent”：信箱布局、回执格式、会话绑定由桥接层负责。
 """
 
@@ -57,12 +58,61 @@ class RoundResult:
 
 
 class Adapter:
-    name = "base"
-    tasks = ("review",)
-    enforces_schema = True   # False：执行方不强制 JSON schema，桥接层会把 schema 写进提示
+    spec = None   # AdapterSpec：每个子类必须声明
 
     def __init__(self, worker_cfg):
         self.cfg = worker_cfg
+        self.probe = None   # 本次派发的版本探测结果（只探测一次，门槛判断和启动参数共用）
+
+    @property
+    def name(self):
+        return self.spec.id
+
+    @property
+    def agent(self):
+        return self.spec.agent
+
+    @property
+    def tasks(self):
+        return tuple(self.spec.tasks)
+
+    @property
+    def enforces_schema(self):
+        """False：执行方不强制 JSON schema，桥接层会把 schema 写进提示。"""
+        return self.spec.reply_protocol == "enforced_schema"
+
+    @property
+    def bin(self):
+        return self.cfg.get("bin")
+
+    def version_check(self):
+        """按注册的版本策略探测一次，返回 {"status": ok | allowed | blocked, "code", "message", "probe"}。
+        allowed = 未验证但放行（配置覆盖，或比已验证的发行线新且策略为 warn），要在 accepted 里提醒。"""
+        from .versions import describe_floors, probe
+        policy = self.spec.version_policy
+        self.probe = probe(self.bin, self.env_for_version(), policy)
+        p = self.probe
+        floors = describe_floors(policy)
+        if p.status == "probe_failed":
+            return {"status": "blocked", "code": "version_probe_failed", "probe": p,
+                    "message": f"读不到 {self.spec.id} 的版本（{p.reason}）：{p.text()}"}
+        if p.status == "ok" and not p.newer:
+            return {"status": "ok", "probe": p}
+        if p.status == "ok" and p.newer:
+            return {"status": "allowed", "code": "version_unverified", "probe": p,
+                    "message": f"{self.spec.id} {p.version} 比已验证的版本（{floors}）新，照常派发；"
+                               "如遇异常请重新实测"}
+        override = self.cfg.get("allow_unverified_version") and policy.override
+        msg = (f"{self.spec.id} 版本 {p.version} 不在已验证范围（{floors}，{p.reason}）；"
+               "隔离方式需要重新实测")
+        if override:
+            return {"status": "allowed", "code": "version_unverified", "probe": p,
+                    "message": msg + "。配置里开了 allow_unverified_version，照常派发"}
+        hint = "。确认后可在配置里给这个执行方加 \"allow_unverified_version\": true" if policy.override else ""
+        return {"status": "blocked", "code": "version_unverified", "probe": p, "message": msg + hint}
+
+    def env_for_version(self):
+        return self.base_env()
 
     # 除宿主标记（hosts.HOST_MARKERS）外，这个执行方还要移除的变量
     extra_env_remove = ()

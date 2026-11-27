@@ -3,29 +3,29 @@
 之后运行时只读配置，不再探测。要改设置就再跑一次 setup。
 """
 
-import json
 import os
-import re
 import shutil
-import subprocess
 import sys
 
-from .adapters import REGISTRY
+from .adapters import REGISTRY, SETUP_ALIASES, spec_of
+from .adapters.versions import probe as probe_version
 from .config import DEFAULTS, config_path, load_config, resolve_data_dir, save_config
 from .errors import BridgeError, StorageError
 from .fsutil import expand, probe_writable
-from .hosts import check_name
+from .hosts import HOSTS, child_env, check_name
 
 EXTRA_PATHS = ["~/.local/node/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"]
-KNOWN_AGENTS = ["claude", "codex", "opencode", "dsh"]
-# 不在 PATH 里时的已知安装位置（DeepSeek Harness 桌面版把 CLI 放在 app 包里）
-KNOWN_LOCATIONS = {"dsh": ["/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"]}
-# 执行方名字 → adapter。名字是给用户看的（如 deepseek），adapter 决定怎么调用（deepseek 走 opencode）。
-# deepseek 默认走 DeepSeek 官方 harness（dsh）；经 OpenCode 的旧实现保留为 deepseek-oc。
+# 执行方名字 → adapter 的默认映射来自各 adapter 的 spec.setup_aliases（如 deepseek → dsh、deepseek-oc → opencode）。
 # 只影响新加的执行方：已有配置里的执行方保留原来的 adapter（见 run() 里的解析顺序）。
-ADAPTER_ALIASES = {"deepseek": "dsh", "deepseek-oc": "opencode"}
-# 按名字过滤模型列表（只显示该名字对应提供方的模型）
-MODEL_PREFIX = {"deepseek-oc": "deepseek/"}
+ADAPTER_ALIASES = SETUP_ALIASES
+KNOWN_HOSTS = tuple(HOSTS)
+
+
+def model_prefix(name, adapter):
+    """按“别名 + adapter”组合过滤模型列表：只有别名确实对应这个 adapter 时才生效，改绑的实例不套前缀。"""
+    if SETUP_ALIASES.get(name) != adapter:
+        return None
+    return (spec_of(adapter).setup_aliases.get(name) or {}).get("model_prefix")
 
 
 def _search_path():
@@ -58,90 +58,27 @@ def node_for(bin_path):
     return which("node")
 
 
-def _codex_models():
-    home = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
-    models, default_model, default_effort = [], None, None
-    try:
-        with open(os.path.join(home, "models_cache.json"), encoding="utf-8") as fh:
-            data = json.load(fh)
-        for m in data.get("models", []) if isinstance(data, dict) else data:
-            if not isinstance(m, dict) or m.get("visibility") == "hide":
-                continue
-            levels = m.get("supported_reasoning_levels") or []
-            models.append({
-                "model": m.get("slug"),
-                "name": m.get("display_name"),
-                "efforts": [lv.get("effort") if isinstance(lv, dict) else lv for lv in levels],
-            })
-    except (OSError, ValueError):
-        pass
-    try:
-        with open(os.path.join(home, "config.toml"), encoding="utf-8") as fh:
-            text = fh.read()
-        top = text.split("\n[", 1)[0]
-        mm = re.search(r'^model\s*=\s*"([^"]+)"', top, re.M)
-        me = re.search(r'^model_reasoning_effort\s*=\s*"([^"]+)"', top, re.M)
-        default_model = mm.group(1) if mm else None
-        default_effort = me.group(1) if me else None
-    except OSError:
-        pass
-    return models, default_model, default_effort
-
-
-def _json_objects_after(text, key):
-    i = text.find(key)
-    j = text.find("{", i)
-    if i < 0 or j < 0:
-        return None
-    depth = 0
-    for k in range(j, len(text)):
-        depth += text[k] == "{"
-        depth -= text[k] == "}"
-        if depth == 0:
-            try:
-                return json.loads(text[j:k + 1])
-            except ValueError:
-                return None
-    return None
-
-
-def _opencode_models(bin_path):
-    models, default_model = [], None
-    try:
-        proc = subprocess.run([bin_path, "models", "--verbose"], capture_output=True, text=True, timeout=60)
-        names = re.findall(r"^([\w.-]+/[\w.:-]+)\s*$", proc.stdout, re.M)
-        for name in dict.fromkeys(names):
-            info = _json_objects_after(proc.stdout, name) or {}
-            models.append({"model": name, "name": info.get("name") or name,
-                           "efforts": list((info.get("variants") or {}).keys())})
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    for cfg_name in ("opencode.json", "opencode.jsonc"):
-        path = os.path.expanduser(os.path.join("~/.config/opencode", cfg_name))
-        try:
-            with open(path, encoding="utf-8") as fh:
-                text = fh.read()
-        except OSError:
-            continue
-        m = re.search(r'"model"\s*:\s*"([^"]+)"', text)
-        if m:
-            default_model = m.group(1)
-            break
-    return models, default_model, None
-
-
-def detect():
+def detect(models=True):
+    """探测本机能当执行方的 agent（按注册表的 bin_names 和 known_locations），以及版本。
+    models=False 时跳过模型发现（opencode 要跑最长 60 秒的 models 命令）。"""
     agents = {}
-    for name in KNOWN_AGENTS:
-        path = which(name) or next((p for p in KNOWN_LOCATIONS.get(name, []) if os.access(p, os.X_OK)), None)
+    for kind, cls in REGISTRY.items():
+        spec = cls.spec
+        path = next((p for p in (which(n) for n in spec.bin_names) if p), None) or \
+            next((p for p in spec.known_locations if os.access(p, os.X_OK)), None)
         if not path:
             continue
-        info = {"bin": path, "adapter_available": name in REGISTRY, "node_bin": node_for(path)}
-        if name == "codex":
-            info["models"], info["default_model"], info["default_effort"] = _codex_models()
-        elif name == "opencode":
-            info["models"], info["default_model"], info["default_effort"] = _opencode_models(path)
-        agents[name] = info
+        info = {"bin": path, "adapter_available": True, "agent": spec.agent, "node_bin": node_for(path)}
+        env = child_env(getattr(cls, "extra_env_remove", ()))
+        if info["node_bin"]:
+            env["PATH"] = os.pathsep.join([os.path.dirname(info["node_bin"]), env.get("PATH", "")])
+        p = probe_version(path, env, spec.version_policy)
+        info["version"] = {"status": p.status, "version": p.version, "reason": p.reason or None,
+                           "newer": p.newer}
+        detector = getattr(cls, "detect_models", None)
+        if models and detector:
+            info["models"], info["default_model"], info["default_effort"] = detector(path)
+        agents[kind] = info
     return {
         "config_path": config_path(),
         "existing_config": os.path.exists(config_path()),
@@ -170,9 +107,6 @@ def _ask(prompt, default=None):
     return answer or (default or "")
 
 
-KNOWN_HOSTS = ("claude", "codex")
-
-
 def _host_defaults(cfg, explicit, interactive):
     """每个主窗口的默认执行方。没设置、且全局默认会派给自己时，自动选第一个不是自己的执行方。"""
     workers = cfg["workers"]
@@ -197,7 +131,7 @@ def _host_defaults(cfg, explicit, interactive):
 
 
 def run(args):
-    found = detect()
+    found = detect(models=not getattr(args, "no_models", False))
     if args.detect:
         return found
     existing = load_config(required=False)
@@ -261,7 +195,7 @@ def run(args):
             raise BridgeError("unsupported_worker", f"{name} 暂时不能当执行方",
                               supported=sorted(REGISTRY), aliases=ADAPTER_ALIASES)
         info = dict(found["agents"].get(adapter, {}))
-        prefix = MODEL_PREFIX.get(name)
+        prefix = model_prefix(name, adapter)
         if prefix:
             info["models"] = [m for m in info.get("models", []) if m["model"].startswith(prefix)]
             if not (info.get("default_model") or "").startswith(prefix):

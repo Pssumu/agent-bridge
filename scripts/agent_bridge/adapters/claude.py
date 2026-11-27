@@ -22,16 +22,13 @@
 
 import json
 import os
-import re
-import subprocess
 import sys
 
 from .base import Adapter, RoundRequest, RoundResult  # noqa: F401
 from .runner import run_stream
+from .spec import AdapterSpec, TaskSpec, VersionPolicy
 
 READ_TOOLS = "Read,Grep,Glob"
-# 实测通过的版本：同一 major.minor 且不低于这个版本才启用；更高的 minor/major 需要重新实测。
-VERIFIED_VERSION = (2, 1, 316)
 # 本地托管配置的官方位置。存在任意一个就拒绝启用（托管 hooks / MCP / helper 不受 --safe-mode 控制）。
 MANAGED_PATHS = {
     "darwin": ["/Library/Application Support/ClaudeCode/managed-settings.json",
@@ -48,38 +45,22 @@ MANAGED_PATHS = {
 EXTRA_REMOVE = ("CLAUDE_CODE_SIMPLE", "CLAUDE_EFFORT", "CLAUDE_CODE_SAFE_MODE")
 
 
-def parse_version(text):
-    m = re.search(r"(\d+)\.(\d+)\.(\d+)", text or "")
-    return tuple(int(x) for x in m.groups()) if m else None
-
-
 class ClaudeAdapter(Adapter):
-    name = "claude"
-    tasks = ("review",)
-    enforces_schema = True
+    spec = AdapterSpec(
+        id="claude", agent="claude", bin_names=("claude",),
+        tasks={"review": TaskSpec("tool_permissions",
+                                  "--safe-mode --setting-sources '' --strict-mcp-config --tools Read,Grep,Glob "
+                                  "--permission-mode dontAsk")},
+        reply_protocol="enforced_schema",
+        # 实测通过：2.1.316。同一发行线（2.1.x）且不低于它才启用；更新的发行线要重新实测隔离参数
+        version_policy=VersionPolicy(floors=("2.1.316",), newer="reject"),
+    )
     extra_env_remove = EXTRA_REMOVE
 
-    @property
-    def bin(self):
-        return self.cfg.get("bin")
-
     def check(self):
-        problems = []
         if not self.bin or not os.access(self.bin, os.X_OK):
             return [f"claude 不可执行：{self.bin}"]
-        try:
-            out = subprocess.run([self.bin, "--version"], capture_output=True, text=True, timeout=30,
-                                 env=self.env()).stdout
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            return [f"读不到 claude 版本：{exc}"]
-        version = parse_version(out)
-        if not self.cfg.get("allow_unverified_version"):
-            ok = version and version[:2] == VERIFIED_VERSION[:2] and version >= VERIFIED_VERSION
-            if not ok:
-                problems.append(
-                    f"claude 版本 {out.strip() or '未知'} 不在已验证范围"
-                    f"（{'.'.join(map(str, VERIFIED_VERSION[:2]))}.x，≥ {'.'.join(map(str, VERIFIED_VERSION))}）；"
-                    "只读隔离参数需要重新实测。确认后可在配置里给这个执行方加 \"allow_unverified_version\": true")
+        problems = []
         for path in MANAGED_PATHS.get(sys.platform, []):
             if os.path.exists(path):
                 problems.append(f"发现 Claude 托管配置 {path}：托管 hooks / MCP 不受隔离参数控制，不启用 Claude 执行方")
@@ -114,6 +95,8 @@ class ClaudeAdapter(Adapter):
         if node:
             env["PATH"] = os.pathsep.join([os.path.dirname(node), env.get("PATH", "")])
         return env
+
+    env_for_version = env
 
     def run_round(self, req: RoundRequest) -> RoundResult:
         results = []

@@ -45,7 +45,7 @@ Claude 执行方只做只读审核，靠的是参数组合，不是系统沙箱�
 
 限制：
 
-- 只在已验证的版本范围（2.1.x，≥ 2.1.316）启用；版本不符时 `doctor` 报问题，send 报 `worker_unavailable`。重新实测后可在配置里给这个执行方加 `"allow_unverified_version": true`。
+- 只在已验证的版本范围（2.1.x，≥ 2.1.316）启用；版本不符时 `doctor` 报问题，send 报 `version_unverified`，读不出版本报 `version_probe_failed`。重新实测后可在配置里给这个执行方加 `"allow_unverified_version": true`（只放行读得出版本、但没验证过的；读不出版本的放行不了）。
 - 企业托管策略（管理员下发的 hooks / MCP / 辅助命令）不受这些参数控制。本地发现托管配置文件就拒绝启用；**服务器下发的策略本地检测不到**，如果你的组织有这类策略，要自己确认。
 - 用户级 hook 的隔离来自 `--safe-mode` 和 `--setting-sources ""`，没有在真实用户配置上做过阳性对照（不能改你的 `~/.claude`）。
 
@@ -56,10 +56,14 @@ Claude 执行方只做只读审核，靠的是参数组合，不是系统沙箱�
 - 只读审核用 read-only 预设，写入任务用 workspace-write 预设，并加 `--approval-policy never`（headless 没有批准通道，需要升级的操作直接拒绝）。macOS 上由 Seatbelt 系统沙箱执行：read-only 禁止一切写入；workspace-write 只能写项目目录和系统临时目录。读不受限制。
 - 每轮生成一个 patch 覆盖层（在 run 目录的 `rounds/NN/dsh.patch.yml`），关掉执行命令、后台任务、联网搜索和抓取、子 agent、agent-team、workflow / PTC、skills、项目里的 AGENTS.md、MCP 资源，只留文件读写、搜索、工作目录和 todo 工具。
 - 认证：headless 不读桌面版的登录，只读 `DEEPSEEK_API_KEY`（环境变量、`<项目>/.env`、`~/.dsh/.env`）。没有时报 `MISSING_CREDENTIAL`。
-- 只在已验证的版本范围（0.2.x，≥ 0.2.2）启用。
+- 只在已验证的版本范围（0.2.x，≥ 0.2.2-rc.5，预发行按语义化版本比较）启用。`allow_unverified_version` 放行的旧版本只用 `DSH_PERMISSION_MODE`，不传命令行开关。
 
 已实测（dsh 0.2.2-rc.5）：只读时写文件被沙箱拒绝、没有命令和联网工具、能读项目外文件、不读项目的 AGENTS.md；续接记得上一轮内容；写入任务只能写项目目录（home 下的目录外写入被拒绝），但临时目录可写。
 
 ## 其他宿主
 
 原则相同：显式传 `--host <名字>`；能后台运行就后台运行，结束后读 final 回执；不能后台就前台等待。宿主不支持会话 ID 时省略 `--host-session`，靠对话里记下的 run_id 续接。
+
+## OpenCode（deepseek-oc）执行方的版本
+
+0.4.0 起只在已实测的 headless 发行线（1.19.x，≥ 1.19.6）启用：只读靠 OpenCode 的工具权限，不同发行线的权限配置语义可能变化。版本不符报 `version_unverified`；重新实测后可以加 `"allow_unverified_version": true`。

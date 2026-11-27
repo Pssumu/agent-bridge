@@ -45,6 +45,7 @@ class Phase2(unittest.TestCase):
         os.chmod(FAKE, os.stat(FAKE).st_mode | stat.S_IXUSR)
         self.env = dict(os.environ, AGENT_BRIDGE_CONFIG=os.path.join(self.tmp, "cfg", "config.json"),
                         AGENT_BRIDGE_TESTING="1", FAKE_SCRIPT_CHILD=self.pidfile,
+                        FAKE_SCRIPT_VERSION="1.19.6",   # opencode 已验证；对 codex 是更新的发行线（放行并提醒）
                         FAKE_SCRIPT_LOG=os.path.join(self.tmp, "calls.log"),
                         AGENT_BRIDGE_SANDBOX_EXEC=os.path.join(ROOT, "tests", "fake_sandbox_exec.py"))
         for k in ("AGENT_BRIDGE_HOME", "AGENT_BRIDGE_HOST", "CODEX_THREAD_ID", "CODEX_SESSION_ID",

@@ -126,13 +126,21 @@ def _check_adapter(adapter):
     problems = adapter.check()
     if problems:
         raise BridgeError("worker_unavailable", "执行方不可用，请检查配置或重新 setup", problems=problems)
+    warnings = []
+    version = adapter.version_check()   # 只探测一次：结果留在 adapter 上，启动参数也用它
+    if version["status"] == "blocked":
+        p = version["probe"]
+        raise BridgeError(version["code"], version["message"], adapter=adapter.name, version=p.version,
+                          reason=p.reason)
+    if version["status"] == "allowed":
+        warnings.append(f"[{version['code']}] {version['message']}")
     problem = adapter.preflight()
     if problem and problem.get("blocking"):
         # 例如主窗口的命令跑在 Seatbelt 沙箱里，执行方自己的只读沙箱套不上去：不派发，不浪费额度
         problem = dict(problem)
         problem.pop("blocking")
         raise BridgeError(problem.pop("code"), problem.pop("message"), **problem)
-    return [f"[{problem['code']}] {problem['message']}"] if problem else []
+    return warnings + ([f"[{problem['code']}] {problem['message']}"] if problem else [])
 
 
 def send(cfg, data_dir, args):

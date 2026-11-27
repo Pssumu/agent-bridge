@@ -72,6 +72,7 @@ def build_parser():
 
     p = sub.add_parser("setup", help="首次部署 / 重新设置")
     p.add_argument("--detect", action="store_true", help="只探测环境并输出 JSON，不写配置")
+    p.add_argument("--no-models", action="store_true", help="探测时跳过模型发现（install.sh --check 用）")
     p.add_argument("--non-interactive", action="store_true")
     p.add_argument("--force", action="store_true", help="覆盖已有配置")
     p.add_argument("--data-dir", default=argparse.SUPPRESS, help="写进配置的数据目录")
@@ -197,16 +198,38 @@ def _find(data_dir, args):
 
 
 def _doctor(cfg, data_dir):
-    problems, notes = [], []
+    """按执行方分开显示：静态机制（每个任务靠什么隔离）和动态状态（版本、沙箱预检、当前可用的任务）。
+    机制标签不代表当前环境已经验证过。"""
+    problems, notes, workers = [], [], {}
     for name, wcfg in (cfg.get("workers") or {}).items():
+        entry = {"adapter": wcfg.get("adapter")}
+        workers[name] = entry
         try:
             adapter = get_adapter(wcfg)
-            problems += [f"{name}: {p}" for p in adapter.check()]
+            entry.update(agent=adapter.agent,
+                         isolation={t: s.isolation for t, s in adapter.spec.tasks.items()})
+            found = adapter.check()
+            problems += [f"{name}: {p}" for p in found]
+            if found:
+                entry.update(available_tasks=[], version={"status": "not_checked"})
+                continue
+            version = adapter.version_check()
+            p = version["probe"]
+            vstate = {"ok": "ok", "allowed": "unverified-allowed", "blocked":
+                      "probe_failed" if version.get("code") == "version_probe_failed" else "unverified-blocked"}
+            entry["version"] = {"status": vstate[version["status"]], "version": p.version, "reason": p.reason or None}
+            if version["status"] == "blocked":
+                problems.append(f"{name}: [{version['code']}] {version['message']}")
+            elif version["status"] == "allowed":
+                notes.append(f"{name}: [{version['code']}] {version['message']}")
             pre = adapter.preflight()
+            entry["preflight"] = {"code": pre.get("code"), "blocking": bool(pre.get("blocking"))} if pre else "ok"
             if pre and pre.get("blocking"):
                 problems.append(f"{name}: [{pre.get('code')}] {pre.get('message')}")
             elif pre:
                 notes.append(f"{name}: [{pre.get('code')}] {pre.get('message')}")
+            usable = version["status"] != "blocked" and not (pre and pre.get("blocking"))
+            entry["available_tasks"] = list(adapter.tasks) if usable else []
         except BridgeError as exc:
             problems.append(f"{name}: {exc.message}")
     pandoc = cfg.get("pandoc_bin")
@@ -221,7 +244,7 @@ def _doctor(cfg, data_dir):
         problems.append(f"数据目录不可写：{data_dir}（{exc.strerror}）")
     emit({"event": "doctor", "ok": not problems, "problems": problems, "notes": notes, "config_path": cfg["_path"],
           "data_dir": data_dir, "cli": os.path.realpath(sys.argv[0]) if sys.argv and sys.argv[0] else None,
-          "version": __version__, "main_agents": cfg.get("main_agents"),
+          "version": __version__, "main_agents": cfg.get("main_agents"), "workers": workers,
           "default_worker": cfg.get("default_worker"),
           "default_worker_by_host": cfg.get("default_worker_by_host") or {},
           "timeout_minutes": cfg.get("timeout_minutes"), "cleanup": cfg.get("cleanup")})

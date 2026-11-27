@@ -95,7 +95,7 @@ class Dsh(unittest.TestCase):
     def test_old_version_uses_env_only(self):
         rc, ev = self.send(env={"FAKE_DSH_VERSION": "0.2.1-rc.5"})
         self.assertEqual(rc, 2)                                      # 不在已验证范围
-        self.assertEqual(ev[-1]["code"], "worker_unavailable")
+        self.assertEqual(ev[-1]["code"], "version_unverified")
         with open(self.cfg_path, encoding="utf-8") as fh:
             cfg = json.load(fh)
         cfg["workers"]["deepseek"]["allow_unverified_version"] = True

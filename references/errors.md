@@ -31,7 +31,9 @@ final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop
 | `not_configured` | 读 `setup.md` |
 | `data_dir_required` | 首次部署没传数据目录：先问用户放哪里，再用 `--data-dir` 重新 setup |
 | `bad_config` / `bad_argument` | 配置或参数值不合法，按 message 修正或重新 setup。主窗口名、执行方名只能用字母、数字、`. _ -`；会话 ID 不能含 `#` 和空白 |
-| `worker_unavailable` / `unknown_worker` | 跑 `doctor`，必要时重新 setup。Claude 执行方版本不在已验证范围、或发现托管配置时也报这个，见 `hosts.md` |
+| `worker_unavailable` / `unknown_worker` | 跑 `doctor`，必要时重新 setup。发现 Claude 托管配置时也报这个，见 `hosts.md` |
+| `version_unverified` | 执行方版本不在已验证范围（`version`、`reason`）。告诉用户；重新实测后可以在配置里加 `"allow_unverified_version": true`（Codex 的下限不能覆盖）。放行的未验证版本只在 accepted 的 `warnings` 里提醒 |
+| `version_probe_failed` | 读不到执行方版本（没启动、超时、非 0 退出、没有版本号）；可执行文件可能失效，跑 `doctor`。配置覆盖也放行不了 |
 | `project_missing` / `request_unreadable` / `request_empty` | 修正参数 |
 | `attachment_missing` / `attachment_unreadable` / `pandoc_missing` | 见 `attachments.md` |
 | `busy` | 同一个 run 正在跑另一轮，或（写入任务）同一个目录正被另一个写入任务使用；等它结束 |

@@ -1,17 +1,22 @@
-"""执行方 adapter 登记表。新增执行方：写 adapters/<name>.py，再在这里登记。"""
+"""执行方 adapter 登记表。新增执行方：写 adapters/<name>.py（类上声明 spec），再加进 ADAPTERS。
+
+REGISTRY 由 spec.build_registry 构建：导入时就校验声明（重复、别名冲突、任务缺隔离配置、版本线重复）。
+"""
 
 from ..errors import BridgeError
 from .claude import ClaudeAdapter
 from .codex import CodexAdapter
 from .dsh import DshAdapter
 from .opencode import OpenCodeAdapter
+from .spec import build_registry
 
-REGISTRY = {
-    "codex": CodexAdapter,
-    "opencode": OpenCodeAdapter,   # DeepSeek 等模型通过 OpenCode 接入
-    "claude": ClaudeAdapter,       # Claude Code 当执行方（主窗口是 Codex 等时用）
-    "dsh": DshAdapter,             # DeepSeek 官方 harness（DeepSeek Harness headless）
-}
+ADAPTERS = (CodexAdapter, OpenCodeAdapter, ClaudeAdapter, DshAdapter)
+REGISTRY, SETUP_ALIASES = build_registry(ADAPTERS)   # adapter 名 → 类；setup 别名 → adapter 名
+
+
+def spec_of(kind):
+    cls = REGISTRY.get(kind)
+    return cls.spec if cls else None
 
 
 def get_adapter(worker_cfg):

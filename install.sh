@@ -26,36 +26,45 @@ CHECK_ONLY=0
 
 check_tools() {
   # 只检查、不安装。缺什么、怎么装见 INSTALL.md
+  # 必需项（git、Python 3.9+、ps）由这里自己检查；执行方名单由源码里的注册表给出（不维护第二份名单）
   local extra="$HOME/.local/node/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$HOME/.npm-global/bin"
   local PATH="$PATH:$extra"
-  local missing=0
+  local missing=0 py_ok=0
   row() { printf '%-8s %-12s %s\n' "$1" "$2" "$3"; }
   echo "agent-bridge 依赖检查（不会安装任何东西；安装方式见 INSTALL.md）"
   if command -v git >/dev/null; then row ok git "$(git --version)"; else row missing git "必需"; missing=1; fi
-  if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)'; then
-    row ok python3 "$(python3 --version 2>&1)"
+  if command -v python3 >/dev/null && python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' 2>/dev/null; then
+    row ok python3 "$(python3 --version 2>&1)"; py_ok=1
   else row missing python3 "必需 3.9+"; missing=1; fi
-  # 各类 agent（主窗口、执行方）都是选装：只列出状态，不提醒、不算缺失
-  local cv ov
-  cv="未安装（选装）"; if command -v claude >/dev/null; then cv="$(claude --version 2>/dev/null | head -1)"; fi
-  row agent claude "$cv"
-  cv="未安装（选装）"
-  if command -v codex >/dev/null; then
-    cv="$(codex --version 2>/dev/null | head -1)"
-    if codex login status >/dev/null 2>&1; then cv="$cv，已登录"; else cv="$cv，未登录"; fi
-  fi
-  row agent codex "$cv"
-  ov="未安装（选装）"
-  if command -v opencode >/dev/null; then
-    ov="$(opencode --version 2>/dev/null | head -1)"
-    if opencode auth list 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -qi deepseek; then ov="$ov，已配置 DeepSeek"
-    else ov="$ov，未配置 DeepSeek"; fi
-  fi
-  row agent opencode "$ov"
-  if command -v node >/dev/null; then row agent node "$(node --version)"; else row agent node "未安装（用 npm 装 Codex / OpenCode 时才需要）"; fi
+  # 运行器用 ps 确认执行方进程组是否真的退出了
+  if command -v ps >/dev/null; then row ok ps "系统自带"; else row missing ps "系统工具缺失"; missing=1; fi
   if command -v pandoc >/dev/null; then row ok pandoc "$(pandoc --version | head -1)"
   else row warn pandoc "可选：docx 附件需要它"; fi
-  if command -v pgrep >/dev/null; then row ok pgrep "系统自带"; else row missing pgrep "系统工具缺失"; missing=1; fi
+  # 各类 agent（主窗口、执行方）都是选装：只列出状态，不提醒、不算缺失
+  if [ $py_ok -eq 1 ]; then
+    # 用本仓库的源码入口（不是 PATH 上可能是旧版的 agent-bridge），跳过模型发现
+    local detected
+    if detected="$(python3 "$SRC/scripts/agent-bridge" setup --detect --no-models 2>/dev/null)"; then
+      printf '%s' "$detected" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+names = {"ok": "已验证", "unverified": "未验证的版本", "probe_failed": "读不到版本"}
+for kind in d.get("workers_supported_now", []):
+    info = d["agents"].get(kind)
+    if not info:
+        print("%-8s %-12s %s" % ("agent", kind, "未安装（选装）"))
+        continue
+    v = info.get("version") or {}
+    state = "比已验证的版本新" if v.get("newer") else names.get(v.get("status"), "")
+    print("%-8s %-12s %s（%s） %s" % ("agent", kind, v.get("version") or "?", state, info["bin"]))
+'
+    else
+      row warn agents "执行方探测失败（不影响安装）"
+    fi
+  else
+    row skip agents "需要 Python 3.9+ 才能列出执行方"
+  fi
+  if command -v node >/dev/null; then row agent node "$(node --version)"; else row agent node "未安装（用 npm 装 Codex / OpenCode 时才需要）"; fi
   [ $missing -eq 0 ] && echo "总结：必需项齐全，可以运行 ./install.sh" || echo "总结：有必需项缺失，见上面的 missing"
   return $missing
 }

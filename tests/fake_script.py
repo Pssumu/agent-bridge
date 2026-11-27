@@ -2,7 +2,7 @@
 """按脚本输出的通用假执行方 CLI，给 tests/test_adapters.py 刻画各 adapter 的事件处理用。
 
 FAKE_SCRIPT 指向一个 JSON 文件：
-  {"version": "1.2.3",            # `--version` 的输出（缺省则 `--version` 输出空行）
+  {"version": "1.2.3",            # `--version` 的输出（缺省用 FAKE_SCRIPT_VERSION，再缺省输出空行）
    "raw": ["ff fe 0a", ...],      # 先输出的原始字节（十六进制，可选）
    "lines": ["...", ...],         # 依次输出到 stdout 的行；"{SID}" 换成会话 ID
    "sleep": {"1": 1.5},           # 输出第 N 行（从 0 起）之后睡几秒
@@ -24,7 +24,7 @@ argv = sys.argv[1:]
 with open(os.environ["FAKE_SCRIPT"], encoding="utf-8") as fh:
     script = json.load(fh)
 if argv == ["--version"]:
-    print(script.get("version", ""))
+    print(script.get("version", os.environ.get("FAKE_SCRIPT_VERSION", "")))
     sys.exit(0)
 sys.stdin.read()
 log = os.environ.get("FAKE_SCRIPT_LOG")

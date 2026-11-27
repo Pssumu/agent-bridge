@@ -42,11 +42,8 @@ class RoundResult:
     diagnostics: list = field(default_factory=list)
     error: Optional[str] = None      # adapter 自身出错（如读取输出失败）
     # 会话 ID 冲突：{"first": 首个确认的 ID（续接时为预期 ID）, "got": 冲突 ID, "event": 事件类型}。
-    # adapter 发现冲突要立即停止执行方进程组；native_session_id 仍返回首个确认的 ID。
+    # 运行器发现冲突时立即停止执行方进程组；native_session_id 仍返回首个确认的 ID。
     session_conflict: Optional[dict] = None
-    # 执行方自身的基础设施故障（例如它的只读沙箱没套上）：{"code": ..., "message": ..., ...}。
-    # 只放 adapter 能可靠识别的信号；执行方业务上回 verdict=blocked 不算。
-    infrastructure_error: Optional[dict] = None
     # 不足以判失败、但主窗口应该告诉用户的迹象（例如执行方在回复里转述了沙箱报错）
     warnings: list = field(default_factory=list)
     # 输出超限：{"stream", "limit", "limit_bytes", "bytes", "truncated"}

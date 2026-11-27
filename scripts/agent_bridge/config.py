@@ -92,11 +92,5 @@ def worker_config(cfg, name=None, host=None):
     return name, wcfg
 
 
-def check_not_self(host, worker, wcfg):
-    """兼容旧的导入位置；规则见 identity.py。"""
-    from .identity import check_not_self as check
-    check(host, worker, wcfg)
-
-
 def skill_file(*parts):
     return os.path.join(SKILL_ROOT, *parts)

@@ -21,7 +21,7 @@
 import json
 import os
 
-from .base import Adapter, RoundRequest, RoundResult  # noqa: F401
+from .base import Adapter, RoundRequest, RoundResult
 from .runner import run_stream
 from .spec import AdapterSpec, TaskSpec, VersionPolicy
 from .textjson import extract_json

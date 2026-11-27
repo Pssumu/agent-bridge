@@ -68,10 +68,6 @@ class SessionStore:
             value.update(worker=worker, task=task or "review")
         data["bindings"][key] = value
 
-    @staticmethod
-    def unbind(data, key, run_id):
-        if key and (data["bindings"].get(key) or {}).get("run_id") == run_id:
-            del data["bindings"][key]
 
 
 def split_host_key(key):

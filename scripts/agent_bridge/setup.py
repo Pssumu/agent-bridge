@@ -16,9 +16,8 @@ from .hosts import HOSTS, child_env, check_name
 from .identity import is_self, worker_agent
 
 EXTRA_PATHS = ["~/.local/node/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"]
-# 执行方名字 → adapter 的默认映射来自各 adapter 的 spec.setup_aliases（如 deepseek → dsh、deepseek-oc → opencode）。
-# 只影响新加的执行方：已有配置里的执行方保留原来的 adapter（见 run() 里的解析顺序）。
-ADAPTER_ALIASES = SETUP_ALIASES
+# 执行方名字 → adapter 的默认映射（SETUP_ALIASES）来自各 adapter 的 spec.setup_aliases，
+# 如 deepseek → dsh、deepseek-oc → opencode。只影响新加的执行方：已有配置里的执行方保留原来的 adapter。
 KNOWN_HOSTS = tuple(HOSTS)
 
 
@@ -88,7 +87,7 @@ def detect(models=True):
         "python": sys.version.split()[0],
         "agents": agents,
         "workers_supported_now": sorted(REGISTRY),
-        "worker_aliases": ADAPTER_ALIASES,
+        "worker_aliases": SETUP_ALIASES,
     }
 
 
@@ -160,7 +159,7 @@ def run(args):
         cfg["data_dir"] = _ask("数据目录", args.data_dir or cfg.get("data_dir"))
         cfg["main_agents"] = [s.strip() for s in _ask(
             "主窗口 agent（逗号分隔）", ",".join(args.main_agents or cfg["main_agents"])).split(",") if s.strip()]
-        aliases = "、".join(f"{k}（经 {v}）" for k, v in ADAPTER_ALIASES.items())
+        aliases = "、".join(f"{k}（经 {v}）" for k, v in SETUP_ALIASES.items())
         print(f"本机探测到的 agent：{', '.join(found['agents']) or '无'}；"
               f"目前可当执行方的：{', '.join(REGISTRY)}，以及 {aliases}")
         existing_names = list(prev_workers)
@@ -191,11 +190,11 @@ def run(args):
     for name in workers:
         prev = prev_workers.get(name, {})
         # 显式 --adapter > 已有配置 > 内置别名 > 同名 adapter：改了内置别名也不会悄悄换掉已有执行方的实现
-        adapter = explicit_adapters.get(name) or prev.get("adapter") or ADAPTER_ALIASES.get(name) \
+        adapter = explicit_adapters.get(name) or prev.get("adapter") or SETUP_ALIASES.get(name) \
             or (name if name in REGISTRY else None)
         if adapter not in REGISTRY:
             raise BridgeError("unsupported_worker", f"{name} 暂时不能当执行方",
-                              supported=sorted(REGISTRY), aliases=ADAPTER_ALIASES)
+                              supported=sorted(REGISTRY), aliases=SETUP_ALIASES)
         info = dict(found["agents"].get(adapter, {}))
         prefix = model_prefix(name, adapter)
         if prefix:

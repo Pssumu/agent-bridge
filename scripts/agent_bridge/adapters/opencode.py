@@ -13,10 +13,10 @@
 import json
 import os
 
-from .base import Adapter, RoundRequest, RoundResult  # noqa: F401
+from .base import Adapter, RoundRequest, RoundResult
 from .runner import run_stream
 from .spec import AdapterSpec, TaskSpec, VersionPolicy
-from .textjson import extract_json  # noqa: F401  （保留旧的导入位置）
+from .textjson import extract_json
 
 REVIEW_AGENT = "bridge-review"
 IMPLEMENT_AGENT = "bridge-implement"

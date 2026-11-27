@@ -487,7 +487,7 @@ def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, ar
         "round": str(n), "request": body.strip(),
     }
     prompt = _render(spec["first"] if n == 1 else spec["next"], values)
-    if not getattr(adapter, "enforces_schema", True):
+    if not adapter.enforces_schema:
         with open(schema_path, encoding="utf-8") as fh:
             schema_text = fh.read().strip()
         prompt += ("\n\n=== 回复格式（必须遵守）===\n最后只输出一个符合下面 JSON Schema 的 JSON 对象，"
@@ -751,9 +751,6 @@ def _evaluate(result, expected, reply_tmp, schema_path):
                               **result.output_limit), None
     if result.error:
         return "failed", {"code": "reader_failed", "message": result.error}, None
-    if result.infrastructure_error:
-        # 执行方自己的隔离环境出了问题（如只读沙箱没套上）：即使它正常收尾、回复合法，结论也不可信
-        return "failed", dict(result.infrastructure_error), None
     if result.timed_out:
         return "timeout", {"code": "timeout", "message": "执行方超时，已停止"}, None
     if not result.native_session_id:

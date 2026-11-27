@@ -11,7 +11,6 @@ setup / doctor / send / resume 都从这里读，不再各自维护名单。
 """
 
 from dataclasses import dataclass, field
-from typing import Optional
 
 TASK_NAMES = ("review", "implement")
 ISOLATION_KINDS = ("sandbox", "tool_permissions")   # 系统沙箱 / 执行方自己的工具权限
@@ -52,7 +51,6 @@ class AdapterSpec:
     known_locations: tuple = ()   # 不在 PATH 里时的常见安装位置
     # setup 新建执行方时的默认映射：别名 → {"model_prefix": ...}（只在别名对应这个 adapter 时生效）
     setup_aliases: dict = field(default_factory=dict)
-    display: Optional[str] = None
 
 
 class RegistryError(Exception):

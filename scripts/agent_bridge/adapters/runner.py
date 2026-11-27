@@ -123,10 +123,6 @@ class StreamRun:
         return self.proc.returncode if self.proc else None
 
     @property
-    def timed_out(self):
-        return "timeout" in self.stop_reasons
-
-    @property
     def reported_timeout(self):
         """超时只在没有更高优先级原因（冲突、输出超限）时才算主结果。"""
         return self.stop_reason == "timeout"

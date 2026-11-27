@@ -118,6 +118,7 @@ else
     [ -e "$SRC/$item" ] && cp -R "$SRC/$item" "$TARGET/"
   done
   find "$TARGET" -name '__pycache__' -type d -prune -exec rm -rf {} +
+  rm -rf "$TARGET/docs/plans"   # 开发过程的方案记录，运行时不需要
   if [ "$NAME" != agent-bridge ]; then
     python3 - "$TARGET/SKILL.md" "$NAME" <<'PYEOF'
 import re, sys

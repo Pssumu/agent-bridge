@@ -130,8 +130,6 @@ class DshAdapter(Adapter):
         state = {"reason": None, "final": None, "texts": []}
 
         def on_event(event, run):
-            if not isinstance(event, dict):
-                return True
             kind = event.get("type")
             if kind in ("session", "final") and event.get("sessionId"):
                 if not run.session(event["sessionId"], kind):

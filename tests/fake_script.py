@@ -3,6 +3,7 @@
 
 FAKE_SCRIPT 指向一个 JSON 文件：
   {"version": "1.2.3",            # `--version` 的输出（缺省则 `--version` 输出空行）
+   "raw": ["ff fe 0a", ...],      # 先输出的原始字节（十六进制，可选）
    "lines": ["...", ...],         # 依次输出到 stdout 的行；"{SID}" 换成会话 ID
    "sleep": {"1": 1.5},           # 输出第 N 行（从 0 起）之后睡几秒
    "reply": "...",                # 有 -o 参数时写进这个文件（Codex 的回复文件）
@@ -35,6 +36,9 @@ if "exec" in argv and "resume" in argv:
     sid = argv[-2]
 sid = os.environ.get("FAKE_SCRIPT_FORCE_SID", sid)
 
+for chunk in script.get("raw", []):
+    sys.stdout.buffer.write(bytes.fromhex(chunk))
+    sys.stdout.buffer.flush()
 for i, line in enumerate(script.get("lines", [])):
     sys.stdout.write(line.replace("{SID}", sid) + "\n")
     sys.stdout.flush()

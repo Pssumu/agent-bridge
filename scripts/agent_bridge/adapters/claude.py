@@ -119,8 +119,6 @@ class ClaudeAdapter(Adapter):
         results = []
 
         def on_event(event, run):
-            if not isinstance(event, dict):
-                return True
             sid = event.get("session_id")
             if sid and not run.session(sid, event.get("type")):
                 return False

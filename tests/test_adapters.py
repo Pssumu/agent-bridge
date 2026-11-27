@@ -223,18 +223,27 @@ class Characterize(Harness):
                 self.assertFalse(r.completed)
                 self.assertEqual(r.native_session_id, "sid-new")
 
-    def test_non_object_frames_current_behavior(self):
-        """合法 JSON 但不是对象的帧：Claude / dsh 忽略；Codex / OpenCode 记为读取失败（第 3 步统一前的现状）。"""
+    def test_non_object_frames_ignored(self):
+        """合法 JSON 但不是对象的帧：所有 adapter 都忽略，诊断里记一条（带计数），不算读取失败。"""
         for kind, script in OK_SCRIPTS.items():
             with self.subTest(kind):
-                self.script(dict(script, lines=["[1, 2]", "42"] + script["lines"]))
+                self.script(dict(script, lines=["[1, 2]", "42", '"s"'] + script["lines"]))
                 r = self.run_adapter(self.adapter(kind))
-                if kind in ("claude", "dsh"):
-                    self.assertTrue(r.completed)
-                    self.assertIsNone(r.error)
-                else:
-                    self.assertFalse(r.completed)
-                    self.assertIn("读取执行方输出失败", r.error)
+                self.assertTrue(r.completed, r)
+                self.assertIsNone(r.error)
+                notes = [d for d in r.diagnostics if d.get("type") == "non_object_frame"]
+                self.assertEqual(len(notes), 1)
+                self.assertEqual(notes[0]["count"], 3)
+
+    def test_stdout_logged_byte_for_byte(self):
+        """stdout 按原始字节落盘：无效 UTF-8 不被替换成 U+FFFD。"""
+        for kind, script in OK_SCRIPTS.items():
+            with self.subTest(kind):
+                self.script(dict(script, raw=["ff fe 0a"]))
+                r = self.run_adapter(self.adapter(kind))
+                self.assertTrue(r.completed)
+                with open(os.path.join(os.path.dirname(r.reply_path), "stdout.jsonl"), "rb") as fh:
+                    self.assertTrue(fh.read().startswith(b"\xff\xfe\n"))
 
     def test_timeout(self):
         for kind, script in OK_SCRIPTS.items():

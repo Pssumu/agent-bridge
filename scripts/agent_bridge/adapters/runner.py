@@ -8,7 +8,8 @@ adapter 只负责“怎么调用这个 agent”（命令、环境、事件含义
   首次确认时调用 on_session_id（执行方还在运行时就回调，尽早落盘）；
 - 超时、中断（BaseException）时停止整个进程组，收尾时清理残留子进程、关管道。
 
-事件处理函数 on_event(event, ctx)：event 是 json.loads 的结果（不一定是对象）；
+事件处理函数 on_event(event, ctx)：event 一定是 JSON 对象（dict）。不是 JSON 的行、合法 JSON 但不是对象的帧
+（数组、数字、字符串）都不交给 adapter；后者记一条诊断。stdout 按原始字节落盘（不做有损解码）。
 返回 False 表示停止读取。函数里抛出的异常按“读取执行方输出失败”处理（同时停止执行方）。
 ctx.session(sid, kind) 报告 adapter 认可的会话 ID，返回 False 表示冲突（运行器已停止执行方）。
 """
@@ -33,6 +34,15 @@ class StreamRun:
         self.error = None
         self.diag = []
         self.timed_out = False
+
+    def note_non_object(self, event):
+        """合法 JSON 但不是对象的帧：忽略。诊断里只记一条，后面的只计数，避免刷屏。"""
+        for d in self.diag:
+            if d.get("type") == "non_object_frame":
+                d["count"] += 1
+                return
+        self.diag.append({"type": "non_object_frame", "count": 1, "sample": json.dumps(event)[:100],
+                          "message": "执行方输出了不是 JSON 对象的帧，已忽略"})
 
     def session(self, sid, kind):
         first = self.sid or self.req.native_session_id
@@ -60,7 +70,7 @@ def run_stream(req, cmd, env, on_event):
     """启动执行方并跑完一轮，返回 StreamRun。父进程被中断时停止执行方后原样抛出。"""
     run = StreamRun(req)
     deadline = time.monotonic() + req.timeout_s
-    with open(req.stdout_path, "w", encoding="utf-8") as out, \
+    with open(req.stdout_path, "wb") as out, \
             open(req.stderr_path, "w", encoding="utf-8") as err:
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
@@ -71,12 +81,14 @@ def run_stream(req, cmd, env, on_event):
         def pump():
             try:
                 for raw in proc.stdout:
-                    line = raw.decode("utf-8", errors="replace")
-                    out.write(line)
+                    out.write(raw)   # 原样落盘：证据里保留执行方真实输出的字节
                     out.flush()
                     try:
-                        event = json.loads(line)
+                        event = json.loads(raw.decode("utf-8", errors="replace"))
                     except ValueError:
+                        continue
+                    if not isinstance(event, dict):
+                        run.note_non_object(event)
                         continue
                     if on_event(event, run) is False:
                         return

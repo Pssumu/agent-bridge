@@ -119,6 +119,7 @@ python3 -m unittest discover -s tests -v
 - 输出上限：stdout / stderr 各 8 MiB、单行 2 MiB（实测最长的 Codex 审核约 317 KB、单行约 54 KB）；超限报 `output_limit_exceeded`。
 - 合法 JSON 但不是对象的输出行一律忽略（以前 Codex / OpenCode 会记成 `reader_failed`）；stdout.jsonl 按原始字节保存。
 - “不派给自己”按实际启动的 agent 程序判断，配置里执行方的 `agent` 必须和它的 adapter 一致。
+- Claude 执行方新增写入任务（`--task implement`，主窗口不是 Claude 时）：只放开 Edit / Write，预先批准只限项目目录，没有 Bash；见 `references/implement.md`。
 
 升级：暂停派发、确认 `list` 里没有运行中的 run → 备份配置和数据目录 → `./install.sh --mode copy --no-setup --force` → `agent-bridge doctor`（会显示每个执行方的版本状态和隔离机制）。
 

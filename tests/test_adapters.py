@@ -556,6 +556,66 @@ class RunnerEdgeCases(unittest.TestCase):
                 self.assertIn(observed["cleanup"]["state"], ("gone", "zombies_only"), observed)
                 self.assertNotEqual(observed["cleanup"].get("detail"), "pipe_held")
 
+    def test_late_reader_closes_held_pipes_without_touching_evidence(self):
+        """管道被逃出进程组的进程占着时：运行器有界返回（pipe_held），不抢关读线程正在读的管道；
+        占用者退出、读线程读到 EOF 后由读线程关闭 stdout / stderr 管道；迟到的输出不写进已关闭的证据日志。"""
+        from unittest import mock
+        from agent_bridge.adapters import runner
+        pidfile = os.path.join(self.tmp, "escaped.pid")
+        child = ("import os,signal,time\n"
+                 "def bye(*_):\n"
+                 "    os.write(1, b'{\"late\": 1}\\n'); os.write(2, b'late'); os._exit(0)\n"
+                 "signal.signal(signal.SIGTERM, bye)\n"
+                 "time.sleep(120)\n")
+        code = ("import subprocess,sys\n"
+                f"p = subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True)\n"
+                f"with open({pidfile!r}, 'w') as fh:\n"
+                "    fh.write(str(p.pid))\n")
+
+        def read(name):
+            with open(os.path.join(self.tmp, name), "rb") as fh:
+                return fh.read()
+
+        pid, exited = None, False
+        try:
+            with mock.patch.object(runner, "READER_JOIN", 1):
+                begin = time.monotonic()
+                run, seen = self.run_stream(code)
+                self.assertLess(time.monotonic() - begin, 15)
+            with open(pidfile) as fh:
+                pid = int(fh.read())
+            self.assertTrue(run.pipe_held)
+            self.assertEqual((run.cleanup["state"], run.cleanup.get("detail")), ("unverified", "pipe_held"))
+            # 读线程还阻塞在读：主线程没有抢关
+            self.assertFalse(run.proc.stdout.closed)
+            self.assertFalse(run.proc.stderr.closed)
+            self.assertTrue(run.proc.stdin.closed)
+            # 返回时的证据和结果（日志里可能已有执行方的正常输出，不假定为空）
+            before = {"out": read("out"), "err": read("err"), "seen": list(seen), "error": run.error,
+                      "stop_reason": run.stop_reason, "output_limit": run.output_limit,
+                      "diag": [dict(d) for d in run.diag]}
+            os.kill(pid, signal.SIGTERM)       # 占用者写一点迟到输出后退出，读线程随之读到 EOF
+            end = time.monotonic() + 10
+            while time.monotonic() < end and not (run.proc.stdout.closed and run.proc.stderr.closed):
+                time.sleep(0.05)
+            self.assertTrue(run.proc.stdout.closed)
+            self.assertTrue(run.proc.stderr.closed)
+            exited = True                      # 占用者已退出（管道到了 EOF）：清理时不再按旧 PID 发信号
+            # 证据在返回时已冻结：迟到的输出不写日志、不交给 adapter、不改动结果
+            after = {"out": read("out"), "err": read("err"), "seen": list(seen), "error": run.error,
+                     "stop_reason": run.stop_reason, "output_limit": run.output_limit,
+                     "diag": [dict(d) for d in run.diag]}
+            self.assertEqual(after, before)
+        finally:
+            if not exited:
+                if pid is None and os.path.exists(pidfile):
+                    with open(pidfile) as fh:
+                        text = fh.read()
+                    pid = int(text) if text.isdigit() else None
+                if pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+
     def test_interrupt_during_on_spawn_keeps_interrupt_and_cleanup(self):
         def boom(_info):
             raise KeyboardInterrupt

@@ -253,16 +253,30 @@ class Phase2(unittest.TestCase):
         rc, ev = self.send()
         self.assertEqual((rc, ev[-1]["error"]["code"]), (1, "reply_too_large"))
 
+    @staticmethod
+    def _reap(p):
+        """测试自己开的 Popen 由测试负责收尾：进程还在就杀掉并回收，再关闭 stdout 管道。"""
+        if p.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=30)
+        if p.stdout is not None:
+            p.stdout.close()
+
     def test_sigterm_records_cleanup(self):
         self.script(dict(CODEX_OK, lines=CODEX_OK["lines"][:1], hang=60))
         p = subprocess.Popen([sys.executable, CLI, "send", "--host", "claude", "--project", self.project,
                               "--request-file", self.req, "--host-session", "s1"],
                              stdout=subprocess.PIPE, text=True, env=self.env)
-        self.assertIn('"accepted"', p.stdout.readline())
-        time.sleep(0.8)
-        p.send_signal(signal.SIGTERM)
-        rest = p.stdout.read().strip().splitlines()
-        p.wait(timeout=60)
+        try:                                     # 断言失败也要停掉 CLI、关闭 stdout 管道（在 tearDown 删目录之前）
+            self.assertIn('"accepted"', p.stdout.readline())
+            time.sleep(0.8)
+            p.send_signal(signal.SIGTERM)
+            rest = p.stdout.read().strip().splitlines()
+            p.wait(timeout=60)
+        finally:
+            self._reap(p)
         final = json.loads(rest[-1])
         self.assertEqual((final["status"], p.returncode), ("interrupted", 143))
         self.assertEqual(final["stop_reason"], "signal")
@@ -317,8 +331,8 @@ class Phase2(unittest.TestCase):
         first = subprocess.Popen([sys.executable, CLI, "send", "--host", "claude", "--worker", "oc", "--task",
                                   "implement", "--project", self.project, "--request-file", self.req,
                                   "--host-session", "a"], stdout=subprocess.PIPE, text=True, env=self.env)
-        self.assertIn('"accepted"', first.stdout.readline())
         try:
+            self.assertIn('"accepted"', first.stdout.readline())
             rc, ev = self.impl_send("b", "--new")
             self.assertEqual((rc, ev[-1]["code"]), (2, "busy"), ev)
             self.assertIn("目录", ev[-1]["message"])
@@ -327,8 +341,7 @@ class Phase2(unittest.TestCase):
             rc, ev = self.send(session="c")
             self.assertEqual(rc, 0, ev)
         finally:
-            first.kill()
-            first.wait()
+            self._reap(first)                    # 杀掉、回收，并关闭 stdout 管道
 
     def test_implement_pending_marker_blocks_other_implement_and_warns_review(self):
         self.script({"lines": oc_lines(IMPL_REPLY), "child": {"setsid": True}})

@@ -146,6 +146,17 @@ def run_stream(req, cmd, env, on_event):
     stopped = threading.Event()        # 看门狗执行完停止流程
     finished = threading.Event()       # 主线程不再需要看门狗
     deadline = time.monotonic() + req.timeout_s
+    # 管道和证据日志的关闭责任（单一关闭者）：
+    # - 主线程收尾时，已读完（或读线程没启动）的流由主线程关管道；
+    # - 还在阻塞读的流不能抢关描述符，主线程只把 handed_off 标上，读线程退出时自己关管道；
+    # - 证据日志一律由主线程在返回前关闭，同时标上 sealed（本轮结果在返回时冻结）。
+    # 读线程的一切“发布”——写证据日志、记输出超限、记读取错误 / 诊断、请求停止——都在 io_lock 下
+    # 先看 sealed 再做；sealed 之后迟到的读线程只排空管道，不再改动日志和结果。
+    # io_lock 里只做写文件、改字段、关描述符，不做 os.read，也不碰事件队列。
+    # done[stream] 与 handed_off[stream] 也都在 io_lock 下读写，保证每条管道恰好被关一次。
+    io_lock = threading.Lock()
+    sealed = threading.Event()
+    handed_off = {"stdout": False, "stderr": False}
 
     out = open(req.stdout_path, "wb")
     err = open(req.stderr_path, "wb")
@@ -163,24 +174,42 @@ def run_stream(req, cmd, env, on_event):
     observed = getattr(req, "observed", None)
 
     def over_limit(stream, limit_name, nbytes, truncated):
+        """记输出超限并请求停止。调用方必须持有 io_lock 并已确认没有 sealed（见 frame_limit / keep_within）。"""
         if run.output_limit is None:
             run.output_limit = {"stream": stream, "limit": limit_name, "limit_bytes": limits[limit_name],
                                 "bytes": nbytes, "truncated": truncated}
         run.request_stop("output_limit_exceeded")
 
+    def frame_limit(nbytes):
+        with io_lock:
+            if not sealed.is_set():
+                over_limit("stdout", "frame", nbytes, True)
+
     def keep_within(stream, fh, total, chunk):
         """把这一块里限额以内的部分写进证据日志；超出限额（含“恰好写满之后再来的字节”）就报超限。
-        返回这一块里能交给解析器的部分（超限后为空）。"""
-        room = limits[stream] - total
-        if len(chunk) <= room:
-            fh.write(chunk)
-            fh.flush()
-            return chunk
-        if room > 0:
-            fh.write(chunk[:room])
-            fh.flush()
-        over_limit(stream, stream, total + len(chunk), True)
-        return b""
+        返回这一块里能交给解析器的部分（超限后为空）。
+        已 sealed（run_stream 收尾已关闭证据日志）时：只排空，不写日志、不再改动本轮结果。"""
+        with io_lock:
+            if sealed.is_set():
+                return b""
+            room = limits[stream] - total
+            if len(chunk) <= room:
+                fh.write(chunk)
+                fh.flush()
+                return chunk
+            if room > 0:
+                fh.write(chunk[:room])
+                fh.flush()
+            over_limit(stream, stream, total + len(chunk), True)
+            return b""
+
+    def reader_done(stream, pipe):
+        """读线程退出：标记读完；主线程已把这条管道交给读线程（它返回时这条流还在读）就由读线程关闭。"""
+        with io_lock:
+            done[stream].set()
+            orphaned = handed_off[stream]
+        if orphaned:
+            _close_quietly(pipe)
 
     def read_stdout():
         total, partial = 0, b""
@@ -198,24 +227,26 @@ def run_stream(req, cmd, env, on_event):
                 while b"\n" in partial:
                     line, partial = partial.split(b"\n", 1)
                     if len(line) > limits["frame"]:   # 完整的一行也要先按字节检查，再交给解析器
-                        over_limit("stdout", "frame", len(line), True)
+                        frame_limit(len(line))
                         break
                     _deliver(line)
                 if run.output_limit:
                     continue
                 if len(partial) > limits["frame"]:    # 还没读到换行的超长帧
-                    over_limit("stdout", "frame", len(partial), True)
+                    frame_limit(len(partial))
                     partial = b""
             if partial and not run.output_limit:
                 if len(partial) > limits["frame"]:
-                    over_limit("stdout", "frame", len(partial), True)
+                    frame_limit(len(partial))
                 else:
                     _deliver(partial)
         except Exception as exc:
-            run.error = run.error or f"读取执行方输出失败：{exc}"
-            run.request_stop("reader_failed", quick=True)
+            with io_lock:
+                if not sealed.is_set():
+                    run.error = run.error or f"读取执行方输出失败：{exc}"
+                    run.request_stop("reader_failed", quick=True)
         finally:
-            done["stdout"].set()
+            reader_done("stdout", proc.stdout)
 
     def _deliver(line):
         try:
@@ -241,9 +272,11 @@ def run_stream(req, cmd, env, on_event):
                     keep_within("stderr", err, total, chunk)
                 total += len(chunk)
         except Exception as exc:
-            run.diag.append({"type": "stderr", "message": f"读取执行方 stderr 失败：{exc}"})
+            with io_lock:
+                if not sealed.is_set():
+                    run.diag.append({"type": "stderr", "message": f"读取执行方 stderr 失败：{exc}"})
         finally:
-            done["stderr"].set()
+            reader_done("stderr", proc.stderr)
 
     def feed():
         try:
@@ -295,27 +328,33 @@ def run_stream(req, cmd, env, on_event):
         for t in started:
             if t is not dog:
                 _join(t, 0.5)
-        for pipe in (proc.stdout, proc.stderr, proc.stdin):
-            if pipe is None:
-                continue
-            reading = (pipe is proc.stdout and not done["stdout"].is_set()) or \
-                      (pipe is proc.stderr and not done["stderr"].is_set())
-            if reading:
-                continue                      # 仍被阻塞读取持有的管道不关（关了会让读线程出错）
-            try:
-                pipe.close()
-            except OSError:
-                pass
-        for fh in (out, err):
-            try:
-                fh.close()
-            except OSError:
-                pass
+        with io_lock:
+            for stream, pipe in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+                if done[stream].is_set():
+                    _close_quietly(pipe)      # 读完了，或读线程没启动（上面已标成读完）
+                else:
+                    # 仍被阻塞读取持有的管道不抢关（关了会让读线程出错、描述符还可能被复用）：
+                    # 交给读线程，它读到 EOF 或出错退出时自己关（见 reader_done）
+                    handed_off[stream] = True
+            # 证据日志在返回前关闭并封存结果；迟到的读线程在 io_lock 下看到 sealed，就不再写日志、不再改结果
+            sealed.set()
+            for fh in (out, err):
+                _close_quietly(fh)
+        _close_quietly(proc.stdin)
         if observed is not None:
             observed.update(cleanup=run.cleanup, stop_reason=run.stop_reason)
     if interrupted is not None:
         raise interrupted
     return run
+
+
+def _close_quietly(fh):
+    if fh is None:
+        return
+    try:
+        fh.close()
+    except OSError:
+        pass
 
 
 def _notify_spawn(req, run, proc):

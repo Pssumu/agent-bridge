@@ -7,6 +7,10 @@ FAKE_SCRIPT 指向一个 JSON 文件：
    "lines": ["...", ...],         # 依次输出到 stdout 的行；"{SID}" 换成会话 ID
    "sleep": {"1": 1.5},           # 输出第 N 行（从 0 起）之后睡几秒
    "reply": "...",                # 有 -o 参数时写进这个文件（Codex 的回复文件）
+   "child": {"ignore_term": true,  # 先启动一个子进程（pid 写进 FAKE_SCRIPT_CHILD）：
+             "setsid": false},     #   ignore_term 忽略 SIGTERM；setsid 逃出进程组并占着 stdout
+   "flood": {"stream": "stdout", "bytes": 100000, "newline": false},   # 最后灌一大段输出
+   "hang": 60,                    # 最后睡几秒
    "exit": 0}
 会话 ID：续接参数（--resume / --session / --session-id / codex 的 `resume ... <id> -`）给了就用它，
 否则 FAKE_SCRIPT_SID，再否则 "sid-new"。FAKE_SCRIPT_LOG 有值时追加一行 argv。
@@ -36,6 +40,17 @@ if "exec" in argv and "resume" in argv:
     sid = argv[-2]
 sid = os.environ.get("FAKE_SCRIPT_FORCE_SID", sid)
 
+child = script.get("child")
+if child:
+    import subprocess
+    code = "import signal,time\n"
+    if child.get("ignore_term"):
+        code += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    code += "time.sleep(120)\n"
+    proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=bool(child.get("setsid")))
+    if os.environ.get("FAKE_SCRIPT_CHILD"):
+        with open(os.environ["FAKE_SCRIPT_CHILD"], "w") as fh:
+            fh.write(str(proc.pid))
 for chunk in script.get("raw", []):
     sys.stdout.buffer.write(bytes.fromhex(chunk))
     sys.stdout.buffer.flush()
@@ -45,6 +60,22 @@ for i, line in enumerate(script.get("lines", [])):
     pause = (script.get("sleep") or {}).get(str(i))
     if pause:
         time.sleep(pause)
+flood = script.get("flood")
+if flood:
+    stream = sys.stdout.buffer if flood.get("stream", "stdout") == "stdout" else sys.stderr.buffer
+    piece = b"x" * 65536
+    left = flood["bytes"]
+    try:
+        while left > 0:
+            stream.write(piece[:left])
+            left -= len(piece)
+        if flood.get("newline"):
+            stream.write(b"\n")
+        stream.flush()
+    except BrokenPipeError:
+        pass
+if script.get("hang"):
+    time.sleep(script["hang"])
 if "-o" in argv and script.get("reply") is not None:
     with open(argv[argv.index("-o") + 1], "w", encoding="utf-8") as fh:
         fh.write(script["reply"])

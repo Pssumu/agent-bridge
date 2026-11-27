@@ -26,7 +26,7 @@ import re
 import subprocess
 import sys
 
-from .base import Adapter, RoundRequest, RoundResult
+from .base import Adapter, RoundRequest, RoundResult  # noqa: F401
 from .runner import run_stream
 
 READ_TOOLS = "Read,Grep,Glob"
@@ -144,12 +144,4 @@ class ClaudeAdapter(Adapter):
                     json.dump(r["structured_output"], fh, ensure_ascii=False)
             elif not r.get("is_error"):
                 run.diag.append({"type": "bridge", "message": "result 里没有结构化输出（structured_output）"})
-        return RoundResult(
-            exit_code=run.exit_code,
-            timed_out=run.reported_timeout,
-            native_session_id=run.sid,
-            completed=completed,
-            diagnostics=run.diag,
-            error=run.error,
-            session_conflict=run.conflict,
-        )
+        return run.result(completed=completed)

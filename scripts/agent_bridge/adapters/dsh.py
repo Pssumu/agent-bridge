@@ -23,7 +23,7 @@ import os
 import re
 import subprocess
 
-from .base import Adapter, RoundRequest, RoundResult
+from .base import Adapter, RoundRequest, RoundResult  # noqa: F401
 from .runner import run_stream
 from .textjson import extract_json
 
@@ -159,12 +159,4 @@ class DshAdapter(Adapter):
             if text.strip():
                 with open(req.reply_tmp, "w", encoding="utf-8") as fh:
                     fh.write(extract_json(text))
-        return RoundResult(
-            exit_code=run.exit_code,
-            timed_out=run.reported_timeout,
-            native_session_id=run.sid,
-            completed=completed,
-            diagnostics=run.diag,
-            error=run.error,
-            session_conflict=run.conflict,
-        )
+        return run.result(completed=completed)

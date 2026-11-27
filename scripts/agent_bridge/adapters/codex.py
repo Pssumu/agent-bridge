@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 
-from .base import Adapter, RoundRequest, RoundResult
+from .base import Adapter, RoundRequest, RoundResult  # noqa: F401
 from .runner import run_stream
 
 
@@ -153,13 +153,4 @@ class CodexAdapter(Adapter):
             return True
 
         run = run_stream(req, self.build_cmd(req), self.env(), on_event)
-        return RoundResult(
-            exit_code=run.exit_code,
-            timed_out=run.reported_timeout,
-            native_session_id=run.sid,
-            completed=state["completed"] and not run.error,
-            diagnostics=run.diag,
-            error=run.error,
-            session_conflict=run.conflict,
-            warnings=state["warnings"],
-        )
+        return run.result(completed=state["completed"], warnings=state["warnings"])

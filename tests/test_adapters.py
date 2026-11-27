@@ -7,9 +7,11 @@
 运行：python3 -m unittest tests.test_adapters -v
 """
 
+import contextlib
 import glob
 import json
 import os
+import signal
 import stat
 import sys
 import tempfile
@@ -103,7 +105,8 @@ class Harness(unittest.TestCase):
             json.dump(script, fh, ensure_ascii=False)
         os.environ["FAKE_SCRIPT"] = path
 
-    def run_adapter(self, adapter, native=None, timeout=30):
+    def run_adapter(self, adapter, native=None, timeout=30, limits=None, on_session_id=None, observed=None,
+                    spawned=None):
         self.n += 1
         rdir = os.path.join(self.tmp, f"r{self.n}")
         os.makedirs(rdir)
@@ -112,8 +115,9 @@ class Harness(unittest.TestCase):
                            reply_tmp=os.path.join(rdir, "reply.tmp.json"),
                            stdout_path=os.path.join(rdir, "stdout.jsonl"),
                            stderr_path=os.path.join(rdir, "stderr.log"), timeout_s=timeout,
-                           native_session_id=native,
-                           on_session_id=lambda sid: seen.append((sid, time.monotonic())))
+                           native_session_id=native, limits=limits, observed=observed,
+                           on_spawn=(spawned.append if spawned is not None else None),
+                           on_session_id=on_session_id or (lambda sid: seen.append((sid, time.monotonic()))))
         result = adapter.run_round(req)
         result.seen = seen
         result.ended = time.monotonic()
@@ -275,6 +279,162 @@ class Characterize(Harness):
         self.assertNotIn("--permission-mode", a.build_cmd(req, "p.yml", None))   # 探测失败：只靠环境变量
         self.assertNotIn("--permission-mode", a.build_cmd(req, "p.yml", (0, 2, 1)))
         self.assertEqual(a.env("review")["DSH_PERMISSION_MODE"], "read-only")
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class RunnerLimitsAndTermination(Harness):
+    """第 4 步：输出上限、进程终止状态、单一写入者、中断。用 codex adapter（事件最简单）代表所有 adapter。"""
+
+    def setUp(self):
+        super().setUp()
+        self.pidfile = os.path.join(self.tmp, "child.pid")
+        os.environ["FAKE_SCRIPT_CHILD"] = self.pidfile
+
+    def tearDown(self):
+        os.environ.pop("FAKE_SCRIPT_CHILD", None)
+        if os.path.exists(self.pidfile):
+            with open(self.pidfile) as fh:
+                pid = int(fh.read())
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, 9)
+        super().tearDown()
+
+    def child_pid(self):
+        with open(self.pidfile) as fh:
+            return int(fh.read())
+
+    def test_normal_round_reports_clean_cleanup(self):
+        self.script(OK_SCRIPTS["codex"])
+        spawned = []
+        r = self.run_adapter(self.adapter("codex"), spawned=spawned)
+        self.assertTrue(r.completed)
+        self.assertEqual(r.stop_reason, "completed")
+        self.assertIn(r.cleanup["state"], ("gone", "zombies_only"))
+        self.assertEqual(spawned[0]["pgid"], r.cleanup["pgid"])
+
+    def test_stdout_frame_without_newline_hits_frame_limit(self):
+        self.script(dict(OK_SCRIPTS["codex"], lines=OK_SCRIPTS["codex"]["lines"][:1],
+                         flood={"stream": "stdout", "bytes": 300000}, hang=60))
+        start = time.monotonic()
+        r = self.run_adapter(self.adapter("codex"), limits={"frame": 100000, "stdout": 10 << 20})
+        self.assertLess(time.monotonic() - start, 20)
+        self.assertEqual(r.stop_reason, "output_limit_exceeded")
+        self.assertEqual(r.output_limit["limit"], "frame")
+        self.assertFalse(r.completed)
+        self.assertFalse(r.timed_out)
+        self.assertIn(r.cleanup["state"], ("gone", "zombies_only"))
+
+    def test_stdout_total_limit_keeps_evidence_within_limit(self):
+        self.script(dict(OK_SCRIPTS["codex"], lines=OK_SCRIPTS["codex"]["lines"][:1],
+                         flood={"stream": "stdout", "bytes": 400000, "newline": True}, hang=60))
+        r = self.run_adapter(self.adapter("codex"), limits={"stdout": 200000, "frame": 10 << 20})
+        self.assertEqual((r.stop_reason, r.output_limit["stream"], r.output_limit["limit"]),
+                         ("output_limit_exceeded", "stdout", "stdout"))
+        size = os.path.getsize(os.path.join(os.path.dirname(r.reply_path), "stdout.jsonl"))
+        self.assertEqual(size, 200000)
+
+    def test_stderr_flood(self):
+        self.script(dict(OK_SCRIPTS["codex"], lines=OK_SCRIPTS["codex"]["lines"][:1],
+                         flood={"stream": "stderr", "bytes": 300000}, hang=60))
+        r = self.run_adapter(self.adapter("codex"), limits={"stderr": 100000})
+        self.assertEqual((r.stop_reason, r.output_limit["stream"]), ("output_limit_exceeded", "stderr"))
+        self.assertEqual(os.path.getsize(os.path.join(os.path.dirname(r.reply_path), "stderr.log")), 100000)
+
+    def test_limit_after_valid_reply_still_fails(self):
+        self.script(dict(OK_SCRIPTS["codex"], flood={"stream": "stderr", "bytes": 300000}, hang=60))
+        r = self.run_adapter(self.adapter("codex"), limits={"stderr": 100000})
+        self.assertEqual(r.stop_reason, "output_limit_exceeded")
+        self.assertIsNotNone(r.output_limit)
+
+    def test_conflict_outranks_limit_and_timeout(self):
+        lines = [SESSION_LINE["codex"]("{SID}"), SESSION_LINE["codex"]("sid-second")]
+        self.script({"lines": lines, "flood": {"stream": "stderr", "bytes": 300000}, "hang": 60})
+        r = self.run_adapter(self.adapter("codex"), limits={"stderr": 100000}, timeout=1)
+        self.assertEqual(r.stop_reason, "session_mismatch")
+        self.assertFalse(r.timed_out)
+
+    def test_child_ignoring_term_is_killed(self):
+        self.script(dict(OK_SCRIPTS["codex"], lines=OK_SCRIPTS["codex"]["lines"][:1],
+                         child={"ignore_term": True}, hang=60))
+        r = self.run_adapter(self.adapter("codex"), timeout=1)
+        self.assertTrue(r.timed_out)
+        self.assertIn("KILL", r.cleanup["signals"])
+        self.assertIn(r.cleanup["state"], ("gone", "zombies_only"))
+        time.sleep(0.3)
+        self.assertFalse(alive(self.child_pid()))
+
+    def test_leftover_child_after_normal_exit_is_stopped(self):
+        self.script(dict(OK_SCRIPTS["codex"], child={"ignore_term": False}))
+        r = self.run_adapter(self.adapter("codex"))
+        self.assertIn(r.cleanup["state"], ("gone", "zombies_only"))
+        time.sleep(0.3)
+        self.assertFalse(alive(self.child_pid()))
+
+    def test_escaped_process_holding_pipe_is_unverified(self):
+        """子进程用 setsid 逃出进程组、还占着 stdout：组没了，但不能确认执行方都停了。"""
+        self.script(dict(OK_SCRIPTS["codex"], child={"setsid": True}))
+        start = time.monotonic()
+        r = self.run_adapter(self.adapter("codex"))
+        self.assertLess(time.monotonic() - start, 30)
+        self.assertEqual(r.cleanup["state"], "unverified")
+        self.assertEqual(r.cleanup.get("detail"), "pipe_held")
+        self.assertIn("管道仍被占用", r.error)
+        self.assertFalse(r.completed)
+
+    def test_timeout_enforced_while_persistence_blocks(self):
+        """on_session_id 落盘卡住时，超时照样按期执行（看门狗不等主线程）。"""
+        self.script(dict(OK_SCRIPTS["codex"], lines=OK_SCRIPTS["codex"]["lines"][:1], hang=60))
+        start = time.monotonic()
+        r = self.run_adapter(self.adapter("codex"), timeout=1, on_session_id=lambda sid: time.sleep(4))
+        elapsed = time.monotonic() - start
+        self.assertTrue(r.timed_out)
+        self.assertLess(elapsed, 8)
+        self.assertEqual(r.native_session_id, "sid-new")
+        self.assertIn(r.cleanup["state"], ("gone", "zombies_only"))
+
+    def _interrupt_after(self, seconds, repeat=None):
+        def boom(_signum, _frame):
+            raise KeyboardInterrupt
+        old = signal.signal(signal.SIGALRM, boom)
+        signal.setitimer(signal.ITIMER_REAL, seconds, repeat or 0)
+        return old
+
+    def _stop_timer(self, old):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+    def test_interrupt_stops_worker_and_reports_cleanup(self):
+        self.script(dict(OK_SCRIPTS["codex"], lines=OK_SCRIPTS["codex"]["lines"][:1], hang=60))
+        observed = {}
+        old = self._interrupt_after(0.5)
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_adapter(self.adapter("codex"), observed=observed)
+        finally:
+            self._stop_timer(old)
+        self.assertEqual(observed["stop_reason"], "signal")
+        self.assertIn(observed["cleanup"]["state"], ("gone", "zombies_only"))
+
+    def test_second_interrupt_during_cleanup_does_not_abandon_it(self):
+        self.script(dict(OK_SCRIPTS["codex"], lines=OK_SCRIPTS["codex"]["lines"][:1],
+                         child={"ignore_term": True}, hang=60))
+        observed = {}
+        old = self._interrupt_after(0.5, repeat=1.0)   # 第一次中断后每秒再来一次
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_adapter(self.adapter("codex"), observed=observed)
+        finally:
+            self._stop_timer(old)
+        self.assertIn(observed["cleanup"]["state"], ("gone", "zombies_only"))
+        time.sleep(0.3)
+        self.assertFalse(alive(self.child_pid()))
 
 
 def fixture_dirs(kind):

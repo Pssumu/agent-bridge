@@ -24,6 +24,12 @@ class RoundRequest:
     native_session_id: Optional[str] = None   # None = 新会话；否则续接
     task: str = "review"                       # review = 只读；implement = 只能写 project_dir
     on_session_id: Callable[[str], None] = lambda _sid: None
+    # 执行方启动后立刻回调 {"pgid", "leader_pid", "leader_started"}（供清理记录补写进程信息）
+    on_spawn: Optional[Callable[[dict], None]] = None
+    # 输出上限覆盖（测试用）：{"stdout": 字节, "stderr": 字节, "frame": 字节}
+    limits: Optional[dict] = None
+    # 运行器在收尾时写入 {"cleanup", "stop_reason"}：中断路径（异常抛出）也能拿到终止状态
+    observed: Optional[dict] = None
 
 
 @dataclass
@@ -42,6 +48,12 @@ class RoundResult:
     infrastructure_error: Optional[dict] = None
     # 不足以判失败、但主窗口应该告诉用户的迹象（例如执行方在回复里转述了沙箱报错）
     warnings: list = field(default_factory=list)
+    # 输出超限：{"stream", "limit", "limit_bytes", "bytes", "truncated"}
+    output_limit: Optional[dict] = None
+    # 触发停止的原因：completed / session_mismatch / output_limit_exceeded / timeout / reader_failed / signal
+    stop_reason: Optional[str] = None
+    # 进程组终止状态：{"state": gone | zombies_only | alive | unverified, "pgid", "signals"}
+    cleanup: Optional[dict] = None
 
 
 class Adapter:

@@ -13,6 +13,7 @@ from .config import DEFAULTS, config_path, load_config, resolve_data_dir, save_c
 from .errors import BridgeError, StorageError
 from .fsutil import expand, probe_writable
 from .hosts import HOSTS, child_env, check_name
+from .identity import is_self, worker_agent
 
 EXTRA_PATHS = ["~/.local/node/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"]
 # 执行方名字 → adapter 的默认映射来自各 adapter 的 spec.setup_aliases（如 deepseek → dsh、deepseek-oc → opencode）。
@@ -113,8 +114,9 @@ def _host_defaults(cfg, explicit, interactive):
     by_host = {h: w for h, w in (cfg.get("default_worker_by_host") or {}).items() if w in workers}
     by_host.update(explicit)
     for host in cfg["main_agents"]:
-        if host not in by_host and workers.get(cfg["default_worker"], {}).get("adapter") == host:
-            alt = next((n for n, w in workers.items() if w.get("adapter") != host), None)
+        default = workers.get(cfg["default_worker"])
+        if host not in by_host and default and is_self(host, default, cfg["default_worker"]):
+            alt = next((n for n, w in workers.items() if not is_self(host, w, n)), None)
             if alt:
                 by_host[host] = alt
         if interactive and len(cfg["main_agents"]) > 1:
@@ -125,7 +127,7 @@ def _host_defaults(cfg, explicit, interactive):
         if worker not in workers:
             raise BridgeError("bad_argument", f"主窗口 {host} 的默认执行方 {worker} 不在执行方列表里",
                               workers=sorted(workers))
-        if workers[worker].get("adapter") == host:
+        if is_self(host, workers[worker], worker):
             raise BridgeError("self_dispatch", f"主窗口 {host} 的默认执行方 {worker} 就是它自己")
     return by_host
 
@@ -203,6 +205,7 @@ def run(args):
         same = prev.get("adapter") == adapter   # adapter 变了就不沿用旧的路径和模型
         wcfg = dict(prev if same else {}, **{
             "adapter": adapter,
+            "agent": spec_of(adapter).agent,   # 写规范值；改绑时以新 adapter 为准
             "bin": bins.get(name) or (prev.get("bin") if same else None) or info.get("bin"),
             "model": models.get(name, prev["model"] if same and "model" in prev else info.get("default_model")),
             "effort": efforts.get(name, prev["effort"] if same and "effort" in prev
@@ -229,6 +232,11 @@ def run(args):
         cfg["workers"][name] = wcfg
     if not cfg["workers"]:
         raise BridgeError("no_worker", "没有可用的执行方")
+    for name, wcfg in cfg["workers"].items():   # 全部执行方（含没列出的已有执行方）都校验身份
+        if wcfg.get("adapter") not in REGISTRY:
+            raise BridgeError("bad_config", f"执行方 {name} 的 adapter 不认识：{wcfg.get('adapter')}",
+                              supported=sorted(REGISTRY))
+        worker_agent(wcfg, name)
     keep_default = cfg.get("default_worker") if cfg.get("default_worker") in cfg["workers"] else None
     cfg["default_worker"] = args.default_worker or keep_default or (workers[0] if workers else None)
     if cfg["default_worker"] not in cfg["workers"]:

@@ -18,7 +18,8 @@ from . import convert, mailbox
 from .adapters import get_adapter
 from .adapters.base import RoundRequest
 from .adapters.runner import CLEAN_STATES, group_state
-from .config import check_not_self, skill_file, worker_config
+from .config import skill_file, worker_config
+from .identity import check_not_self, worker_agent
 from .errors import (EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, BridgeError, LockBusy, NeedsUser, StorageError,
                      storage_error)
 from .fsutil import atomic_write_json, atomic_write_text, file_lock, makedirs, now, now_iso, parse_iso, probe_writable
@@ -223,6 +224,7 @@ def send(cfg, data_dir, args):
         "host_session": key,
         "worker": worker,
         "adapter": wcfg.get("adapter"),
+        "agent": adapter.agent,   # 新 run 记下实际启动的 agent 程序；续接时核对
         "project_dir": project,
         "native_session_id": None,
         "model": _effective(args.model, wcfg.get("model")),
@@ -346,8 +348,7 @@ def resume(cfg, data_dir, args):
     # 而不是被执行方不可用、版本探测之类的错误盖住（持锁后还会复核一次）。
     _check_owner(meta, SessionStore(data_dir).snapshot(), host)
     worker, wcfg = worker_config(cfg, meta["worker"])
-    if wcfg.get("adapter") != meta.get("adapter"):
-        raise BridgeError("worker_changed", "这个 run 的执行方类型与当前配置不一致", run_adapter=meta.get("adapter"))
+    _check_same_worker(meta, wcfg, worker)
     check_not_self(host, worker, wcfg)
     adapter = get_adapter(wcfg)
     if meta.get("task", "review") not in adapter.tasks:
@@ -376,6 +377,7 @@ def resume(cfg, data_dir, args):
         _check_owner(meta, SessionStore(data_dir).read(), host)
         # 上一次运行的执行方可能还没停（清理记录没解除）：自动复核，复核不了就拒绝
         _check_markers(run_dir, meta)
+        _check_same_worker(meta, wcfg, worker)   # 持锁重读后复核：加锁前看到的 meta 可能已过时
         if implement:
             _check_dir_markers(data_dir, meta["project_dir"], exclude_run=meta["run_id"])
         original = copy.deepcopy(meta)   # 归属证据和派发前失败时的恢复点，都以磁盘上的原记录为准
@@ -826,6 +828,17 @@ def _cleaned_note(meta):
         return ""
     names = "、".join(os.path.basename(e["source"]) for e in cleaned)
     return f"注意：之前轮次的附件副本已被清理（{names}）。如果需要它们的内容，请在 questions 里请用户重新提供。\n"
+
+
+def _check_same_worker(meta, wcfg, worker):
+    """续接时执行方背后的实现不能变：adapter 变了、或（新 run 记了 agent 时）agent 变了 → worker_changed。
+    旧 run 没有 agent 字段：只比较 adapter，也不回填（启动时没确认过的身份不写成历史事实）。"""
+    current_agent = worker_agent(wcfg, worker)
+    if wcfg.get("adapter") != meta.get("adapter") or \
+            (meta.get("agent") and meta.get("agent") != current_agent):
+        raise BridgeError("worker_changed", "这个 run 的执行方实现与当前配置不一致，不能续接；请问用户是否新开",
+                          run_adapter=meta.get("adapter"), current_adapter=wcfg.get("adapter"),
+                          run_agent=meta.get("agent"), current_agent=current_agent)
 
 
 # ---------------------------------------------------------------- 清理记录 / 目录锁

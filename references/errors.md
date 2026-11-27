@@ -30,7 +30,7 @@ final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop
 |---|---|
 | `not_configured` | 读 `setup.md` |
 | `data_dir_required` | 首次部署没传数据目录：先问用户放哪里，再用 `--data-dir` 重新 setup |
-| `bad_config` / `bad_argument` | 配置或参数值不合法，按 message 修正或重新 setup。主窗口名、执行方名只能用字母、数字、`. _ -`；会话 ID 不能含 `#` 和空白 |
+| `bad_config` / `bad_argument` | 配置或参数值不合法，按 message 修正或重新 setup（例如配置里执行方的 `agent` 和它的 adapter 对不上）。主窗口名、执行方名只能用字母、数字、`. _ -`；会话 ID 不能含 `#` 和空白 |
 | `worker_unavailable` / `unknown_worker` | 跑 `doctor`，必要时重新 setup。发现 Claude 托管配置时也报这个，见 `hosts.md` |
 | `version_unverified` | 执行方版本不在已验证范围（`version`、`reason`）。告诉用户；重新实测后可以在配置里加 `"allow_unverified_version": true`（Codex 的下限不能覆盖）。放行的未验证版本只在 accepted 的 `warnings` 里提醒 |
 | `version_probe_failed` | 读不到执行方版本（没启动、超时、非 0 退出、没有版本号）；可执行文件可能失效，跑 `doctor`。配置覆盖也放行不了 |
@@ -44,7 +44,8 @@ final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop
 | `data_io_failed` / `data_corrupt` | 读写数据目录的其他错误；`data_corrupt` 是 `sessions.json`、`meta.json` 或配置文件不是合法 JSON 或结构不对（看 `path`）。不要自己删文件，告诉用户 |
 | `config_unwritable` | setup 时配置文件写不进去 |
 | `sandbox_unavailable` | 派发前预检确认当前命令在系统沙箱里（嵌套 `sandbox-exec` 以 71 退出），Codex 执行方的只读沙箱套不上去。让主窗口用不受沙箱限制的方式运行（如批准提升权限），或换 Claude 执行方。预检因别的原因失败时不拦，只在 accepted 的 `warnings` 里写 `sandbox_unverified` |
-| `self_dispatch` | 执行方就是主窗口自己（如 Codex 派 codex）。用 `--worker` 换一个，或在 setup 里设 `default_worker_by_host` |
+| `self_dispatch` | 执行方就是主窗口自己（如 Codex 派 codex）。按实际启动的 agent 程序判断，不按模型：在 OpenCode 里选别家的模型不算自己。用 `--worker` 换一个，或在 setup 里设 `default_worker_by_host` |
+| `worker_changed` | 这个 run 记录的执行方实现（`run_adapter` / `run_agent`）和当前配置（`current_adapter` / `current_agent`）不一致，原执行方会话续接不了。告诉用户，问是否新开（`send --new`） |
 | `run_not_found` / `bad_run_id` | 用 `list` 或 `find` 找正确的 run_id |
 
 final 里的 `warnings`：不算失败，但要转告用户。例如 Codex 在回复里转述了 `sandbox_apply` 报错——它的命令可能都没执行，结论可能不完整（真实的 Codex 事件流里没有命令失败的记录，只能从回复文字看出迹象）。

@@ -38,9 +38,10 @@ HOST_MARKERS = (
 
 # 主窗口注册表：只用于“发现矛盾”（detect），不用于推断宿主。
 # markers 只列能说明“当前命令由这个主窗口发起”的变量；要清理的变量见上面的 HOST_MARKERS。
+# agent：这个主窗口本身是哪个 agent 程序（判断“不派给自己”用，见 identity.py）。
 HOSTS = {
-    "claude": {"markers": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")},
-    "codex": {"markers": ("CODEX_THREAD_ID", "CODEX_SESSION_ID")},
+    "claude": {"markers": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"), "agent": "claude"},
+    "codex": {"markers": ("CODEX_THREAD_ID", "CODEX_SESSION_ID"), "agent": "codex"},
 }
 
 # 主窗口名、执行方名：会拼进绑定键（host:会话#执行方#任务），不能含 : # 空白等分隔符。

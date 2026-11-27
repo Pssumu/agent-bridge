@@ -93,10 +93,9 @@ def worker_config(cfg, name=None, host=None):
 
 
 def check_not_self(host, worker, wcfg):
-    """执行方和主窗口是同一个 agent 时拒绝。按 adapter 身份比较，别名（如 deepseek → opencode）也能识别。"""
-    if host and wcfg.get("adapter") == host:
-        raise BridgeError("self_dispatch", f"执行方 {worker} 和主窗口 {host} 是同一个 agent，不能派给自己；"
-                          "请用 --worker 指定别的执行方", worker=worker, host=host)
+    """兼容旧的导入位置；规则见 identity.py。"""
+    from .identity import check_not_self as check
+    check(host, worker, wcfg)
 
 
 def skill_file(*parts):

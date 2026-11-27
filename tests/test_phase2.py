@@ -322,5 +322,88 @@ class Phase2(unittest.TestCase):
         self.assertEqual(rc, 0, ev)
 
 
+    # --- agent 身份（第 6 步）---
+
+    def edit_config(self, fn):
+        path = self.env["AGENT_BRIDGE_CONFIG"]
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        fn(cfg)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
+
+    def edit_meta(self, run_id, fn):
+        path = os.path.join(self.data, "runs", run_id, "meta.json")
+        meta = self.meta(run_id)
+        fn(meta)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh)
+
+    def test_setup_writes_canonical_agent(self):
+        with open(self.env["AGENT_BRIDGE_CONFIG"], encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        self.assertEqual(cfg["workers"]["codex"]["agent"], "codex")
+        self.assertEqual(cfg["workers"]["oc"]["agent"], "opencode")
+
+    def test_unknown_host_falls_back_to_adapter_name(self):
+        """未知主窗口按旧规则（主窗口名 == adapter 名）判断：--host dsh 派 dsh 仍被拒。"""
+        rc, ev = self.cli("setup", "--non-interactive", "--force", "--workers", "dsh", "--bin", f"dsh={FAKE}")
+        self.assertEqual(rc, 0, ev)
+        rc, ev = self.cli("send", "--host", "dsh", "--worker", "dsh", "--project", self.project,
+                          "--request-file", self.req, "--host-session", "s1")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "self_dispatch"), ev)
+
+    def test_kimi_host_may_use_opencode_with_kimi_model(self):
+        """“自己”指同一个 agent 程序：OpenCode 里选 Kimi 模型，程序是 opencode，Kimi 主窗口可以派。"""
+        self.script({"lines": oc_lines(REPLY)})
+        rc, ev = self.cli("send", "--host", "kimi", "--worker", "oc", "--model", "moonshot/kimi-k2",
+                          "--project", self.project, "--request-file", self.req, "--host-session", "s1")
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(self.meta(ev[-1]["run_id"])["agent"], "opencode")
+
+    def test_known_host_compares_agent(self):
+        rc, ev = self.cli("send", "--host", "codex", "--worker", "codex", "--project", self.project,
+                          "--request-file", self.req, "--host-session", "s1")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "self_dispatch"))
+        self.assertEqual(ev[-1]["agent"], "codex")
+
+    def test_config_agent_must_match_adapter(self):
+        self.edit_config(lambda c: c["workers"]["oc"].update(agent="claude"))
+        rc, ev = self.cli("send", "--host", "claude", "--worker", "oc", "--project", self.project,
+                          "--request-file", self.req, "--host-session", "s1")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "bad_config"), ev)   # 不能靠改配置绕过“不派给自己”
+        # setup 也校验没列出的已有执行方
+        rc, ev = self.cli("setup", "--non-interactive", "--force", "--workers", "codex")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "bad_config"), ev)
+
+    def test_legacy_config_without_agent_still_works(self):
+        self.edit_config(lambda c: [w.pop("agent", None) for w in c["workers"].values()])
+        rc, ev = self.cli("send", "--host", "codex", "--worker", "codex", "--project", self.project,
+                          "--request-file", self.req, "--host-session", "s1")
+        self.assertEqual(ev[-1]["code"], "self_dispatch")   # 按 adapter 推断
+        rc, ev = self.send()
+        self.assertEqual(rc, 0, ev)
+        with open(self.env["AGENT_BRIDGE_CONFIG"], encoding="utf-8") as fh:
+            self.assertNotIn("agent", json.load(fh)["workers"]["codex"])   # 不回写
+
+    def test_old_run_without_agent_resumes_and_is_not_backfilled(self):
+        rc, ev = self.send()
+        run_id = ev[-1]["run_id"]
+        self.edit_meta(run_id, lambda m: m.pop("agent"))
+        rc, ev = self.resume(run_id)
+        self.assertEqual(rc, 0, ev)
+        self.assertNotIn("agent", self.meta(run_id))
+
+    def test_run_agent_change_is_worker_changed(self):
+        rc, ev = self.send()
+        run_id = ev[-1]["run_id"]
+        self.edit_meta(run_id, lambda m: m.update(agent="somethingelse"))
+        before = self.calls()
+        rc, ev = self.resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (2, "worker_changed"), ev)
+        self.assertEqual((ev[-1]["run_agent"], ev[-1]["current_agent"]), ("somethingelse", "codex"))
+        self.assertEqual(self.calls(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,9 @@ from .errors import BridgeError
 from .fsutil import expand
 
 EXTRA_PATHS = ["~/.local/node/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"]
-KNOWN_AGENTS = ["claude", "codex", "opencode"]
+KNOWN_AGENTS = ["claude", "codex", "opencode", "dsh"]
+# 不在 PATH 里时的已知安装位置（DeepSeek Harness 桌面版把 CLI 放在 app 包里）
+KNOWN_LOCATIONS = {"dsh": ["/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"]}
 # 执行方名字 → adapter。名字是给用户看的（如 deepseek），adapter 决定怎么调用（deepseek 走 opencode）。
 ADAPTER_ALIASES = {"deepseek": "opencode"}
 # 按名字过滤模型列表（只显示该名字对应提供方的模型）
@@ -128,7 +130,7 @@ def _opencode_models(bin_path):
 def detect():
     agents = {}
     for name in KNOWN_AGENTS:
-        path = which(name)
+        path = which(name) or next((p for p in KNOWN_LOCATIONS.get(name, []) if os.access(p, os.X_OK)), None)
         if not path:
             continue
         info = {"bin": path, "adapter_available": name in REGISTRY, "node_bin": node_for(path)}
@@ -208,7 +210,7 @@ def run(args):
     interactive = not args.non_interactive
     bins, models, efforts, roles = _kv(args.bin, "--bin"), _kv(args.model, "--model"), \
         _kv(args.effort, "--effort"), _kv(args.role, "--role")
-    adapters = dict(ADAPTER_ALIASES, **_kv(getattr(args, "adapter", None), "--adapter"))
+    explicit_adapters = _kv(getattr(args, "adapter", None), "--adapter")
     prev_workers = dict((existing or {}).get("workers") or {})
 
     if interactive:
@@ -245,7 +247,9 @@ def run(args):
     cfg["workers"] = {k: dict(v) for k, v in prev_workers.items()}
     for name in workers:
         prev = prev_workers.get(name, {})
-        adapter = adapters.get(name) or prev.get("adapter") or (name if name in REGISTRY else None)
+        # 显式 --adapter > 已有配置 > 内置别名 > 同名 adapter：改了内置别名也不会悄悄换掉已有执行方的实现
+        adapter = explicit_adapters.get(name) or prev.get("adapter") or ADAPTER_ALIASES.get(name) \
+            or (name if name in REGISTRY else None)
         if adapter not in REGISTRY:
             raise BridgeError("unsupported_worker", f"{name} 暂时不能当执行方",
                               supported=sorted(REGISTRY), aliases=ADAPTER_ALIASES)

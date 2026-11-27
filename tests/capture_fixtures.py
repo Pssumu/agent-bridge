@@ -3,6 +3,7 @@
 
 会消耗少量额度，只在执行方升级、或需要新样本时手动运行：
     python3 tests/capture_fixtures.py codex claude deepseek deepseek-oc
+    python3 tests/capture_fixtures.py --smoke codex ...   # 只跑一遍确认能用，不保存样本
 
 参数是配置里的执行方名（读 ~/.config/agent-bridge/config.json，或 AGENT_BRIDGE_CONFIG）。
 每个执行方在临时目录里跑一个极小的只读审核，再续接一轮；样本用于 tests/test_adapters.py 回放。
@@ -92,7 +93,7 @@ def sanitize(src, dst, replacements):
             out.write(json.dumps(scrub(trim_event(event), replacements), ensure_ascii=False) + "\n")
 
 
-def capture(cfg, worker):
+def capture(cfg, worker, save=True):
     wcfg = cfg["workers"][worker]
     adapter = get_adapter(wcfg)
     version = version_of(adapter)
@@ -101,7 +102,8 @@ def capture(cfg, worker):
     os.makedirs(project)
     with open(os.path.join(project, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("# demo\n")
-    dest = os.path.join(ROOT, "tests", "fixtures", wcfg["adapter"], version)
+    dest = os.path.join(ROOT, "tests", "fixtures", wcfg["adapter"], version) if save \
+        else os.path.join(tmp, "smoke")
     os.makedirs(dest, exist_ok=True)
     real_tmp = os.path.realpath(tmp)
     replacements = [(real_tmp, "<tmp>"), (tmp, "<tmp>"), (os.path.expanduser("~"), "~"),
@@ -133,10 +135,11 @@ def capture(cfg, worker):
     return {"worker": worker, "adapter": wcfg["adapter"], "version": version, "dest": dest, "rounds": summary}
 
 
-def main(names):
+def main(argv):
+    save = "--smoke" not in argv
     cfg = load_config()
-    for name in names:
-        print(json.dumps(capture(cfg, name), ensure_ascii=False))
+    for name in [a for a in argv if a != "--smoke"]:
+        print(json.dumps(capture(cfg, name, save=save), ensure_ascii=False))
 
 
 if __name__ == "__main__":

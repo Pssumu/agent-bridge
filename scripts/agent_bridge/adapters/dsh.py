@@ -22,12 +22,10 @@ import json
 import os
 import re
 import subprocess
-import threading
-import time
 
 from .base import Adapter, RoundRequest, RoundResult
-from .codex import CodexAdapter
-from .opencode import extract_json
+from .runner import run_stream
+from .textjson import extract_json
 
 DEFAULT_PROVIDER = "deepseek-official"
 # 实测通过的版本：不低于这个版本、且 major.minor 相同才启用。
@@ -129,111 +127,46 @@ class DshAdapter(Adapter):
         with open(patch_path, "w", encoding="utf-8") as fh:
             fh.write(build_patch(req.model, req.effort))
         cmd = self.build_cmd(req, patch_path, version)
-        state = {"sid": None, "reason": None, "final": None, "texts": [], "diag": [],
-                 "mismatch": False, "error": None, "conflict": None}
-        deadline = time.monotonic() + req.timeout_s
-        with open(req.stdout_path, "w", encoding="utf-8") as out, \
-                open(req.stderr_path, "w", encoding="utf-8") as err:
-            proc = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                cwd=req.project_dir, env=self.env(req.task), start_new_session=True,
-            )
+        state = {"reason": None, "final": None, "texts": []}
 
-            def check_sid(sid, kind):
-                first = state["sid"] or req.native_session_id
-                if first and sid != first:
-                    state["mismatch"] = True
-                    state["conflict"] = {"first": first, "got": sid, "event": kind}
-                    CodexAdapter._stop(proc)
+        def on_event(event, run):
+            if not isinstance(event, dict):
+                return True
+            kind = event.get("type")
+            if kind in ("session", "final") and event.get("sessionId"):
+                if not run.session(event["sessionId"], kind):
                     return False
-                if not state["sid"]:
-                    state["sid"] = sid
-                    req.on_session_id(sid)
-                return True
-
-            def handle(event):
-                kind = event.get("type")
-                if kind in ("session", "final") and event.get("sessionId"):
-                    if not check_sid(event["sessionId"], kind):
-                        return False
-                if kind == "status" and event.get("phase") == "turn_end":
+            if kind == "status" and event.get("phase") == "turn_end":
+                state["reason"] = event.get("reason")
+                reason = event.get("reason") or {}
+                if reason.get("kind") != "completed":
+                    run.diag.append({"type": "turn_end", "reason": reason})
+            elif kind == "text" and event.get("text"):
+                state["texts"].append(event["text"])
+            elif kind == "final":
+                state["final"] = event
+                if "reason" in event:          # 新版本：final 带最终回合的 reason（可能为 null）
                     state["reason"] = event.get("reason")
-                    reason = event.get("reason") or {}
-                    if reason.get("kind") != "completed":
-                        state["diag"].append({"type": "turn_end", "reason": reason})
-                elif kind == "text" and event.get("text"):
-                    state["texts"].append(event["text"])
-                elif kind == "final":
-                    state["final"] = event
-                    if "reason" in event:          # 新版本：final 带最终回合的 reason（可能为 null）
-                        state["reason"] = event.get("reason")
-                elif kind == "error":
-                    state["diag"].append(event)
-                return True
+            elif kind == "error":
+                run.diag.append(event)
+            return True
 
-            def pump():
-                try:
-                    for raw in proc.stdout:
-                        line = raw.decode("utf-8", errors="replace")
-                        out.write(line)
-                        out.flush()
-                        try:
-                            event = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(event, dict) and not handle(event):
-                            return
-                except Exception as exc:
-                    state["error"] = f"读取执行方输出失败：{exc}"
-                    CodexAdapter._stop(proc, grace=2)
-
-            def feed():
-                try:
-                    proc.stdin.write(req.prompt.encode("utf-8"))
-                    proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    state["diag"].append({"type": "stdin", "message": "执行方提前关闭了输入"})
-
-            reader = threading.Thread(target=pump, daemon=True)
-            writer = threading.Thread(target=feed, daemon=True)
-            reader.start()
-            writer.start()
-            timed_out = False
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                CodexAdapter._stop(proc)
-            except BaseException:
-                CodexAdapter._stop(proc)
-                raise
-            if CodexAdapter._group_alive(proc.pid):
-                CodexAdapter._stop(proc, grace=2)
-            reader.join(timeout=10)
-            writer.join(timeout=1)
-            if reader.is_alive() and not state["error"]:
-                state["error"] = "执行方输出没有读完（管道仍被占用）"
-            for pipe in (proc.stdout, proc.stdin):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-
+        run = run_stream(req, cmd, self.env(req.task), on_event)
         reason = state["reason"] or {}
-        completed = (state["final"] is not None and reason.get("kind") == "completed" and not state["error"])
-        if not completed and state["final"] is None and not state["diag"]:
-            state["diag"].append({"type": "bridge", "message": "没有收到 final 事件"})
+        completed = (state["final"] is not None and reason.get("kind") == "completed" and not run.error)
+        if not completed and state["final"] is None and not run.diag:
+            run.diag.append({"type": "bridge", "message": "没有收到 final 事件"})
         if completed:
             text = state["final"].get("text") or "\n".join(state["texts"])
             if text.strip():
                 with open(req.reply_tmp, "w", encoding="utf-8") as fh:
                     fh.write(extract_json(text))
         return RoundResult(
-            exit_code=proc.returncode,
-            timed_out=timed_out and not state["mismatch"],
-            native_session_id=state["sid"],
+            exit_code=run.exit_code,
+            timed_out=run.reported_timeout,
+            native_session_id=run.sid,
             completed=completed,
-            diagnostics=state["diag"],
-            error=state["error"],
-            session_conflict=state["conflict"],
+            diagnostics=run.diag,
+            error=run.error,
+            session_conflict=run.conflict,
         )

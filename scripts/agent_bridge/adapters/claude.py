@@ -25,11 +25,9 @@ import os
 import re
 import subprocess
 import sys
-import threading
-import time
 
 from .base import Adapter, RoundRequest, RoundResult
-from .codex import CodexAdapter
+from .runner import run_stream
 
 READ_TOOLS = "Read,Grep,Glob"
 # 实测通过的版本：同一 major.minor 且不低于这个版本才启用；更高的 minor/major 需要重新实测。
@@ -118,91 +116,28 @@ class ClaudeAdapter(Adapter):
         return env
 
     def run_round(self, req: RoundRequest) -> RoundResult:
-        cmd = self.build_cmd(req)
-        state = {"sid": None, "results": [], "diag": [], "mismatch": False, "error": None, "conflict": None}
-        deadline = time.monotonic() + req.timeout_s
-        with open(req.stdout_path, "w", encoding="utf-8") as out, \
-                open(req.stderr_path, "w", encoding="utf-8") as err:
-            proc = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                cwd=req.project_dir, env=self.env(), start_new_session=True,
-            )
+        results = []
 
-            def handle(event):
-                sid = event.get("session_id")
-                if sid:
-                    first = state["sid"] or req.native_session_id
-                    if first and sid != first:
-                        state["mismatch"] = True
-                        state["conflict"] = {"first": first, "got": sid, "event": event.get("type")}
-                        CodexAdapter._stop(proc)
-                        return False
-                    if not state["sid"]:
-                        state["sid"] = sid
-                        req.on_session_id(sid)
-                kind = event.get("type")
-                if kind == "result":
-                    state["results"].append(event)
-                    if event.get("is_error") or event.get("subtype") != "success":
-                        state["diag"].append({k: event.get(k) for k in
-                                              ("type", "subtype", "is_error", "result", "errors")})
-                elif kind == "system" and event.get("subtype") in ("permission_denied", "error"):
-                    state["diag"].append({k: event.get(k) for k in ("type", "subtype", "tool_name", "message")})
+        def on_event(event, run):
+            if not isinstance(event, dict):
                 return True
+            sid = event.get("session_id")
+            if sid and not run.session(sid, event.get("type")):
+                return False
+            kind = event.get("type")
+            if kind == "result":
+                results.append(event)
+                if event.get("is_error") or event.get("subtype") != "success":
+                    run.diag.append({k: event.get(k) for k in ("type", "subtype", "is_error", "result", "errors")})
+            elif kind == "system" and event.get("subtype") in ("permission_denied", "error"):
+                run.diag.append({k: event.get(k) for k in ("type", "subtype", "tool_name", "message")})
+            return True
 
-            def pump():
-                try:
-                    for raw in proc.stdout:
-                        line = raw.decode("utf-8", errors="replace")
-                        out.write(line)
-                        out.flush()
-                        try:
-                            event = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(event, dict) and not handle(event):
-                            return
-                except Exception as exc:
-                    state["error"] = f"读取执行方输出失败：{exc}"
-                    CodexAdapter._stop(proc, grace=2)
-
-            def feed():
-                try:
-                    proc.stdin.write(req.prompt.encode("utf-8"))
-                    proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    state["diag"].append({"type": "stdin", "message": "执行方提前关闭了输入"})
-
-            reader = threading.Thread(target=pump, daemon=True)
-            writer = threading.Thread(target=feed, daemon=True)
-            reader.start()
-            writer.start()
-            timed_out = False
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                CodexAdapter._stop(proc)
-            except BaseException:
-                CodexAdapter._stop(proc)
-                raise
-            if CodexAdapter._group_alive(proc.pid):
-                CodexAdapter._stop(proc, grace=2)
-            reader.join(timeout=10)
-            writer.join(timeout=1)
-            if reader.is_alive() and not state["error"]:
-                state["error"] = "执行方输出没有读完（管道仍被占用）"
-            for pipe in (proc.stdout, proc.stdin):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-
-        results = state["results"]
+        run = run_stream(req, self.build_cmd(req), self.env(), on_event)
         completed = False
         if len(results) > 1:
-            state["diag"].append({"type": "bridge", "message": f"收到 {len(results)} 条 result 事件，结果不可信"})
-        elif results and not state["error"]:
+            run.diag.append({"type": "bridge", "message": f"收到 {len(results)} 条 result 事件，结果不可信"})
+        elif results and not run.error:
             r = results[0]
             completed = (r.get("subtype") == "success" and r.get("is_error") is False
                          and isinstance(r.get("structured_output"), dict))
@@ -210,13 +145,13 @@ class ClaudeAdapter(Adapter):
                 with open(req.reply_tmp, "w", encoding="utf-8") as fh:
                     json.dump(r["structured_output"], fh, ensure_ascii=False)
             elif not r.get("is_error"):
-                state["diag"].append({"type": "bridge", "message": "result 里没有结构化输出（structured_output）"})
+                run.diag.append({"type": "bridge", "message": "result 里没有结构化输出（structured_output）"})
         return RoundResult(
-            exit_code=proc.returncode,
-            timed_out=timed_out and not state["mismatch"],
-            native_session_id=state["sid"],
+            exit_code=run.exit_code,
+            timed_out=run.reported_timeout,
+            native_session_id=run.sid,
             completed=completed,
-            diagnostics=state["diag"],
-            error=state["error"],
-            session_conflict=state["conflict"],
+            diagnostics=run.diag,
+            error=run.error,
+            session_conflict=run.conflict,
         )

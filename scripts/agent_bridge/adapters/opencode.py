@@ -12,13 +12,10 @@
 
 import json
 import os
-import re
-import subprocess
-import threading
-import time
 
 from .base import Adapter, RoundRequest, RoundResult
-from .codex import CodexAdapter
+from .runner import run_stream
+from .textjson import extract_json  # noqa: F401  （保留旧的导入位置）
 
 REVIEW_AGENT = "bridge-review"
 IMPLEMENT_AGENT = "bridge-implement"
@@ -58,22 +55,6 @@ REVIEW_AGENT_CONFIG = {
 }
 
 
-def extract_json(text):
-    """从回复文本里取出 JSON 对象。依次尝试：每个 ``` 代码块 → 整段 → 第一个 { 到最后一个 }。
-    返回第一个能解析成对象的候选；都不行就原样返回最后一个候选，让桥接层记为 bad_json（不修补、不猜）。"""
-    candidates = [m.group(1) for m in re.finditer(r"```(?:json)?\s*(.*?)\s*```", text, re.S)]
-    candidates.append(text.strip())
-    if "{" in text and "}" in text:
-        candidates.append(text[text.index("{"): text.rindex("}") + 1])
-    for cand in candidates:
-        try:
-            if isinstance(json.loads(cand), dict):
-                return cand
-        except ValueError:
-            continue
-    return candidates[-1]
-
-
 class OpenCodeAdapter(Adapter):
     name = "opencode"
     tasks = ("review", "implement")
@@ -109,102 +90,38 @@ class OpenCodeAdapter(Adapter):
         return env
 
     def run_round(self, req: RoundRequest) -> RoundResult:
-        cmd = self.build_cmd(req)
-        state = {"sid": None, "last_reason": None, "texts": [], "step_texts": [], "diag": [],
-                 "mismatch": False, "error": None, "conflict": None}
-        deadline = time.monotonic() + req.timeout_s
-        with open(req.stdout_path, "w", encoding="utf-8") as out, \
-                open(req.stderr_path, "w", encoding="utf-8") as err:
-            proc = subprocess.Popen(
-                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                cwd=req.project_dir, env=self.env(), start_new_session=True,
-            )
+        state = {"last_reason": None, "texts": [], "step_texts": []}
 
-            def handle(event):
-                sid = event.get("sessionID")
-                if sid:
-                    first = state["sid"] or req.native_session_id
-                    if first and sid != first:
-                        # 续接到了别的会话，或主会话事件里出现第二个 ID（子任务已被禁用）：立即停止
-                        state["mismatch"] = True
-                        state["conflict"] = {"first": first, "got": sid, "event": event.get("type")}
-                        CodexAdapter._stop(proc)
-                        return False
-                    if not state["sid"]:
-                        state["sid"] = sid
-                        req.on_session_id(sid)
-                kind = event.get("type")
-                part = event.get("part") or {}
-                if kind == "step_start":
-                    state["step_texts"] = []
-                elif kind == "text" and part.get("text"):
-                    state["step_texts"].append(part["text"])
-                elif kind == "step_finish":
-                    state["last_reason"] = part.get("reason")
-                    if state["step_texts"]:
-                        state["texts"] = list(state["step_texts"])
-                elif kind == "error":
-                    state["diag"].append(event)
-                return True
+        def on_event(event, run):
+            sid = event.get("sessionID")
+            # 续接到了别的会话，或主会话事件里出现第二个 ID（子任务已被禁用）：运行器立即停止
+            if sid and not run.session(sid, event.get("type")):
+                return False
+            kind = event.get("type")
+            part = event.get("part") or {}
+            if kind == "step_start":
+                state["step_texts"] = []
+            elif kind == "text" and part.get("text"):
+                state["step_texts"].append(part["text"])
+            elif kind == "step_finish":
+                state["last_reason"] = part.get("reason")
+                if state["step_texts"]:
+                    state["texts"] = list(state["step_texts"])
+            elif kind == "error":
+                run.diag.append(event)
+            return True
 
-            def pump():
-                try:
-                    for raw in proc.stdout:
-                        line = raw.decode("utf-8", errors="replace")
-                        out.write(line)
-                        out.flush()
-                        try:
-                            event = json.loads(line)
-                        except ValueError:
-                            continue
-                        if not handle(event):
-                            return
-                except Exception as exc:
-                    state["error"] = f"读取执行方输出失败：{exc}"
-                    CodexAdapter._stop(proc, grace=2)
-
-            def feed():
-                try:
-                    proc.stdin.write(req.prompt.encode("utf-8"))
-                    proc.stdin.close()
-                except (BrokenPipeError, OSError):
-                    state["diag"].append({"type": "stdin", "message": "执行方提前关闭了输入"})
-
-            reader = threading.Thread(target=pump, daemon=True)
-            writer = threading.Thread(target=feed, daemon=True)
-            reader.start()
-            writer.start()
-            timed_out = False
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                CodexAdapter._stop(proc)
-            except BaseException:
-                CodexAdapter._stop(proc)
-                raise
-            if CodexAdapter._group_alive(proc.pid):
-                CodexAdapter._stop(proc, grace=2)
-            reader.join(timeout=10)
-            writer.join(timeout=1)
-            if reader.is_alive() and not state["error"]:
-                state["error"] = "执行方输出没有读完（管道仍被占用）"
-            for pipe in (proc.stdout, proc.stdin):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-
-        completed = state["last_reason"] == "stop" and not state["error"]
+        run = run_stream(req, self.build_cmd(req), self.env(), on_event)
+        completed = state["last_reason"] == "stop" and not run.error
         if completed and state["texts"]:
             with open(req.reply_tmp, "w", encoding="utf-8") as fh:
                 fh.write(extract_json("\n".join(state["texts"])))
         return RoundResult(
-            exit_code=proc.returncode,
-            timed_out=timed_out and not state["mismatch"],
-            native_session_id=state["sid"],
+            exit_code=run.exit_code,
+            timed_out=run.reported_timeout,
+            native_session_id=run.sid,
             completed=completed,
-            diagnostics=state["diag"],
-            error=state["error"],
-            session_conflict=state["conflict"],
+            diagnostics=run.diag,
+            error=run.error,
+            session_conflict=run.conflict,
         )

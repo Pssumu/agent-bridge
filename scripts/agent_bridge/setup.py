@@ -12,8 +12,9 @@ import sys
 
 from .adapters import REGISTRY
 from .config import DEFAULTS, config_path, load_config, resolve_data_dir, save_config
-from .errors import BridgeError
-from .fsutil import expand
+from .errors import BridgeError, StorageError
+from .fsutil import expand, probe_writable
+from .hosts import check_name
 
 EXTRA_PATHS = ["~/.local/node/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"]
 KNOWN_AGENTS = ["claude", "codex", "opencode", "dsh"]
@@ -246,6 +247,10 @@ def run(args):
         workers = args.workers or list(prev_workers) or [w for w in REGISTRY if w in found["agents"]]
 
     # 已有执行方默认保留；列出的执行方以已有设置为默认值，只覆盖参数里明确给出的项
+    for host in cfg["main_agents"]:
+        check_name(host, "主窗口")
+    for name in workers:
+        check_name(name, "执行方")
     cfg["workers"] = {k: dict(v) for k, v in prev_workers.items()}
     for name in workers:
         prev = prev_workers.get(name, {})
@@ -339,9 +344,14 @@ def run(args):
     if cfg.get("pandoc_bin"):
         cfg["pandoc_bin"] = expand(cfg["pandoc_bin"])
 
-    path = save_config(cfg, config_path())
+    # 先确认数据目录可写，再发布配置：否则会留下一份指向不可写目录的配置
+    path = config_path()
     data_dir = resolve_data_dir(None, dict(cfg, _path=path))
-    os.makedirs(data_dir, exist_ok=True)
+    probe_writable(data_dir)
+    try:
+        save_config(cfg, path)
+    except StorageError as exc:
+        raise BridgeError("config_unwritable", f"配置文件写不进去：{path}", **exc.details) from None
     warnings = [f"主窗口 {h} 不是已知的宿主（{'、'.join(KNOWN_HOSTS)}），skill 里没有它的用法说明"
                 for h in cfg["main_agents"] if h not in KNOWN_HOSTS]
     return {"event": "configured", "config_path": path, "data_dir": data_dir,

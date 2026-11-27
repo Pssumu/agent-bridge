@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"THREAD_ID"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"我会在当前目录运行一次 `ls`。"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"`ls` 未能启动。工具返回：\n\n```text\nsandbox-exec: sandbox_apply: Operation not permitted\n```"}}
+{"type":"turn.completed","usage":{"input_tokens":0,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":74,"reasoning_output_tokens":0}}

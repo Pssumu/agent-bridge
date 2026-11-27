@@ -108,6 +108,8 @@ python3 -m unittest discover -s tests -v
 
 0.3.0 的数据格式和 0.2.0 兼容：`sessions.json` 版本、绑定键格式、run 目录结构都没变，只在配置里新增了可选字段（`default_worker_by_host`、`claude` 执行方）。0.2.0 能 `list` / `show` 0.3.0 产生的记录，但读到 0.3.0 的配置时 `doctor` 会报“不支持的执行方类型：claude”，所以回退时要连配置一起恢复。
 
+0.3.1 只修 bug，数据格式和 0.3.0 兼容：绑定键格式不变，只在每条绑定的值里多记 `host`、`session`、`worker`、`task` 字段（新版按字段查找，旧版只读 `run_id`，照样能读；但旧版的查找逻辑本身对带 `#` 的会话 ID 有歧义，新版不再接受这类会话 ID；没有字段的历史绑定要和 run 记录里的 `host_session` 对得上才算数，被新绑定挤掉的这类旧记录保存在 `sessions.json` 的 `displaced` 里）。行为变化：没写 `--host`、环境里却有 Codex 标记时报 `host_required`；数据目录写不进去报 `data_dir_unwritable`；派给 codex 前会预检嵌套沙箱；`show` 只展示记录里已确认完成的轮次。回退到 0.3.0 只需重新安装 0.3.0（rollback tag：`pre-phase1`），配置和数据目录不用动。
+
 升级前：
 
 1. 暂停两边的派发，确认 `agent-bridge list` 里没有 `accepted` / `running` 的 run。

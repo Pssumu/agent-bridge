@@ -10,11 +10,11 @@ import os
 import re
 import secrets
 
-from .errors import BridgeError
-from .fsutil import atomic_write_json, atomic_write_text, now, now_iso, read_json
+from .errors import BridgeError, StorageError, storage_error
+from .fsutil import atomic_write_json, atomic_write_text, makedirs, now, now_iso, read_json
 
 RUN_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[\w-]{1,40}-[0-9a-f]{6}$")
-ACTIVE_STATES = ("accepted", "running")
+ACTIVE_STATES = ("preparing", "accepted", "running")
 
 
 def slugify(text, limit=40):
@@ -36,10 +36,13 @@ def run_path(data_dir, run_id):
 
 
 def create_run(data_dir, title, meta):
-    os.makedirs(runs_root(data_dir), exist_ok=True)
+    makedirs(runs_root(data_dir))
     run_id = f"{now().strftime('%Y%m%d-%H%M%S')}-{slugify(title)}-{secrets.token_hex(3)}"
     path = os.path.join(runs_root(data_dir), run_id)
-    os.makedirs(path)  # 随机后缀保证不重名；已存在会抛错
+    try:
+        os.makedirs(path)  # 随机后缀保证不重名；已存在会抛错
+    except OSError as exc:
+        raise storage_error(exc, path, "create_run") from None
     meta = dict(meta, run_id=run_id, created=now_iso(), updated=now_iso())
     save_meta(path, meta)
     return run_id, path, meta
@@ -49,6 +52,8 @@ def load_meta(run_dir):
     meta = read_json(os.path.join(run_dir, "meta.json"))
     if meta is None:
         raise BridgeError("run_not_found", f"找不到 meta.json：{run_dir}")
+    if not isinstance(meta, dict) or not isinstance(meta.get("rounds", []), list):
+        raise StorageError("data_corrupt", f"meta.json 结构不对：{run_dir}", path=run_dir, operation="read")
     return meta
 
 
@@ -76,15 +81,30 @@ def write_letter(path, sender, recipient, body, re_=None, extra=None):
     atomic_write_text(path, "\n".join(lines))
 
 
-def iter_metas(data_dir):
+def iter_metas(data_dir, errors=None):
+    """所有 run 的 meta。读不了或损坏的跳过；传入 errors 列表时把它们记进去（list 会显示）。"""
     root = runs_root(data_dir)
     if not os.path.isdir(root):
         return []
     metas = []
-    for name in os.listdir(root):
-        meta = read_json(os.path.join(root, name, "meta.json"))
-        if meta:
-            metas.append(meta)
+    try:
+        names = os.listdir(root)
+    except OSError as exc:
+        raise storage_error(exc, root, "list") from None
+    for name in names:
+        try:
+            meta = read_json(os.path.join(root, name, "meta.json"))
+        except BridgeError as exc:
+            if errors is not None:
+                errors.append({"run_id": name, "code": exc.code, "message": exc.message})
+            continue
+        if meta is None:
+            continue
+        if not isinstance(meta, dict) or not isinstance(meta.get("rounds", []), list):
+            if errors is not None:
+                errors.append({"run_id": name, "code": "data_corrupt", "message": "meta.json 结构不对"})
+            continue
+        metas.append(meta)
     metas.sort(key=lambda m: m.get("created", ""), reverse=True)
     return metas
 

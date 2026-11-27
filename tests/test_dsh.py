@@ -29,6 +29,10 @@ class Dsh(unittest.TestCase):
         self.env = dict(os.environ, AGENT_BRIDGE_CONFIG=self.cfg_path, FAKE_DSH_LOG=self.log, FAKE_DSH_MODE="ok")
         for k in ("AGENT_BRIDGE_HOME", "AGENT_BRIDGE_HOST", "FAKE_DSH_VERSION", "DSH_PERMISSION_MODE"):
             self.env.pop(k, None)
+        for k in ("AGENT_BRIDGE_HOST", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "FAKE_SANDBOX_MODE"):
+            self.env.pop(k, None)   # 测试不受外层主窗口（例如在 Codex 里跑测试）的标记影响
+        self.env["AGENT_BRIDGE_SANDBOX_EXEC"] = os.path.join(ROOT, "tests", "fake_sandbox_exec.py")
+        self.env["AGENT_BRIDGE_TESTING"] = "1"
         for f in (FAKE_DSH, FAKE_OC):
             os.chmod(f, os.stat(f).st_mode | stat.S_IXUSR)
         rc, out = self.run_cli("setup", "--non-interactive", "--workers", "deepseek",

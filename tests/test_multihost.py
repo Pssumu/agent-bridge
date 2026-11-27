@@ -36,6 +36,10 @@ class MultiHost(unittest.TestCase):
                         FAKE_CODEX_MODE="ok", FAKE_CLAUDE_MODE="ok", FAKE_OC_MODE="ok")
         for k in ("AGENT_BRIDGE_HOME", "AGENT_BRIDGE_HOST", "FAKE_CLAUDE_VERSION"):
             self.env.pop(k, None)
+        for k in ("AGENT_BRIDGE_HOST", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "FAKE_SANDBOX_MODE"):
+            self.env.pop(k, None)   # 测试不受外层主窗口（例如在 Codex 里跑测试）的标记影响
+        self.env["AGENT_BRIDGE_SANDBOX_EXEC"] = os.path.join(ROOT, "tests", "fake_sandbox_exec.py")
+        self.env["AGENT_BRIDGE_TESTING"] = "1"
         for f in (FAKE_CODEX, FAKE_OC, FAKE_CLAUDE):
             os.chmod(f, os.stat(f).st_mode | stat.S_IXUSR)
         rc, out = self.run_cli(
@@ -133,12 +137,18 @@ class MultiHost(unittest.TestCase):
         self.assertEqual(rc, 0, ev)
         self.assertEqual(ev[0]["worker"], "claude")      # codex 主窗口的默认执行方
         self.assertEqual(self.meta(ev[-1]["run_id"])["host"], "codex")
-        # 没有 --host、也没有 AGENT_BRIDGE_HOST：默认 claude（旧行为），即使环境里有 Codex 标记
+        # 没有 --host、也没有 AGENT_BRIDGE_HOST，但环境里有 Codex 标记：不再默认 claude，报 host_required
         rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req,
                               "--host-session", "e2", env={"CODEX_THREAD_ID": "t-1"})
+        self.assertEqual(rc, 2, ev)
+        self.assertEqual(ev[-1]["code"], "host_required")
+        # 只有 Claude 标记或没有标记：仍默认 claude（旧行为），回执里带提醒
+        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req,
+                              "--host-session", "e3", env={"CLAUDECODE": "1"})
         self.assertEqual(rc, 0, ev)
         self.assertEqual(ev[0]["worker"], "codex")
         self.assertEqual(self.meta(ev[-1]["run_id"])["host"], "claude")
+        self.assertTrue(any("--host" in w for w in ev[0]["warnings"]))
 
     # -------------------------------------------------------------- Claude 执行方
 

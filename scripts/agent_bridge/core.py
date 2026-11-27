@@ -6,6 +6,8 @@
 - 失败只记录证据，不自动重试。
 """
 
+import contextlib
+import copy
 import json
 import os
 import shutil
@@ -14,11 +16,12 @@ from . import convert, mailbox
 from .adapters import get_adapter
 from .adapters.base import RoundRequest
 from .config import check_not_self, skill_file, worker_config
-from .errors import EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, BridgeError, NeedsUser
-from .fsutil import atomic_write_text, file_lock, now, now_iso, parse_iso
-from .hosts import binding_hosts, resolve_host, run_owner
+from .errors import (EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, BridgeError, LockBusy, NeedsUser, StorageError,
+                     storage_error)
+from .fsutil import atomic_write_json, atomic_write_text, file_lock, makedirs, now, now_iso, parse_iso, probe_writable
+from .hosts import binding_hosts, default_host_warning, resolve_host, run_owner
 from .receipt import emit, render_reply_md
-from .sessions import SessionStore, binding_key, host_key
+from .sessions import SessionStore, binding_key, bindings_for, host_key
 from .validate import validate
 
 # 任务类型：schema 和开场白模板。新增任务类型在这里登记，并在 adapter.tasks 里声明支持。
@@ -115,14 +118,26 @@ def _timeout_minutes(cfg, args):
 
 # ---------------------------------------------------------------- send / resume
 
-def send(cfg, data_dir, args):
-    host = resolve_host(args.host)
-    worker, wcfg = worker_config(cfg, args.worker, host)
-    check_not_self(host, worker, wcfg)
-    adapter = get_adapter(wcfg)
+def _check_adapter(adapter):
     problems = adapter.check()
     if problems:
         raise BridgeError("worker_unavailable", "执行方不可用，请检查配置或重新 setup", problems=problems)
+    problem = adapter.preflight()
+    if problem and problem.get("blocking"):
+        # 例如主窗口的命令跑在 Seatbelt 沙箱里，执行方自己的只读沙箱套不上去：不派发，不浪费额度
+        problem = dict(problem)
+        problem.pop("blocking")
+        raise BridgeError(problem.pop("code"), problem.pop("message"), **problem)
+    return [f"[{problem['code']}] {problem['message']}"] if problem else []
+
+
+def send(cfg, data_dir, args):
+    host, host_source = resolve_host(args.host)
+    worker, wcfg = worker_config(cfg, args.worker, host)
+    check_not_self(host, worker, wcfg)
+    adapter = get_adapter(wcfg)
+    probe_writable(data_dir)   # 先确认数据目录可写：失败时什么状态都不留下
+    preflight_warnings = _check_adapter(adapter)
     project = _project_dir(args.project)
     task = args.task or "review"
     _task_spec(task)
@@ -135,6 +150,7 @@ def send(cfg, data_dir, args):
     attachments = convert.check_readable(args.attach or [], cfg.get("pandoc_bin"))
     key = host_key(host, args.host_session)
     bkey = binding_key(key, worker, task)
+    warnings = [w for w in (default_host_warning(host_source),) if w] + preflight_warnings
 
     if (cfg.get("cleanup") or {}).get("mode") == "auto":
         keep = (cfg.get("cleanup") or {}).get("keep_days")
@@ -147,58 +163,153 @@ def send(cfg, data_dir, args):
 
     store = SessionStore(data_dir)
     title = args.title or _title_from(body, "review")
-    with store.locked() as sessions:
-        bound = _bound_run(data_dir, sessions, key, worker, task)
-        if bound and not args.new:
-            raise NeedsUser(
-                "binding_exists",
-                "当前对话已经有一个话题；续接请用 resume，确认要新开请问过用户后加 --new",
-                run_id=bound,
-            )
+
+    def conflicts(sessions, own_run=None):
+        """send 的冲突检查。先在只读快照上做一次（尽早拒绝），派发登记时在会话锁里再做一次。"""
+        unverified = []
+        bound = _bound_run(data_dir, sessions, key, worker, task, unverified)
+        if args.new:
+            return
+        if bound and bound != own_run:
+            raise NeedsUser("binding_exists",
+                            "当前对话已经有一个话题；续接请用 resume，确认要新开请问过用户后加 --new",
+                            run_id=bound)
+        if unverified:
+            raise NeedsUser("binding_unverified",
+                            "当前对话有一条旧版本留下的绑定，无法确认它属于这个对话（run 被别的对话续接过，或记录读不了）；"
+                            "请把这些 run 告诉用户，由用户决定续接（resume）还是新开（--new）",
+                            runs=unverified)
         hours = cfg.get("recent_hours") or 0
-        if not args.new and hours > 0:
-            recent = _recent_runs(data_dir, project, worker, task, hours, exclude_key=key,
-                                  host=host, bound=binding_hosts(sessions["bindings"]))
+        if hours > 0:
+            recent = _recent_runs(data_dir, project, worker, task, hours, exclude_key=key, host=host,
+                                  bound=binding_hosts(sessions["bindings"]), exclude_run=own_run)
             if recent:
                 raise NeedsUser(
                     "recent_runs",
                     f"这个项目最近 {hours} 小时内有同一主窗口（{host}）别的对话的 {worker} 话题；请问用户接哪一个（resume）或新开（--new）",
                     runs=recent,
                 )
-        meta = {
-            "title": title,
-            "task": task,
-            "host": host,
-            "host_session": key,
-            "worker": worker,
-            "adapter": wcfg.get("adapter"),
-            "project_dir": project,
-            "native_session_id": None,
-            "model": _effective(args.model, wcfg.get("model")),
-            "effort": _effective(args.effort, wcfg.get("effort")),
-            "status": "accepted",
-            "attachments": [],
-            "rounds": [],
-        }
-        run_id, run_dir, meta = mailbox.create_run(data_dir, title, meta)
-        SessionStore.bind(sessions, bkey, run_id)
 
-    with file_lock(mailbox.run_lock(run_dir), blocking=False):
-        return _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachments, args,
-                        meta.get("model"), meta.get("effort"))
+    conflicts(store.snapshot())
+    meta = {
+        "title": title,
+        "task": task,
+        "host": host,
+        "host_session": key,
+        "worker": worker,
+        "adapter": wcfg.get("adapter"),
+        "project_dir": project,
+        "native_session_id": None,
+        "model": _effective(args.model, wcfg.get("model")),
+        "effort": _effective(args.effort, wcfg.get("effort")),
+        "status": "preparing",   # 派发登记之前：不算近期候选，clean 也不碰
+        "attachments": [],
+        "rounds": [],
+    }
+    run_id, run_dir, meta = mailbox.create_run(data_dir, title, meta)
+    stack = contextlib.ExitStack()
+    try:
+        stack.enter_context(file_lock(mailbox.run_lock(run_dir), blocking=False))
+    except BaseException:
+        _mark_not_dispatched(run_dir, meta)
+        raise
+
+    def commit(progress):
+        return _commit_dispatch(data_dir, run_dir, meta, bkey, worker, task, progress,
+                                check=lambda sessions: conflicts(sessions, own_run=run_id))
+
+    progress = {"accepted": False}
+    with stack:
+        try:
+            return _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachments, args,
+                            meta.get("model"), meta.get("effort"), warnings, progress, commit=commit)
+        except BaseException:
+            if not progress["accepted"]:
+                _mark_not_dispatched(run_dir, meta)   # 绑定没发布（或已撤销），只需把 run 记成未派发
+            raise
+
+
+def _mark_not_dispatched(run_dir, meta):
+    """派发前失败的新 run：保留记录供排查，但 recent_runs、绑定查找都不再把它当候选。"""
+    meta["status"] = "failed"
+    meta["error"] = {"code": "not_dispatched", "message": "派发前失败，执行方没有收到任务"}
+    try:
+        mailbox.save_meta(run_dir, meta)
+        return True
+    except BridgeError:
+        return False
+
+
+def _not_dispatched(meta):
+    return (meta.get("error") or {}).get("code") == "not_dispatched"
+
+
+def _commit_dispatch(data_dir, run_dir, meta, bkey, worker, task, progress, check=None, drop_key=None):
+    """派发登记：在同一段会话锁里完成 最终复核 → 写绑定（sessions.json）→ 把 meta 存成 running。
+    别的进程在锁里要么看到全部、要么什么都看不到，也就不会把一条还没提交的绑定当成自己的“原值”。
+
+    顺序是先绑定、后 meta：meta 是 running 就说明登记已经完整提交。反过来，meta 写不进去（如磁盘满）时
+    绑定会尽力撤回；撤不回的话，绑定指向的 run 仍是 preparing——_bound_run 和 recent_runs 都不把
+    preparing 的 run 当有效话题，不会挡住下一次派发。
+    返回 undo：登记之后、真正启动执行方之前失败（例如输出 accepted 时管道断了）时撤销绑定。"""
+    dropped, prev = None, None
+    store = SessionStore(data_dir)
+    with file_lock(store.lock_path):
+        sessions = store._load()
+        if check:
+            check(sessions)
+        before = copy.deepcopy(sessions)
+        if bkey:
+            prev = sessions["bindings"].get(bkey)
+            if prev and "worker" not in prev and prev.get("run_id") != meta["run_id"]:
+                # 没有结构化字段、指向别的 run 的旧记录（能走到这里说明已确认不属于当前对话，或用户加了 --new）：
+                # 挪到 displaced 里保存，不悄悄丢掉
+                sessions.setdefault("displaced", {})[f"{bkey}@{prev.get('run_id')}"] = prev
+            SessionStore.bind(sessions, bkey, meta["run_id"], worker, task)
+            old = sessions["bindings"].get(drop_key) if drop_key else None
+            if old and old.get("run_id") == meta["run_id"] and "worker" not in old:
+                dropped = sessions["bindings"].pop(drop_key)
+            atomic_write_json(store.path, sessions)   # 失败 → 什么都没提交
+        try:
+            mailbox.save_meta(run_dir, meta)
+        except BaseException:
+            if bkey:
+                with contextlib.suppress(BridgeError):
+                    atomic_write_json(store.path, before)   # 尽力撤回绑定（撤不回也无害，见上）
+            raise
+        progress["meta_saved"] = True
+    # 走到这里：sessions.json 已提交
+
+    def undo():
+        if not bkey:
+            return None
+        try:
+            with SessionStore(data_dir).locked() as sessions:
+                if (sessions["bindings"].get(bkey) or {}).get("run_id") == meta["run_id"]:
+                    if prev:
+                        sessions["bindings"][bkey] = prev
+                    else:
+                        del sessions["bindings"][bkey]
+                if dropped and drop_key not in sessions["bindings"]:
+                    sessions["bindings"][drop_key] = dropped
+            return None
+        except BridgeError as exc:
+            return {"binding": bkey, "code": exc.code}
+    return undo
 
 
 def resume(cfg, data_dir, args):
     run_dir = mailbox.run_path(data_dir, args.run)
     meta = mailbox.load_meta(run_dir)
-    host = resolve_host(args.host)
+    host, host_source = resolve_host(args.host)
+    # 先用只读快照判定归属，再碰执行方：跨主窗口续接时应该先看到 host_mismatch，
+    # 而不是被执行方不可用、版本探测之类的错误盖住（持锁后还会复核一次）。
+    _check_owner(meta, SessionStore(data_dir).snapshot(), host)
     worker, wcfg = worker_config(cfg, meta["worker"])
     if wcfg.get("adapter") != meta.get("adapter"):
         raise BridgeError("worker_changed", "这个 run 的执行方类型与当前配置不一致", run_adapter=meta.get("adapter"))
+    check_not_self(host, worker, wcfg)
     adapter = get_adapter(wcfg)
-    problems = adapter.check()
-    if problems:
-        raise BridgeError("worker_unavailable", "执行方不可用，请检查配置或重新 setup", problems=problems)
     if meta.get("task", "review") not in adapter.tasks:
         raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {meta.get('task')} 任务")
     if not os.path.isdir(meta["project_dir"]):
@@ -214,19 +325,15 @@ def resume(cfg, data_dir, args):
     body = _read_request(args.request_file)
     attachments = convert.check_readable(args.attach or [], cfg.get("pandoc_bin"))
     key = host_key(host, args.host_session)
+    probe_writable(data_dir)
+    warnings = [w for w in (default_host_warning(host_source),) if w] + _check_adapter(adapter)
 
     with file_lock(mailbox.run_lock(run_dir), blocking=False):
         meta = mailbox.load_meta(run_dir)
-        with SessionStore(data_dir).locked() as sessions:
-            # 用持锁的同一份快照先判定归属、再写绑定；不一致就抛出（locked() 不会回写，meta 也没保存）
-            _check_owner(meta, sessions, host)
-            check_not_self(host, worker, wcfg)   # 放在归属判定之后：跨主窗口时先报 host_mismatch，更有用
-            if key:
-                SessionStore.bind(sessions, binding_key(key, meta["worker"], meta.get("task", "review")),
-                                  meta["run_id"])
-                legacy = sessions["bindings"].get(key)
-                if legacy and legacy.get("run_id") == meta["run_id"]:
-                    del sessions["bindings"][key]   # 旧键迁移到新键，避免 find 重复列出
+        original = copy.deepcopy(meta)   # 归属证据和派发前失败时的恢复点，都以磁盘上的原记录为准
+        # 持锁后复核归属：不属于当前主窗口就什么都不写（连本轮目录都不建）
+        _check_owner(original, SessionStore(data_dir).read(), host)
+        # 下面只改内存里的 meta；派发登记（_commit_dispatch）时才写盘
         if not meta.get("host"):
             meta["host"] = host   # 旧记录缺 host：归属已经确认，补上
         if key:
@@ -237,34 +344,87 @@ def resume(cfg, data_dir, args):
                 if rnd.get("status") in mailbox.ACTIVE_STATES:
                     rnd.update(status="interrupted", ended=now_iso())
         meta["status"] = "accepted"
-        mailbox.save_meta(run_dir, meta)
+        task = meta.get("task", "review")
+
+        def commit(progress):
+            # 最终复核用原记录（没被补写 host 的那份）+ 最新的会话数据；没有会话 ID 也照样复核
+            return _commit_dispatch(data_dir, run_dir, meta, binding_key(key, meta["worker"], task) if key else None,
+                                    meta["worker"], task, progress,
+                                    check=lambda sessions: _check_owner(original, sessions, host), drop_key=key)
+
         # 默认沿用首轮（meta 顶层）的模型；单次覆盖只作用于这一轮，不改默认。
         model = _effective(args.model, meta.get("model"))
         effort = _effective(args.effort, meta.get("effort"))
-        return _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachments, args, model, effort)
+        progress = {"accepted": False}
+        try:
+            return _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachments, args, model, effort,
+                            warnings, progress, commit=commit)
+        except BaseException:
+            if not progress["accepted"] and progress.get("meta_saved"):
+                with contextlib.suppress(BridgeError):   # 登记过但没派发：把记录恢复成原样
+                    mailbox.save_meta(run_dir, original)
+            raise
 
 
-def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort):
+def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort,
+             warnings=(), progress=None, commit=None):
+    """准备本轮并派发。
+
+    - accepted 之前：准备本轮文件（只改内存）→ commit()（同一段会话锁里：复核、写绑定、meta 存成 running）
+      → 输出 accepted。任何一步失败都原样抛出：内存里去掉这一轮，已提交的绑定撤销；
+      磁盘上的 meta 由调用方处理（send 记成 not_dispatched，resume 恢复原记录）。
+    - accepted 之后：任何存储错误都收敛成一条 final（退出码 1），不能让主窗口误以为没派发。"""
+    progress = progress if progress is not None else {}
+    saved_attachments = list(meta["attachments"])
+    saved_rounds = len(meta["rounds"])
+    undo = None
+    try:
+        rnd, rdir, n, task, schema_path, prompt, new_entries = _prepare_round(
+            cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort)
+        rnd["status"] = "running"
+        meta["status"] = "running"
+        timeout_min = _timeout_minutes(cfg, args)
+        if commit:
+            undo = commit(progress)
+        else:
+            mailbox.save_meta(run_dir, meta)
+        emit({
+            "event": "accepted", "run_id": meta["run_id"], "round": n, "worker": meta["worker"], "task": task,
+            "model": model, "effort": effort, "run_dir": run_dir,
+            "timeout_minutes": timeout_min,
+            "warnings": list(warnings) + [w for e in new_entries for w in e.get("warnings", [])][:5],
+        })
+    except BaseException as exc:
+        del meta["rounds"][saved_rounds:]
+        meta["attachments"] = saved_attachments
+        left = undo() if undo else None
+        if left and isinstance(exc, BridgeError):
+            exc.details["cleanup"] = left
+        raise
+    progress["accepted"] = True
+    try:
+        return _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min,
+                         model, effort, progress)
+    except (StorageError, OSError) as exc:
+        return _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress)
+
+
+def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort):
+    """建本轮目录、转换附件、写信和 prompt。只改内存里的 meta，不写 meta.json。"""
     task = meta.get("task", "review")
     spec = _task_spec(task)
     schema_path = skill_file(spec["schema"])
     n = len(meta["rounds"]) + 1
     rdir = mailbox.round_dir(run_dir, n)
-    os.makedirs(rdir, exist_ok=True)
-    rnd = {"n": n, "status": "accepted", "started": now_iso(), "model": model,
+    makedirs(rdir)
+    rnd = {"n": n, "status": "preparing", "started": now_iso(), "model": model,
            "effort": effort, "attachments": []}
     meta["rounds"].append(rnd)
-    try:
-        new_entries = convert.prepare(
-            run_dir, attachment_paths, cfg.get("pandoc_bin"),
-            args.track_changes or cfg.get("track_changes") or "all",
-            start_index=len(meta["attachments"]) + 1,
-        )
-    except BridgeError as exc:
-        rnd.update(status="failed", ended=now_iso(), error=exc.to_event())
-        meta["status"] = "failed"
-        mailbox.save_meta(run_dir, meta)
-        raise
+    new_entries = convert.prepare(
+        run_dir, attachment_paths, cfg.get("pandoc_bin"),
+        args.track_changes or cfg.get("track_changes") or "all",
+        start_index=len(meta["attachments"]) + 1,
+    )
     meta["attachments"] += new_entries
     rnd["attachments"] = [e["index"] for e in new_entries]
 
@@ -285,25 +445,63 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
                    "不要输出其他文字、不要用 Markdown 包裹。字符串里出现的双引号必须写成 \\\"（包括代码和反引号里的），"
                    "换行写成 \\n。输出前自己检查一遍能否被 JSON 解析。\n" + schema_text + "\n")
     atomic_write_text(os.path.join(rdir, "prompt.md"), prompt)
+    return rnd, rdir, n, task, schema_path, prompt, new_entries
 
-    rnd["status"] = "running"
-    meta["status"] = "running"
-    mailbox.save_meta(run_dir, meta)
-    timeout_min = _timeout_minutes(cfg, args)
-    emit({
-        "event": "accepted", "run_id": meta["run_id"], "round": n, "worker": meta["worker"], "task": task,
-        "model": model, "effort": effort, "run_dir": run_dir,
-        "timeout_minutes": timeout_min,
-        "warnings": [w for e in new_entries for w in e.get("warnings", [])][:5],
-    })
 
+_STAGE_NOTES = {
+    # progress["stage"] → 执行方实际进行到哪一步（accepted 只说明桥接层收下了任务）
+    None: "执行方还没有启动",
+    "launching": "执行方可能没有启动（打开本轮日志或启动进程时出错）",
+    "running": "执行方已经启动并收到任务",
+    "finished": "执行方已经跑完这一轮",
+}
+
+
+def _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress):
+    """已发 accepted 后写不进数据目录：尽力把这一轮记成失败，并按实际阶段说明执行方的状态。"""
+    worker_status = progress.get("worker_status")   # 只有 _evaluate 得出结果后才有
+    err = exc if isinstance(exc, StorageError) else storage_error(exc, getattr(exc, "filename", None) or rdir,
+                                                                  "after_dispatch")
+    detail = err.to_event()
+    detail.pop("event", None)
+    rnd.update(status="failed", ended=now_iso(), error=detail)
+    if worker_status:
+        rnd["worker_status"] = worker_status
+    meta["status"] = "failed"
+    try:
+        mailbox.save_meta(run_dir, meta)
+        saved = True
+    except BridgeError:
+        saved = False
+    final = {"event": "final", "run_id": meta["run_id"], "round": n, "status": "failed",
+             "native_session_id": meta.get("native_session_id"), "error": detail, "evidence": rdir,
+             "state_saved": saved, "worker_stage": progress.get("stage"),
+             "note": _STAGE_NOTES.get(progress.get("stage"), "执行方状态不明") +
+                     "，但桥接层没能把结果完整写进数据目录" +
+                     ("" if saved else "；记录里这一轮可能还显示 running")}
+    if worker_status:
+        final["worker_status"] = worker_status   # 执行方本身的结果（已确定时才有）
+    if rnd.get("changes") is not None:
+        final["changes"] = rnd["changes"]
+    _emit_final(final)
+    return EXIT_FAILED
+
+
+def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min, model, effort,
+              progress):
     expected = meta.get("native_session_id")
     reply_tmp = os.path.join(rdir, "reply.tmp.json")
 
+    save_errors = []
+
     def on_session_id(sid):
+        progress["stage"] = "running"   # 看到本轮的会话事件（首轮或续接都算）：执行方已经启动
         if not meta.get("native_session_id"):
             meta["native_session_id"] = sid
-            mailbox.save_meta(run_dir, meta)
+            try:
+                mailbox.save_meta(run_dir, meta)
+            except StorageError as exc:   # 在读输出的线程里：先记下，跑完后按存储错误报告
+                save_errors.append(exc)
 
     request = RoundRequest(
         prompt=prompt, project_dir=meta["project_dir"], schema_path=schema_path, task=task,
@@ -313,8 +511,15 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
         native_session_id=expected, on_session_id=on_session_id,
     )
     before = _snapshot(meta["project_dir"]) if task == "implement" else None
+    progress["stage"] = "launching"
     try:
         result = adapter.run_round(request)
+        progress["stage"] = "finished"
+    except (StorageError, OSError) as exc:
+        if isinstance(exc, StorageError) or _under(getattr(exc, "filename", None), rdir):
+            raise   # 写不了本轮的日志文件：是数据目录的问题，不是执行方启动失败
+        result = None
+        status, error, reply = "failed", {"code": "launch_failed", "message": f"执行方启动或运行出错：{exc}"}, None
     except Exception as exc:  # 启动或读输出失败：也要写终态并发 final 回执
         result = None
         status, error, reply = "failed", {"code": "launch_failed", "message": f"执行方启动或运行出错：{exc}"}, None
@@ -326,7 +531,8 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
             except OSError:
                 pass
         meta["status"] = "interrupted"
-        mailbox.save_meta(run_dir, meta)
+        with contextlib.suppress(BridgeError):
+            mailbox.save_meta(run_dir, meta)
         emit({"event": "final", "run_id": meta["run_id"], "round": n, "status": "interrupted",
               "native_session_id": meta.get("native_session_id"), "evidence": rdir})
         code = exc.code if isinstance(exc, SystemExit) else EXIT_INTERRUPTED
@@ -334,14 +540,35 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     changes = _diff_snapshots(before, _snapshot(meta["project_dir"])) if before is not None else None
     if changes is not None:
         rnd["changes"] = changes   # 桥接层实测的改动，以此为准
+    if save_errors:
+        raise save_errors[0]
     if result is not None:
         status, error, reply = _evaluate(result, expected, reply_tmp, schema_path)
         rnd.update(exit_code=result.exit_code, native_session_id=result.native_session_id)
         if result.diagnostics:
             rnd["diagnostics"] = result.diagnostics[-5:]
+        if result.warnings:
+            rnd["warnings"] = list(result.warnings)
+        progress["worker_status"] = status   # 启动失败（result 为 None）不算执行方给出的结果
     rnd.update(status=status, ended=now_iso())
     final = {"event": "final", "run_id": meta["run_id"], "round": n, "status": status,
              "native_session_id": meta.get("native_session_id")}
+    if rnd.get("warnings"):
+        final["warnings"] = rnd["warnings"]
+    return _finalize(meta, rnd, run_dir, rdir, task, status, error, reply, reply_tmp, changes, final)
+
+
+def _under(path, root):
+    if not isinstance(path, (str, bytes, os.PathLike)):
+        return False
+    path = os.path.realpath(os.fsdecode(path))
+    root = os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def _finalize(meta, rnd, run_dir, rdir, task, status, error, reply, reply_tmp, changes, final):
+    """先发布回复文件，最后保存 meta。show 以 meta 里这一轮的状态为准：meta 没写成 completed，
+    已经就位的 reply.json / reply.md 也不算正式结果。"""
     if status == "completed":
         os.replace(reply_tmp, os.path.join(rdir, "reply.json"))
         md_path = os.path.join(rdir, "reply.md")
@@ -361,8 +588,17 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
         final["changes"] = changes   # 成功或失败都附上：写入任务失败时也要知道改了什么
     meta["status"] = status
     mailbox.save_meta(run_dir, meta)
-    emit(final)
+    _emit_final(final)
     return EXIT_OK if status == "completed" else EXIT_FAILED
+
+
+def _emit_final(final):
+    """终态已经写盘后再输出回执。接收端关了（BrokenPipe 等）不能反过来改写已保存的结果；
+    主窗口之后用 show / list 仍能读到。"""
+    try:
+        emit(final)
+    except OSError:
+        pass
 
 
 def _evaluate(result, expected, reply_tmp, schema_path):
@@ -375,6 +611,9 @@ def _evaluate(result, expected, reply_tmp, schema_path):
                           "expected": expected, "got": result.native_session_id}, None
     if result.error:
         return "failed", {"code": "reader_failed", "message": result.error}, None
+    if result.infrastructure_error:
+        # 执行方自己的隔离环境出了问题（如只读沙箱没套上）：即使它正常收尾、回复合法，结论也不可信
+        return "failed", dict(result.infrastructure_error), None
     if result.timed_out:
         return "timeout", {"code": "timeout", "message": "执行方超时，已停止"}, None
     if not result.native_session_id:
@@ -400,23 +639,40 @@ def _evaluate(result, expected, reply_tmp, schema_path):
     return "completed", None, reply
 
 
-def _bound_run(data_dir, sessions, key, worker, task):
-    """当前对话在这个执行方、这个任务类型上绑定的 run。兼容 0.1.0 的旧键（只有会话 ID）。"""
+def _bound_run(data_dir, sessions, key, worker, task, unverified=None):
+    """当前对话在这个执行方、这个任务类型上绑定的 run。兼容 0.1.0 的旧键（只有会话 ID）。
+    派发前就失败（not_dispatched）的 run 不算。无法确认归属的旧绑定放进 unverified（如果传了）。"""
     if not key:
         return None
-    bindings = sessions["bindings"]
-    hit = bindings.get(binding_key(key, worker, task))
-    if hit:
-        return hit["run_id"]
-    legacy = bindings.get(key)
-    if legacy:
+    found = []
+    new, legacy = bindings_for(sessions["bindings"], key, TASKS, verify=run_session_verifier(data_dir),
+                               unverified=found)
+    if unverified is not None:
+        unverified.extend(u for u in found if (u["worker"], u["task"]) == (worker, task))
+    candidates = ([new[(worker, task)]] if (worker, task) in new else []) + legacy
+    for run_id in candidates:
         try:
-            meta = mailbox.load_meta(mailbox.run_path(data_dir, legacy["run_id"]))
+            meta = mailbox.load_meta(mailbox.run_path(data_dir, run_id))
+        except BridgeError:
+            if run_id in legacy:
+                continue
+            return run_id   # 读不了的新格式绑定：仍当作已绑定，交给后续命令报出具体错误
+        if _not_dispatched(meta) or meta.get("status") == "preparing":
+            continue   # 没派发成功、或登记没完整提交的 run 不算已绑定的话题
+        if run_id in legacy and (meta.get("worker") != worker or meta.get("task", "review") != task):
+            continue
+        return run_id
+    return None
+
+
+def run_session_verifier(data_dir):
+    """给 bindings_for 用：读 run 记录里的 host_session（读不到返回 None）。"""
+    def verify(run_id):
+        try:
+            return mailbox.load_meta(mailbox.run_path(data_dir, run_id)).get("host_session")
         except BridgeError:
             return None
-        if meta.get("worker") == worker and meta.get("task", "review") == task:
-            return legacy["run_id"]
-    return None
+    return verify
 
 
 def _cleaned_note(meta):
@@ -442,7 +698,7 @@ def _check_owner(meta, sessions, host):
     return owner
 
 
-def _recent_runs(data_dir, project, worker, task, hours, exclude_key, host=None, bound=None):
+def _recent_runs(data_dir, project, worker, task, hours, exclude_key, host=None, bound=None, exclude_run=None):
     """同项目、同执行方、同任务、同一主窗口（归属明确）最近的 run。"""
     cutoff = now().timestamp() - hours * 3600
     found = []
@@ -455,6 +711,8 @@ def _recent_runs(data_dir, project, worker, task, hours, exclude_key, host=None,
             continue
         if exclude_key and meta.get("host_session") == exclude_key:
             continue
+        if _not_dispatched(meta) or meta.get("status") == "preparing" or meta.get("run_id") == exclude_run:
+            continue   # 没派发成功、还在准备、或就是本次的 run：都不当候选
         owner = run_owner(meta, (bound or {}).get(meta.get("run_id"), ()))
         if host and (owner["conflict"] or owner["host"] != host):
             continue
@@ -502,7 +760,7 @@ def clean(data_dir, older_than_days=None, run_id=None, dry_run=False, quiet=Fals
                     if entry.get("copy"):
                         entry.update(status="cleaned", cleaned=now_iso())
                 mailbox.save_meta(run_dir, meta)
-        except BridgeError:
+        except LockBusy:   # 只有锁竞争才算“忙”；没权限等存储错误照常报出来
             skipped.append({"run_id": meta["run_id"], "reason": "busy"})
             continue
         cleaned.append({"run_id": meta["run_id"], "inputs": inputs})

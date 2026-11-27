@@ -9,6 +9,7 @@ import os
 
 from .errors import BridgeError
 from .fsutil import atomic_write_json, expand, read_json
+from .hosts import check_name
 
 CONFIG_VERSION = 1
 SKILL_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
@@ -82,6 +83,7 @@ def worker_config(cfg, name=None, host=None):
         or cfg.get("default_worker")
     if not name:
         raise BridgeError("no_worker", "没有指定执行方，配置里也没有默认执行方")
+    check_name(name, "执行方")   # 执行方名会拼进绑定键，不能含 : #
     wcfg = (cfg.get("workers") or {}).get(name)
     if not wcfg:
         raise BridgeError(

@@ -10,10 +10,73 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 
 from .base import Adapter, RoundRequest, RoundResult
+
+
+SANDBOX_APPLY_FAILED = "sandbox_apply: Operation not permitted"
+SANDBOX_EXEC_EXIT = 71   # sandbox-exec 套不上沙箱时的退出码（EX_OSERR）
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+# 只给测试用：AGENT_BRIDGE_TESTING=1 时才允许把 sandbox-exec 换成假的，避免继承来的变量改变生产行为
+TEST_SANDBOX_ENV = "AGENT_BRIDGE_SANDBOX_EXEC"
+
+
+def sandbox_exec_path():
+    if os.environ.get("AGENT_BRIDGE_TESTING") == "1" and os.environ.get(TEST_SANDBOX_ENV):
+        return os.environ[TEST_SANDBOX_ENV]
+    return SANDBOX_EXEC
+
+
+def probe_nested_sandbox():
+    """macOS 上试套一层最宽松的 Seatbelt，确认 Codex 执行方自己的只读沙箱能套上。
+
+    实测（2026-11，codex-cli 0.172）：外层是任何非全放行的 Seatbelt 配置（Codex workspace-write、
+    dsh 默认沙箱等）时，再套一层会以退出码 71 失败，stderr 是 “sandbox-exec: sandbox_apply: Operation not permitted”。
+    这时 Codex 的每条命令都起不来，而它的 JSON 事件流里没有任何命令事件，只会在回复里转述报错——
+    所以只能在派发前拦住。
+
+    - 退出码 71 且 stderr 有 sandbox_apply → 确认是嵌套沙箱，blocking；
+    - 其他失败（超时、不能执行、别的退出码）→ 原因不明，不拦，提醒“沙箱能力未验证”；
+    - 非 macOS → 不检查。"""
+    exe = sandbox_exec_path()
+    testing = exe != SANDBOX_EXEC
+    if sys.platform != "darwin" and not testing:
+        return None
+    if not os.path.exists(exe):
+        return {"code": "sandbox_unverified", "blocking": False,
+                "message": f"找不到 {exe}，无法预先确认 Codex 的只读沙箱可用"}
+    try:
+        p = subprocess.run([exe, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                           capture_output=True, text=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        return {"code": "sandbox_unverified", "blocking": False,
+                "message": "沙箱预检超时，无法确认 Codex 的只读沙箱可用"}
+    except OSError as exc:
+        return {"code": "sandbox_unverified", "blocking": False,
+                "message": f"沙箱预检无法执行（{exc.strerror or exc}），无法确认 Codex 的只读沙箱可用"}
+    stderr = (p.stderr or "").strip()
+    if p.returncode == 0:
+        return None
+    if p.returncode == SANDBOX_EXEC_EXIT and SANDBOX_APPLY_FAILED in stderr:
+        return {"code": "sandbox_unavailable", "blocking": True,
+                "message": "当前命令跑在系统沙箱里，Codex 执行方的只读沙箱套不上去（嵌套 sandbox-exec 被拒绝）；"
+                           "请让主窗口用不受沙箱限制的方式运行 agent-bridge（例如批准提升权限），或换别的执行方",
+                "exit_code": p.returncode, "stderr": stderr[:300]}
+    return {"code": "sandbox_unverified", "blocking": False,
+            "message": f"沙箱预检失败（退出码 {p.returncode}），原因不明，无法确认 Codex 的只读沙箱可用",
+            "exit_code": p.returncode, "stderr": stderr[:300]}
+
+
+def mentions_sandbox_failure(event):
+    """执行方在回复文字里转述了沙箱报错：只是迹象（模型可能在引用文件内容），不据此判失败。"""
+    item = event.get("item") if isinstance(event, dict) else None
+    if not isinstance(item, dict) or item.get("type") != "agent_message":
+        return False
+    text = item.get("text")
+    return isinstance(text, str) and SANDBOX_APPLY_FAILED in text
 
 
 class CodexAdapter(Adapter):
@@ -34,6 +97,9 @@ class CodexAdapter(Adapter):
         if node and not os.access(node, os.X_OK):
             problems.append(f"codex 依赖的 node 不可执行：{node}（请重新 setup）")
         return problems
+
+    def preflight(self):
+        return probe_nested_sandbox()
 
     def build_cmd(self, req: RoundRequest):
         cmd = [
@@ -74,7 +140,7 @@ class CodexAdapter(Adapter):
     def run_round(self, req: RoundRequest) -> RoundResult:
         cmd = self.build_cmd(req)
         state = {"sid": None, "completed": False, "diag": [], "mismatch": False, "error": None,
-                 "conflict": None}
+                 "conflict": None, "warnings": []}
         deadline = time.monotonic() + req.timeout_s
         with open(req.stdout_path, "w", encoding="utf-8") as out, \
                 open(req.stderr_path, "w", encoding="utf-8") as err:
@@ -114,6 +180,11 @@ class CodexAdapter(Adapter):
                             req.on_session_id(tid)
                     elif kind == "turn.completed":
                         state["completed"] = True
+                    elif kind == "item.completed" and mentions_sandbox_failure(event) \
+                            and not state["warnings"]:
+                        state["warnings"].append(
+                            "Codex 在回复里提到 sandbox_apply 被拒绝：它的命令可能没能执行（只读沙箱没套上），"
+                            "结论可能不完整；请把这一点告诉用户")
                     elif kind in ("turn.failed", "error"):
                         state["diag"].append(event)
 
@@ -157,6 +228,7 @@ class CodexAdapter(Adapter):
             diagnostics=state["diag"],
             error=state["error"],
             session_conflict=state["conflict"],
+            warnings=state["warnings"],
         )
 
     @staticmethod

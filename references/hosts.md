@@ -1,6 +1,6 @@
 # 主窗口：怎么调用、怎么等待
 
-每个主窗口的记录各管各的：run 记下是哪个主窗口建的，**不能跨主窗口续接**（`host_mismatch`），“最近有别的对话”的提醒也只看同一个主窗口。主窗口名只认显式的 `--host`（其次是环境变量 `AGENT_BRIDGE_HOST`，再默认 `claude`），不会根据环境变量去猜。
+每个主窗口的记录各管各的：run 记下是哪个主窗口建的，**不能跨主窗口续接**（`host_mismatch`），“最近有别的对话”的提醒也只看同一个主窗口。主窗口名只认显式的 `--host`（其次是环境变量 `AGENT_BRIDGE_HOST`，再默认 `claude`），不会根据环境变量去猜。两者都没写、环境里却有别的主窗口的标记（如 `CODEX_THREAD_ID`）时报 `host_required`，不会默认成 claude；默认成 claude 时回执的 `warnings` 里会提醒。
 
 ## Claude Code（桌面客户端 / CLI）
 
@@ -25,12 +25,13 @@ Codex 在受限沙箱（如 workspace-write + on-request）里时，下面几步
 | 步骤 | 需要的权限 |
 |---|---|
 | 写请求文件 | 写到工作区外时需要写权限（放在工作区里可以避免） |
-| `find` / `send` / `resume` / `clean` | 写数据目录（会话锁、`sessions.json`、run 目录） |
+| `send` / `resume` / `clean` | 写数据目录（会话锁、`sessions.json`、run 目录）；写不进去时报 `data_dir_unwritable`，什么都不派发 |
+| 派给 codex 执行方 | Codex 执行方要自己套一层只读 Seatbelt；主窗口命令已经在 Seatbelt 里时套不上（实测退出码 71），预检报 `sandbox_unavailable`、不派发。这种情况下 Codex 不会报错，只会在回复里说命令没跑起来，所以只能靠派发前预检 |
 | 启动 claude / opencode | 执行外部程序、联网 |
 | Claude 执行方保存会话 | Claude 自己写 `~/.claude/projects/…`（续接要用） |
 | DeepSeek（dsh）执行方启动 | 写 `~/.dsh`（headless 每次启动都会重写 `~/.dsh/profiles/headless/cordis.yml`，并保存会话）；没有写权限时报 `EPERM … cordis.yml`，看起来像配置错误，其实是沙箱拦截 |
 
-`list` 和 `show` 只读数据目录，不需要写权限。策略不能放行时，卡在第一个要写数据目录的命令上，报错会带路径。
+`list`、`show`、`find` 只读数据目录，不需要写权限。策略不能放行时，卡在第一个要写数据目录的命令上，报错会带路径。
 
 ## Claude 执行方的隔离（主窗口不是 Claude 时）
 

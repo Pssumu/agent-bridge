@@ -37,6 +37,11 @@ class RoundResult:
     # 会话 ID 冲突：{"first": 首个确认的 ID（续接时为预期 ID）, "got": 冲突 ID, "event": 事件类型}。
     # adapter 发现冲突要立即停止执行方进程组；native_session_id 仍返回首个确认的 ID。
     session_conflict: Optional[dict] = None
+    # 执行方自身的基础设施故障（例如它的只读沙箱没套上）：{"code": ..., "message": ..., ...}。
+    # 只放 adapter 能可靠识别的信号；执行方业务上回 verdict=blocked 不算。
+    infrastructure_error: Optional[dict] = None
+    # 不足以判失败、但主窗口应该告诉用户的迹象（例如执行方在回复里转述了沙箱报错）
+    warnings: list = field(default_factory=list)
 
 
 class Adapter:
@@ -53,6 +58,12 @@ class Adapter:
     def check(self):
         """返回问题列表（空 = 可用）。"""
         return []
+
+    def preflight(self):
+        """派发前的运行环境检查（send / resume 调用，doctor 也会报告）。
+        返回 None 表示没问题；否则返回 {"code", "message", "blocking", ...}：
+        blocking=True 时桥接层报错（退出码 2）、不派发；False 时只在 accepted 回执里提醒（能力未验证）。"""
+        return None
 
     def base_env(self):
         """子进程环境：继承当前环境，移除上层宿主标记（认证、策略、沙箱提示保留）。"""

@@ -31,6 +31,10 @@ class Bridge(unittest.TestCase):
         self.env = dict(os.environ, AGENT_BRIDGE_CONFIG=os.path.join(self.tmp, "cfg", "config.json"),
                         FAKE_CODEX_LOG=self.log, FAKE_CODEX_MODE="ok")
         self.env.pop("AGENT_BRIDGE_HOME", None)
+        for k in ("AGENT_BRIDGE_HOST", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "FAKE_SANDBOX_MODE"):
+            self.env.pop(k, None)   # 测试不受外层主窗口（例如在 Codex 里跑测试）的标记影响
+        self.env["AGENT_BRIDGE_SANDBOX_EXEC"] = os.path.join(ROOT, "tests", "fake_sandbox_exec.py")
+        self.env["AGENT_BRIDGE_TESTING"] = "1"
         os.chmod(FAKE, os.stat(FAKE).st_mode | stat.S_IXUSR)
         args = ["setup", "--non-interactive", "--workers", "codex", "--bin", f"codex={FAKE}",
                 "--model", "codex=gpt-test", "--effort", "codex=high", "--data-dir", "data",

@@ -2,10 +2,15 @@
 
 - 宿主只按显式信息确定：--host > 环境变量 AGENT_BRIDGE_HOST > 默认 claude。
   不根据 CLAUDECODE / CODEX_THREAD_ID 之类变量是否存在来推断：嵌套调用时两套标记会同时出现。
+  但两个显式来源都没有、环境里又有别的主窗口的标记时，不再默认 claude，而是报 host_required：
+  默认 claude 会让漏写 --host 的 Codex 把任务派给另一个 Codex，记录还挂在 claude 名下。
 - run 归属由 run_owner 统一判定，resume / find / list / recent_runs 共用；它只用调用方传入的数据，不自己加锁。
 """
 
 import os
+import re
+
+from .errors import BridgeError
 
 DEFAULT_HOST = "claude"
 
@@ -31,9 +36,63 @@ HOST_MARKERS = (
 )
 
 
-def resolve_host(explicit=None):
-    host = (explicit or os.environ.get("AGENT_BRIDGE_HOST") or DEFAULT_HOST).strip()
-    return host or DEFAULT_HOST
+# 主窗口注册表：只用于“发现矛盾”（detect），不用于推断宿主。
+# markers 只列能说明“当前命令由这个主窗口发起”的变量；要清理的变量见上面的 HOST_MARKERS。
+HOSTS = {
+    "claude": {"markers": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")},
+    "codex": {"markers": ("CODEX_THREAD_ID", "CODEX_SESSION_ID")},
+}
+
+# 主窗口名、执行方名：会拼进绑定键（host:会话#执行方#任务），不能含 : # 空白等分隔符。
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def valid_name(name):
+    return isinstance(name, str) and bool(NAME_RE.fullmatch(name))
+
+
+def check_name(name, what, code="bad_argument"):
+    if not valid_name(name):
+        raise BridgeError(code, f"{what}名字不合法：{name!r}（只能用字母、数字、. _ -，不能含 : # 空格）",
+                          name=name)
+    return name
+
+
+def detect_hosts(env=None):
+    """环境里有标记的主窗口（排序后的列表）。"""
+    env = os.environ if env is None else env
+    return sorted(h for h, spec in HOSTS.items() if any(env.get(m) for m in spec["markers"]))
+
+
+def resolve_host(explicit=None, env=None):
+    """返回 (host, source)。source: argument / env / default。
+
+    没有 --host、也没有 AGENT_BRIDGE_HOST 时：
+    - 环境里有 claude 以外主窗口的标记 → host_required（退出码 2，未派发）；
+    - 否则默认 claude（兼容旧调用），调用方应在回执里加提醒。
+    """
+    env = os.environ if env is None else env
+    if explicit and explicit.strip():
+        return check_name(explicit.strip(), "主窗口"), "argument"
+    from_env = (env.get("AGENT_BRIDGE_HOST") or "").strip()
+    if from_env:
+        return check_name(from_env, "主窗口（AGENT_BRIDGE_HOST）"), "env"
+    others = [h for h in detect_hosts(env) if h != DEFAULT_HOST]
+    if others:
+        markers = sorted(m for h in others for m in HOSTS[h]["markers"] if env.get(m))
+        raise BridgeError(
+            "host_required",
+            f"没有指定主窗口（--host），但环境里有 {'、'.join(others)} 的标记；"
+            f"请显式加 --host（例如 --host {others[0]}），避免把任务派给自己或记到别的主窗口名下",
+            detected=others, markers=markers)
+    return DEFAULT_HOST, "default"
+
+
+def default_host_warning(source):
+    if source == "default":
+        return ("没有指定 --host，按旧行为当作 claude；请在命令里显式加 --host"
+                "（以后的版本可能不再默认）")
+    return None
 
 
 def child_env(extra_remove=()):
@@ -51,11 +110,11 @@ def key_host(key):
 
 
 def binding_hosts(bindings):
-    """run_id → 指向它的绑定键的宿主前缀集合。"""
+    """run_id → 指向它的绑定的宿主集合。新记录读值里的 host 字段，旧记录才解析键前缀。"""
     index = {}
     for bkey, value in (bindings or {}).items():
         run_id = (value or {}).get("run_id")
-        host = key_host(bkey)
+        host = (value or {}).get("host") or key_host(bkey)
         if run_id and host:
             index.setdefault(run_id, set()).add(host)
     return index

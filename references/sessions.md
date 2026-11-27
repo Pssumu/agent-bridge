@@ -17,6 +17,7 @@
 | code | 含义 | 问用户什么 |
 |---|---|---|
 | `binding_exists` | 当前对话已绑定 `run_id` | 接着这个话题（resume），还是新开一个（用户同意后 `send --new`） |
+| `binding_unverified` | 当前对话有一条旧版本留下的绑定，确认不了它属于这个对话（`runs` 里的 run 被别的对话续接过，或记录读不了） | 列出这些 run，问用户是续接其中一个（resume），还是新开（用户同意后 `send --new`）。`find` 也会列出它们，带 `unverified`，`resumable` 为 false |
 | `recent_runs` | 同项目、同执行方、同一主窗口最近有别的对话的 run（列在 `runs` 里） | 列出这些 run 的标题和时间，问接哪一个，还是新开 |
 | `no_native_session` | 这个 run 没拿到执行方会话 ID，无法续接 | 是否新开 |
 | `project_mismatch` | 指定的项目目录和 run 不一致 | 确认用哪个目录 |

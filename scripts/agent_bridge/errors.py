@@ -1,5 +1,7 @@
 """错误类型与退出码。退出码是主窗口 agent 判断下一步的依据，不要随意改。"""
 
+import errno
+
 EXIT_OK = 0          # 成功
 EXIT_FAILED = 1      # 执行方运行失败、超时、回复不合格
 EXIT_USAGE = 2       # 参数、配置、附件等问题，未派发
@@ -26,6 +28,19 @@ class BridgeError(Exception):
 class NeedsUser(BridgeError):
     exit_code = EXIT_NEEDS_USER
     event = "needs_user"
+
+
+class StorageError(BridgeError):
+    """数据目录（锁、sessions.json、run 目录）读写失败。没权限 → data_dir_unwritable，其他 → data_io_failed。"""
+
+
+def storage_error(exc, path, operation):
+    denied = getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM, errno.EROFS)
+    code = "data_dir_unwritable" if denied else "data_io_failed"
+    msg = ("数据目录不可写（常见原因：主窗口命令跑在沙箱里，或目录权限不对）" if denied
+           else "读写数据目录失败")
+    return StorageError(code, f"{msg}：{path}", path=path, operation=operation,
+                        errno=getattr(exc, "errno", None), detail=getattr(exc, "strerror", None) or str(exc))
 
 
 class LockBusy(BridgeError):

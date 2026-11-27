@@ -10,10 +10,11 @@ import tempfile
 from . import __version__, core, mailbox
 from .adapters import get_adapter
 from .config import config_path, load_config, resolve_data_dir
-from .errors import EXIT_FAILED, EXIT_OK, BridgeError
-from .hosts import binding_hosts, resolve_host, run_owner
+from .fsutil import read_json
+from .errors import EXIT_FAILED, EXIT_OK, BridgeError, StorageError, storage_error
+from .hosts import binding_hosts, default_host_warning, resolve_host, run_owner
 from .receipt import emit
-from .sessions import SessionStore, host_key
+from .sessions import SessionStore, bindings_for, host_key
 
 
 def _round_opts(p):
@@ -101,53 +102,72 @@ def _days(text):
 
 
 def _show(data_dir, args):
+    """只有 meta 里这一轮已提交为 completed，才展示正式回复。
+    meta 没写成 completed 时，即使 reply.json / reply.md 已经就位（写结果时中途失败），也只展示状态和证据。"""
     run_dir = mailbox.run_path(data_dir, args.run)
     meta = mailbox.load_meta(run_dir)
     if not meta["rounds"]:
         raise BridgeError("no_rounds", "这个 run 还没有轮次")
     n = args.round or meta["rounds"][-1]["n"]
     rdir = mailbox.round_dir(run_dir, n)
-    if args.json:
-        reply_path = os.path.join(rdir, "reply.json")
-        reply = None
-        if os.path.exists(reply_path):
-            with open(reply_path, encoding="utf-8") as fh:
-                reply = json.load(fh)
-        emit({"event": "show", "meta": meta, "round": n, "reply": reply})
-        return EXIT_OK
+    rnd = next((r for r in meta["rounds"] if r["n"] == n), None)
+    if rnd is None:
+        raise BridgeError("bad_argument", f"这个 run 没有第 {n} 轮", rounds=len(meta["rounds"]))
+    committed = rnd.get("status") == "completed"
     md = os.path.join(rdir, "reply.md")
-    if os.path.exists(md):
+    # 回复文件在、但这一轮没有被确认完成：只给路径，不能当正式结果
+    unconfirmed = [] if committed else [p for p in (os.path.join(rdir, "reply.json"), md) if os.path.exists(p)]
+    if args.json:
+        reply = None
+        reply_path = os.path.join(rdir, "reply.json")
+        if committed and os.path.exists(reply_path):
+            reply = read_json(reply_path)
+        out = {"event": "show", "meta": meta, "round": n, "reply": reply, "evidence": rdir}
+        if unconfirmed:
+            out["unconfirmed_reply"] = unconfirmed
+        emit(out)
+        return EXIT_OK if committed or rnd.get("status") in mailbox.ACTIVE_STATES else EXIT_FAILED
+    if committed and os.path.exists(md):
         with open(md, encoding="utf-8") as fh:
             sys.stdout.write(fh.read())
         return EXIT_OK
-    rnd = next((r for r in meta["rounds"] if r["n"] == n), {})
-    emit({"event": "show", "run_id": meta["run_id"], "round": n, "status": rnd.get("status"),
-          "error": rnd.get("error"), "evidence": rdir})
+    out = {"event": "show", "run_id": meta["run_id"], "round": n, "status": rnd.get("status"),
+           "error": rnd.get("error"), "evidence": rdir}
+    if unconfirmed:
+        out["unconfirmed_reply"] = unconfirmed
+    emit(out)
     return EXIT_OK if rnd.get("status") in mailbox.ACTIVE_STATES else EXIT_FAILED
 
 
 def _find(data_dir, args):
     """当前对话绑定的 run。同一 (执行方, 任务) 优先用新格式键（host:会话#执行方#任务），
     旧键（host:会话，0.1.0）只在对应新键缺失时补位。顶层 run_id 只指向唯一一个可续接（归属当前主窗口）的 run。"""
-    host = resolve_host(args.host)
+    host, host_source = resolve_host(args.host)
     key = host_key(host, args.host_session)
+    warning = default_host_warning(host_source)
     if not key:
-        emit({"event": "find", "host": host, "host_session": None, "runs": [], "run_id": None,
-              "hint": "没有可用的会话 ID：请用 list --project <项目目录> 或对话里记下的 run_id，确定不了就问用户"})
+        out = {"event": "find", "host": host, "host_session": None, "runs": [], "run_id": None,
+               "hint": "没有可用的会话 ID：请用 list --project <项目目录> 或对话里记下的 run_id，确定不了就问用户"}
+        if warning:
+            out["warnings"] = [warning]
+        emit(out)
         return EXIT_OK
     bindings = SessionStore(data_dir).snapshot()["bindings"]
     bound = binding_hosts(bindings)
-    new, legacy = {}, []
-    for bkey, value in bindings.items():
-        if bkey.startswith(key + "#"):
-            _, worker, task = bkey.rsplit("#", 2)
-            new[(worker, task)] = value["run_id"]
-        elif bkey == key:
-            legacy.append(value["run_id"])
+    unverified = []
+    new, legacy = bindings_for(bindings, key, core.TASKS, verify=core.run_session_verifier(data_dir),
+                               unverified=unverified)
     found = []
+    for u in unverified:   # 确认不了归属的旧绑定：列出来供用户核对，但不能直接续接
+        found.append({"worker": u["worker"], "task": u["task"], "run_id": u["run_id"], "host": None,
+                      "resumable": False, "unverified": u["reason"],
+                      "run_host_session": u.get("run_host_session")})
     for run_id in legacy + list(new.values()):
+        read_error = None
         try:  # 执行方、任务类型和归属以 run 自己的记录为准
             m = mailbox.load_meta(mailbox.run_path(data_dir, run_id))
+        except StorageError as exc:   # 读不了 ≠ 不存在：要让调用方看到
+            m, read_error = None, {"code": exc.code, "message": exc.message}
         except BridgeError:
             m = None
         worker, task = (m.get("worker"), m.get("task", "review")) if m else (None, None)
@@ -160,18 +180,29 @@ def _find(data_dir, args):
                 "resumable": bool(m) and not owner["conflict"] and owner["host"] == host}
         if owner.get("conflict"):
             item["owner_conflict"] = owner["evidence"]
+        if read_error:
+            item["error"] = read_error
         found.append(item)
     resumable = [f for f in found if f["resumable"]]
-    emit({"event": "find", "host": host, "host_session": key, "runs": found,
-          "run_id": resumable[0]["run_id"] if len(resumable) == 1 else None})
+    out = {"event": "find", "host": host, "host_session": key, "runs": found,
+           "run_id": resumable[0]["run_id"] if len(resumable) == 1 else None}
+    if warning:
+        out["warnings"] = [warning]
+    emit(out)
     return EXIT_OK
 
 
 def _doctor(cfg, data_dir):
-    problems = []
+    problems, notes = [], []
     for name, wcfg in (cfg.get("workers") or {}).items():
         try:
-            problems += [f"{name}: {p}" for p in get_adapter(wcfg).check()]
+            adapter = get_adapter(wcfg)
+            problems += [f"{name}: {p}" for p in adapter.check()]
+            pre = adapter.preflight()
+            if pre and pre.get("blocking"):
+                problems.append(f"{name}: [{pre.get('code')}] {pre.get('message')}")
+            elif pre:
+                notes.append(f"{name}: [{pre.get('code')}] {pre.get('message')}")
         except BridgeError as exc:
             problems.append(f"{name}: {exc.message}")
     pandoc = cfg.get("pandoc_bin")
@@ -184,7 +215,7 @@ def _doctor(cfg, data_dir):
         os.unlink(probe)
     except OSError as exc:
         problems.append(f"数据目录不可写：{data_dir}（{exc.strerror}）")
-    emit({"event": "doctor", "ok": not problems, "problems": problems, "config_path": cfg["_path"],
+    emit({"event": "doctor", "ok": not problems, "problems": problems, "notes": notes, "config_path": cfg["_path"],
           "data_dir": data_dir, "cli": os.path.realpath(sys.argv[0]) if sys.argv and sys.argv[0] else None,
           "version": __version__, "main_agents": cfg.get("main_agents"),
           "default_worker": cfg.get("default_worker"),
@@ -216,10 +247,14 @@ def main(argv=None):
         if args.cmd == "list":
             project = os.path.realpath(os.path.expanduser(args.project)) if args.project else None
             bound = binding_hosts(SessionStore(data_dir).snapshot()["bindings"])
+            unreadable = []
             runs = [mailbox.summarize(m, run_owner(m, bound.get(m.get("run_id"), ())))
-                    for m in mailbox.iter_metas(data_dir)
+                    for m in mailbox.iter_metas(data_dir, unreadable)
                     if not project or m.get("project_dir") == project]
-            emit({"event": "list", "data_dir": data_dir, "runs": runs[: args.limit]})
+            out = {"event": "list", "data_dir": data_dir, "runs": runs[: args.limit]}
+            if unreadable:
+                out["unreadable"] = unreadable
+            emit(out)
             return EXIT_OK
         if args.cmd == "find":
             return _find(data_dir, args)
@@ -231,6 +266,10 @@ def main(argv=None):
     except BridgeError as exc:
         emit(exc.to_event())
         return exc.exit_code
+    except OSError as exc:   # 兜底：没被转换的文件错误也给结构化 code，不吐 traceback
+        err = storage_error(exc, getattr(exc, "filename", None) or "?", "unknown")
+        emit(err.to_event())
+        return err.exit_code
     except KeyboardInterrupt:
         emit({"event": "error", "code": "interrupted", "message": "被中断"})
         return EXIT_FAILED

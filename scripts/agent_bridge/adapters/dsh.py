@@ -42,7 +42,8 @@ DISABLED_ROWS = (
     "web", "web-search-deepseek", "web-deepseek-api", "web-fetch-http", "tool-web",   # 联网
     "tool-subagent", "tool-subagent-fork", "tool-subagent-control", "tool-subagent-list-agents",
     "subagent-spawn-in-process", "subagent-fork-in-process", "subagent",              # 子 agent
-    "tool-workflow", "workflow-ptc", "ptc-runtime",            # workflow / 代码执行
+    "agent-team", "tool-agent-team",                           # 0.2.2 新增：多 agent 协作（依赖子 agent）
+    "tool-workflow", "workflow-ptc", "ptc-runtime", "tool-executor-ptc",   # workflow / 代码执行（PTC）
     "tool-skill", "skill-filesystem", "skill",                 # skills
     "agent-instructions",                                      # 项目里的 AGENTS.md
     "mcp-resources",

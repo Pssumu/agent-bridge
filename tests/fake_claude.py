@@ -48,7 +48,16 @@ if mode == "late_conflict":
     say({"type": "assistant", "session_id": str(uuid.uuid4()), "message": {"content": []}})
     time.sleep(120)   # 桥接层应立即停止，不等超时
 
-reply = {"verdict": "approve", "summary": "Claude 测试摘要", "issues": [], "questions": []}
+tools = argv[argv.index("--tools") + 1] if "--tools" in argv else ""
+implement = "Write" in tools.split(",")
+if implement:
+    # 写入任务：只在 cwd（项目目录）里写
+    with open(os.path.join(os.getcwd(), "hello.txt"), "w", encoding="utf-8") as fh:
+        fh.write("hi")
+    reply = {"status": "done", "summary": "Claude 写好了", "files_changed": ["hello.txt"], "notes": [],
+             "questions": []}
+else:
+    reply = {"verdict": "approve", "summary": "Claude 测试摘要", "issues": [], "questions": []}
 result = {"type": "result", "subtype": "success", "is_error": False, "session_id": sid,
           "result": json.dumps(reply, ensure_ascii=False), "structured_output": reply, "num_turns": 2}
 if mode == "is_error":

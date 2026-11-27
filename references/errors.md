@@ -38,7 +38,7 @@ final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop
 | `attachment_missing` / `attachment_unreadable` / `pandoc_missing` | 见 `attachments.md` |
 | `busy` | 同一个 run 正在跑另一轮，或（写入任务）同一个目录正被另一个写入任务使用；等它结束 |
 | `marker_not_found` | `release` 的标记 ID 不对；用回执里 `markers[].marker` 的值 |
-| `unsupported_task` / `unknown_task` | 这个执行方不支持该任务类型（如 Codex、Claude 不支持 implement） |
+| `unsupported_task` / `unknown_task` | 这个执行方不支持该任务类型（如 Codex 不支持 implement） |
 | `host_required` | 没写 `--host`，环境里却有别的主窗口的标记（如 `CODEX_THREAD_ID`）。按 SKILL.md 的表补上 `--host`；不要靠默认值 |
 | `data_dir_unwritable` | 数据目录写不进去（`path`、`operation` 指出位置）。常见原因：主窗口命令跑在沙箱里（Codex workspace-write、dsh 默认沙箱），或目录权限不对。告诉用户放行或换目录 |
 | `data_io_failed` / `data_corrupt` | 读写数据目录的其他错误；`data_corrupt` 是 `sessions.json`、`meta.json` 或配置文件不是合法 JSON 或结构不对（看 `path`）。不要自己删文件，告诉用户 |

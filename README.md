@@ -4,7 +4,7 @@
 
 - 主窗口：Claude Code、Codex，可以同时启用。在 Claude 里聊天就派 Codex / DeepSeek，在 Codex 里聊天就派 Claude Code / DeepSeek，两边共用同一份 skill、配置和数据目录，记录互不干扰。
 - 执行方：Codex、Claude Code、DeepSeek（默认走 DeepSeek 官方 harness `dsh`，也可经 OpenCode）。不会派给自己。
-- 任务类型：只读审核（`review`，都支持），受限写入（`implement`，只有 DeepSeek，只能写指定目录）。
+- 任务类型：只读审核（`review`，都支持），受限写入（`implement`，DeepSeek 和 Claude Code 支持，只能写指定目录；Codex 不支持）。
 
 核心功能参考 [Orca](https://github.com/stablyai/orca)（MIT 许可证）的 agent 协作机制：“信箱 → 开场白 → 叫醒 → 交差”，对应关系见 [docs/design.md](docs/design.md)。
 
@@ -71,7 +71,7 @@ agent-bridge list
 | codex | codex | Codex 系统级只读沙箱（`-s read-only`） | Codex 按 schema 强制输出 |
 | deepseek | dsh | DeepSeek 官方 harness 的 read-only 预设（macOS 上是 Seatbelt 系统沙箱，禁止一切写入）；另用 patch 关掉命令、联网、子 agent | 格式要求写进请求，桥接层校验，不合格记为失败 |
 | deepseek-oc | opencode | 临时只读 agent：默认全部拒绝，只放开 read/grep/glob/list；不是系统沙箱 | 同上 |
-| claude | claude | `--safe-mode` 等参数关闭 hooks / MCP / CLAUDE.md，只给 Read/Grep/Glob，`dontAsk` 拒绝其余；不是系统沙箱，见 `references/hosts.md` | `--json-schema` 强制输出 |
+| claude | claude | `--safe-mode` 等参数关闭 hooks / MCP / CLAUDE.md，只给 Read/Grep/Glob，`dontAsk` 拒绝其余；写入任务另给 Edit/Write，只批准项目目录；不是系统沙箱，见 `references/hosts.md` | `--json-schema` 强制输出 |
 
 ## 规则
 

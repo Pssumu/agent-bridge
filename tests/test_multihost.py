@@ -250,9 +250,42 @@ class MultiHost(unittest.TestCase):
         rc, ev = self.send("codex", "--new", env={"FAKE_CLAUDE_VERSION": "garbage"})
         self.assertEqual((rc, ev[-1]["code"]), (2, "version_probe_failed"))   # 覆盖放行不了探测失败
 
-    def test_claude_rejects_implement(self):
-        rc, ev = self.send("codex", "--task", "implement")
-        self.assertEqual(ev[-1]["code"], "unsupported_task")
+    def test_claude_implement_from_codex_host(self):
+        rc, ev = self.send("codex", "--task", "implement", "--worker", "claude")
+        self.assertEqual(rc, 0, ev)
+        final = ev[-1]
+        self.assertEqual((final["status"], final["result"]), ("completed", "done"))
+        self.assertEqual(final["changes"]["added"], ["hello.txt"])
+        argv = self.claude_calls()[0]["argv"]
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob,Edit,Write")
+        i = argv.index("--allowedTools")
+        self.assertEqual(argv[i + 1:argv.index("--disallowedTools")],
+                         ["Read", "Grep", "Glob", "Edit(./**)", "Write(./**)"])   # 写入只批准项目目录
+        self.assertNotIn("Bash", " ".join(argv))
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "dontAsk")
+        schema = json.loads(argv[argv.index("--json-schema") + 1])
+        self.assertIn("files_changed", schema["properties"])                 # 用写入任务的 schema
+        self.assertIn("写入任务", self.claude_calls()[0]["stdin"])
+        # 续接：同一组写入参数，同一会话
+        rc, ev = self.resume("codex", final["run_id"])
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[-1]["native_session_id"], final["native_session_id"])
+        argv2 = self.claude_calls()[1]["argv"]
+        self.assertEqual(argv2[argv2.index("--tools") + 1], "Read,Grep,Glob,Edit,Write")
+        self.assertIn("--resume", argv2)
+
+    def test_claude_review_stays_read_only(self):
+        rc, ev = self.send("codex", "--worker", "claude")
+        self.assertEqual(rc, 0, ev)
+        argv = self.claude_calls()[0]["argv"]
+        self.assertEqual(argv[argv.index("--tools") + 1], "Read,Grep,Glob")
+        self.assertEqual(argv[argv.index("--allowedTools") + 1], "Read,Grep,Glob")
+        self.assertNotIn("Edit", " ".join(argv))
+        self.assertFalse(os.path.exists(os.path.join(self.project, "hello.txt")))
+
+    def test_claude_implement_still_blocked_for_claude_host(self):
+        rc, ev = self.send("claude", "--task", "implement", "--worker", "claude")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "self_dispatch"))
 
     def test_codex_adapter_second_thread_is_conflict(self):
         start = time.monotonic()

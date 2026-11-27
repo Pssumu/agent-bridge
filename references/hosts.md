@@ -35,10 +35,11 @@ Codex 在受限沙箱（如 workspace-write + on-request）里时，下面几步
 
 ## Claude 执行方的隔离（主窗口不是 Claude 时）
 
-Claude 执行方只做只读审核，靠的是参数组合，不是系统沙箱：
+Claude 执行方做只读审核和写入任务，靠的是参数组合，不是系统沙箱：
 
 - `--safe-mode`、`--setting-sources ""`、`--strict-mcp-config`：不加载 CLAUDE.md、skills、插件、hooks、MCP（含 claude.ai 连接器）和设置文件。
-- `--tools Read,Grep,Glob` + `--allowedTools Read,Grep,Glob` + `--permission-mode dontAsk`：只能读（可以读项目外的附件副本），不能写、不能执行命令。
+- 只读审核：`--tools Read,Grep,Glob` + `--allowedTools Read,Grep,Glob` + `--permission-mode dontAsk`：只能读（可以读项目外的附件副本），不能写、不能执行命令。
+- 写入任务：`--tools Read,Grep,Glob,Edit,Write` + `--allowedTools Read Grep Glob Edit(./**) Write(./**)` + `--permission-mode dontAsk`：只能写项目目录，没有 Bash。边界和实测见 `implement.md`。
 - 走订阅登录（不用 `--bare`）。
 
 已实测（claude 2.1.316）：项目 hook、项目 MCP、CLAUDE.md 都不触发；写文件、执行命令被拒；能读项目外文件；续接 ID 不变。

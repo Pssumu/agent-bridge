@@ -1,6 +1,6 @@
 # 写入任务（implement）
 
-只有用户明确要执行方写文件时才用。目前 DeepSeek 执行方支持：`deepseek`（dsh）和 `deepseek-oc`（OpenCode）；Codex、Claude 会返回 `unsupported_task`。
+只有用户明确要执行方写文件时才用。支持的执行方：`deepseek`（dsh）、`deepseek-oc`（OpenCode）、`claude`（Claude Code，主窗口不是 Claude 时）；Codex 会返回 `unsupported_task`。
 
 ```
 agent-bridge send --worker deepseek --task implement --project <可写目录的绝对路径> \
@@ -13,6 +13,13 @@ agent-bridge send --worker deepseek --task implement --project <可写目录的�
 - 能读整台电脑（读不受限制），素材可以放在目录外。
 - 没有执行命令、联网、子 agent 工具（每轮用 patch 关掉），不需要批准的升级一律拒绝。
 - 已实测（dsh 0.2.2-rc.5）：目录内写入成功；写 home 下的目录外文件被沙箱拒绝；改 `/private/tmp` 下的文件成功（临时目录可写）。所以 `--project` 不要放在临时目录里，也不要把重要文件放在临时目录。
+
+## 边界：claude（Claude Code 工具权限，不是系统沙箱）
+
+- 和只读审核同一组隔离参数（`--safe-mode`、`--setting-sources ""`、`--strict-mcp-config`、`--permission-mode dontAsk`），多放开 `Edit`、`Write` 两个工具，预先批准只限项目目录（`Edit(./**)`、`Write(./**)`，`./` 是 `--project`）；dontAsk 模式下其余写入一律拒绝。
+- 没有执行命令（没有 Bash）、联网、子 agent 工具。能读整台电脑（读不受限制），素材可以放在目录外。
+- 已实测（claude 2.1.316，2026-11-27）：项目内新建、修改成功；绝对路径写项目外、`../` 写项目外、经项目里指向项目外的软链接写入都被拒绝（按软链接解析后的真实路径判断）；没有 Bash。只在已验证的版本范围（2.1.x，≥ 2.1.316）启用。
+- 主窗口是 Claude Code 时不能派给 claude（`self_dispatch`）。
 
 ## 边界：deepseek-oc（OpenCode 工具权限，不是系统沙箱）
 

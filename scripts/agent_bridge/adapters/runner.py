@@ -281,8 +281,13 @@ def run_stream(req, cmd, env, on_event):
         run.request_stop("signal")
     finally:
         run.frozen = True
+        # 没启动的读线程永远不会报 EOF：它那条管道没人读，谈不上“被占着”，直接当作已读完。
+        # 按每条流分别处理——中断可能落在 stdout 读线程已启动、stderr 还没启动的时候。
+        for stream, t in (("stdout", threads[0]), ("stderr", threads[1])):
+            if t not in started:
+                done[stream].set()
         try:
-            _finish(run, proc, pgid, done, stopped, finished, dog, dog in started, threads[0] in started)
+            _finish(run, proc, pgid, done, stopped, finished, dog, dog in started)
         except BaseException as exc:   # 收尾时又被中断：终止状态记成无法确认，不丢
             interrupted = interrupted or exc
             if not run.cleanup_ok:
@@ -372,7 +377,7 @@ def _wait_streams(run, proc, done, events):
     return False      # 管道还没 EOF：_finish 里确认进程组状态后再判定是不是被占着
 
 
-def _finish(run, proc, pgid, done, stopped, finished, dog, dog_started=True, readers_started=True):
+def _finish(run, proc, pgid, done, stopped, finished, dog, dog_started=True):
     """收尾：确认进程组的终止状态。停止期间再次收到中断也不放弃清理（有界）。
     看门狗还没启动（例如在 on_spawn 回调里就被中断）时不等它，下面直接停进程组。"""
     if run._stop_request.is_set() and dog_started:
@@ -390,8 +395,8 @@ def _finish(run, proc, pgid, done, stopped, finished, dog, dog_started=True, rea
             again = stop_group(proc, grace=QUICK_GRACE)
             again["signals"] = (run.cleanup or {}).get("signals", []) + again["signals"]
             run.cleanup = again
-    # 读线程没启动（启动前就被中断）时不检查管道：EOF 事件永远不会来，不能据此判成“管道被占着”
-    if run.cleanup_ok and readers_started and not (done["stdout"].is_set() and done["stderr"].is_set()):
+    # 没启动的读线程在调用前已标成读完（见 run_stream），这里只看真正在读的流
+    if run.cleanup_ok and not (done["stdout"].is_set() and done["stderr"].is_set()):
         # 进程组没了，管道却还没 EOF：给读线程一小段时间（正常路径里已经等过 READER_JOIN 的不再久等）
         wait = 1.0 if run._eof_deadline is not None else READER_JOIN
         end = time.monotonic() + wait

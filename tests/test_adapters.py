@@ -15,6 +15,7 @@ import signal
 import stat
 import sys
 import tempfile
+import threading
 import shutil
 import time
 import unittest
@@ -529,6 +530,31 @@ class RunnerEdgeCases(unittest.TestCase):
         run, seen = self.run_stream(f"import sys; sys.stdout.write({line!r})", limits={"frame": 32})
         self.assertEqual(run.output_limit["limit"], "frame")
         self.assertEqual(seen, [])
+
+    def test_interrupt_between_reader_starts_is_not_pipe_held(self):
+        """codex-mac 复测发现：stdout 读线程已启动、stderr 还没启动时被中断，不能把没启动的那条流当成“管道被占着”。
+        按每种部分启动的顺序都试一遍。"""
+        from unittest import mock
+        real_start = threading.Thread.start
+        for stop_before in ("read_stderr", "feed", "watchdog"):
+            with self.subTest(stop_before=stop_before):
+                names = []
+
+                def start(thread, stop_before=stop_before, names=names):
+                    name = getattr(getattr(thread, "_target", None), "__name__", "")
+                    if name == stop_before and "read_stdout" in names:
+                        raise KeyboardInterrupt
+                    real_start(thread)
+                    names.append(name)
+
+                observed = {}
+                begin = time.monotonic()
+                with mock.patch.object(threading.Thread, "start", start):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.run_stream("import time; time.sleep(60)", observed=observed)
+                self.assertLess(time.monotonic() - begin, 8)
+                self.assertIn(observed["cleanup"]["state"], ("gone", "zombies_only"), observed)
+                self.assertNotEqual(observed["cleanup"].get("detail"), "pipe_held")
 
     def test_interrupt_during_on_spawn_keeps_interrupt_and_cleanup(self):
         def boom(_info):

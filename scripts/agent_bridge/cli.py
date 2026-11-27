@@ -61,6 +61,10 @@ def build_parser():
     p.add_argument("--host", help="主窗口 agent 名称（同 send）")
     p.add_argument("--host-session", help="主窗口会话 ID；没有时请改用 list --project")
 
+    p = sub.add_parser("release", help="用户核实执行方进程已停止后，解除 run 的清理记录")
+    p.add_argument("--run", required=True)
+    p.add_argument("--marker", required=True, help="cleanup_unconfirmed 回执里的标记 ID")
+
     p = sub.add_parser("clean", help="清理附件副本（只删 inputs/）")
     p.add_argument("--older-than", help="例如 30d；不写则清理所有已结束 run 的附件")
     p.add_argument("--run")
@@ -258,6 +262,9 @@ def main(argv=None):
             return EXIT_OK
         if args.cmd == "find":
             return _find(data_dir, args)
+        if args.cmd == "release":
+            core.release(data_dir, args.run, args.marker)
+            return EXIT_OK
         if args.cmd == "clean":
             core.clean(data_dir, older_than_days=_days(args.older_than), run_id=args.run, dry_run=args.dry_run)
             return EXIT_OK

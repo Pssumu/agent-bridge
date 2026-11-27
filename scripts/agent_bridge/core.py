@@ -8,13 +8,16 @@
 
 import contextlib
 import copy
+import hashlib
 import json
 import os
+import secrets
 import shutil
 
 from . import convert, mailbox
 from .adapters import get_adapter
 from .adapters.base import RoundRequest
+from .adapters.runner import CLEAN_STATES, group_state
 from .config import check_not_self, skill_file, worker_config
 from .errors import (EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, BridgeError, LockBusy, NeedsUser, StorageError,
                      storage_error)
@@ -32,6 +35,7 @@ TASKS = {
                   "first": "implement-preamble.md", "next": "implement-followup.md"},
 }
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
+REPLY_MAX_BYTES = 2 << 20    # 回复文件读取上限
 
 
 def _task_spec(task):
@@ -191,6 +195,19 @@ def send(cfg, data_dir, args):
                 )
 
     conflicts(store.snapshot())
+    stack = contextlib.ExitStack()
+    if task == "implement":
+        stack.enter_context(_dir_lock(data_dir, project))   # 目录锁 → run 锁 → 会话锁
+        try:
+            _check_dir_markers(data_dir, project)
+        except BaseException:
+            stack.close()
+            raise
+    else:
+        pending = _dir_markers(data_dir, project)
+        if pending:
+            warnings.append("[implement_cleanup_pending] 这个目录上有写入任务的执行方进程没能确认已经退出，"
+                            "文件内容可能还在被修改")
     meta = {
         "title": title,
         "task": task,
@@ -206,12 +223,16 @@ def send(cfg, data_dir, args):
         "attachments": [],
         "rounds": [],
     }
-    run_id, run_dir, meta = mailbox.create_run(data_dir, title, meta)
-    stack = contextlib.ExitStack()
+    try:
+        run_id, run_dir, meta = mailbox.create_run(data_dir, title, meta)
+    except BaseException:
+        stack.close()
+        raise
     try:
         stack.enter_context(file_lock(mailbox.run_lock(run_dir), blocking=False))
     except BaseException:
         _mark_not_dispatched(run_dir, meta)
+        stack.close()
         raise
 
     def commit(progress):
@@ -339,11 +360,17 @@ def resume(cfg, data_dir, args):
     probe_writable(data_dir)
     warnings = [w for w in (default_host_warning(host_source),) if w] + _check_adapter(adapter)
 
-    with file_lock(mailbox.run_lock(run_dir), blocking=False):
+    implement = meta.get("task", "review") == "implement"
+    dir_ctx = _dir_lock(data_dir, meta["project_dir"]) if implement else contextlib.nullcontext()
+    with dir_ctx, file_lock(mailbox.run_lock(run_dir), blocking=False):
         meta = mailbox.load_meta(run_dir)
-        original = copy.deepcopy(meta)   # 归属证据和派发前失败时的恢复点，都以磁盘上的原记录为准
         # 持锁后复核归属：不属于当前主窗口就什么都不写（连本轮目录都不建）
-        _check_owner(original, SessionStore(data_dir).read(), host)
+        _check_owner(meta, SessionStore(data_dir).read(), host)
+        # 上一次运行的执行方可能还没停（清理记录没解除）：自动复核，复核不了就拒绝
+        _check_markers(run_dir, meta)
+        if implement:
+            _check_dir_markers(data_dir, meta["project_dir"], exclude_run=meta["run_id"])
+        original = copy.deepcopy(meta)   # 归属证据和派发前失败时的恢复点，都以磁盘上的原记录为准
         # 下面只改内存里的 meta；派发登记（_commit_dispatch）时才写盘
         if not meta.get("host"):
             meta["host"] = host   # 旧记录缺 host：归属已经确认，补上
@@ -499,6 +526,34 @@ def _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress):
     return EXIT_FAILED
 
 
+def _test_limits():
+    """测试用：AGENT_BRIDGE_TESTING=1 时可以用 AGENT_BRIDGE_TEST_LIMITS="stdout,stderr,frame" 把输出上限改小。"""
+    if os.environ.get("AGENT_BRIDGE_TESTING") != "1" or not os.environ.get("AGENT_BRIDGE_TEST_LIMITS"):
+        return None
+    out, err, frame = (int(x) for x in os.environ["AGENT_BRIDGE_TEST_LIMITS"].split(","))
+    return {"stdout": out, "stderr": err, "frame": frame}
+
+
+def _cleanup_clean(cleanup):
+    return bool(cleanup) and cleanup.get("state") in CLEAN_STATES
+
+
+def _settle_marker(rnd, cleanup, launched):
+    """本轮结束（或中断）后处理清理记录：确认没启动或已停干净 → 清除；否则留下，并写明状态。"""
+    marker = rnd.get("cleanup_pending")
+    if not marker:
+        return
+    if not launched and not marker.get("pgid"):
+        rnd.pop("cleanup_pending")          # 确认执行方没启动
+    elif _cleanup_clean(cleanup):
+        rnd.pop("cleanup_pending")          # 确认进程组已停
+    else:
+        marker["state"] = (cleanup or {}).get("state", "unverified")
+        if (cleanup or {}).get("detail") == "pipe_held":
+            # 进程组已经没了，逃出进程组的进程却还占着管道：进程组号证明不了什么，只能由用户核实后解除
+            marker["auto_release"] = False
+
+
 def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min, model, effort,
               progress):
     expected = meta.get("native_session_id")
@@ -512,15 +567,36 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
             meta["native_session_id"] = sid
             try:
                 mailbox.save_meta(run_dir, meta)
-            except StorageError as exc:   # 在读输出的线程里：先记下，跑完后按存储错误报告
+            except StorageError as exc:   # 先记下，跑完后按存储错误报告
                 save_errors.append(exc)
 
+    # 清理记录：启动执行方之前先登记（登记不上就不启动）。只有确认没启动、或进程组已停，才清除。
+    # 桥接进程在这之后崩溃、或终态写不进去时，下次读到这条记录就按“执行方可能还在运行”处理。
+    marker = {"id": secrets.token_hex(4), "round": n, "pgid": None, "leader_pid": None, "leader_started": None,
+              "since": now_iso()}
+    rnd["cleanup_pending"] = marker
+    try:
+        mailbox.save_meta(run_dir, meta)
+    except BaseException:
+        rnd.pop("cleanup_pending", None)    # 没登记上：执行方不会启动，内存里也不留
+        raise
+
+    def on_spawn(info):
+        progress["stage"] = "running"
+        marker.update(info)
+        try:
+            mailbox.save_meta(run_dir, meta)
+        except StorageError as exc:
+            save_errors.append(exc)
+
+    observed = {}
     request = RoundRequest(
         prompt=prompt, project_dir=meta["project_dir"], schema_path=schema_path, task=task,
         reply_tmp=reply_tmp, stdout_path=os.path.join(rdir, "stdout.jsonl"),
         stderr_path=os.path.join(rdir, "stderr.log"), timeout_s=int(timeout_min * 60),
         model=model, effort=effort,
-        native_session_id=expected, on_session_id=on_session_id,
+        native_session_id=expected, on_session_id=on_session_id, on_spawn=on_spawn,
+        limits=_test_limits(), observed=observed,
     )
     before = _snapshot(meta["project_dir"]) if task == "implement" else None
     progress["stage"] = "launching"
@@ -528,35 +604,58 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         result = adapter.run_round(request)
         progress["stage"] = "finished"
     except (StorageError, OSError) as exc:
+        _settle_marker(rnd, observed.get("cleanup"), launched=bool(marker.get("pgid")))
         if isinstance(exc, StorageError) or _under(getattr(exc, "filename", None), rdir):
             raise   # 写不了本轮的日志文件：是数据目录的问题，不是执行方启动失败
         result = None
         status, error, reply = "failed", {"code": "launch_failed", "message": f"执行方启动或运行出错：{exc}"}, None
     except Exception as exc:  # 启动或读输出失败：也要写终态并发 final 回执
+        _settle_marker(rnd, observed.get("cleanup"), launched=bool(marker.get("pgid")))
         result = None
         status, error, reply = "failed", {"code": "launch_failed", "message": f"执行方启动或运行出错：{exc}"}, None
-    except BaseException as exc:  # 被中断（Ctrl+C / SIGTERM）：写终态后继续退出
-        rnd.update(status="interrupted", ended=now_iso())
+    except BaseException as exc:  # 被中断（Ctrl+C / SIGTERM）：运行器已停止执行方，写终态后继续退出
+        cleanup = observed.get("cleanup")
+        _settle_marker(rnd, cleanup, launched=bool(marker.get("pgid")))
+        rnd.update(status="interrupted", ended=now_iso(), stop_reason="signal")
+        if cleanup:
+            rnd["cleanup"] = cleanup
         if before is not None:
-            try:
-                rnd["changes"] = _diff_snapshots(before, _snapshot(meta["project_dir"]))
-            except OSError:
-                pass
+            rnd["changes"] = _changes_after(before, meta["project_dir"], cleanup, launched=bool(marker.get("pgid")))
         meta["status"] = "interrupted"
         with contextlib.suppress(BridgeError):
             mailbox.save_meta(run_dir, meta)
-        emit({"event": "final", "run_id": meta["run_id"], "round": n, "status": "interrupted",
-              "native_session_id": meta.get("native_session_id"), "evidence": rdir})
+        final = {"event": "final", "run_id": meta["run_id"], "round": n, "status": "interrupted",
+                 "native_session_id": meta.get("native_session_id"), "evidence": rdir, "stop_reason": "signal"}
+        if cleanup:
+            final["cleanup"] = cleanup
+        if rnd.get("cleanup_pending"):
+            final["cleanup_pending"] = rnd["cleanup_pending"]
+        if rnd.get("changes") is not None:
+            final["changes"] = rnd["changes"]
+        with contextlib.suppress(OSError):
+            emit(final)
         code = exc.code if isinstance(exc, SystemExit) else EXIT_INTERRUPTED
         raise SystemExit(code) from None  # 已发 final，CLI 不再追加错误行
-    changes = _diff_snapshots(before, _snapshot(meta["project_dir"])) if before is not None else None
-    if changes is not None:
+    cleanup = result.cleanup if result is not None else observed.get("cleanup")
+    if result is not None:
+        _settle_marker(rnd, cleanup, launched=True)
+    changes = None
+    if before is not None:
+        changes = _changes_after(before, meta["project_dir"], cleanup, launched=result is not None)
         rnd["changes"] = changes   # 桥接层实测的改动，以此为准
     if save_errors:
         raise save_errors[0]
     if result is not None:
         status, error, reply = _evaluate(result, expected, reply_tmp, schema_path)
-        rnd.update(exit_code=result.exit_code, native_session_id=result.native_session_id)
+        if status == "completed" and not _cleanup_clean(cleanup):
+            # 执行方报告正常完成，但确认不了它的进程都退出了：不发布成功回复
+            status, error, reply = "failed", {"code": "termination_unverified",
+                                              "message": "确认不了执行方的进程已经全部退出，结果不作为正式回复",
+                                              "cleanup": cleanup}, None
+        rnd.update(exit_code=result.exit_code, native_session_id=result.native_session_id,
+                   stop_reason=result.stop_reason)
+        if cleanup:
+            rnd["cleanup"] = cleanup
         if result.diagnostics:
             rnd["diagnostics"] = result.diagnostics[-5:]
         if result.warnings:
@@ -565,9 +664,25 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
     rnd.update(status=status, ended=now_iso())
     final = {"event": "final", "run_id": meta["run_id"], "round": n, "status": status,
              "native_session_id": meta.get("native_session_id")}
+    if rnd.get("stop_reason"):
+        final["stop_reason"] = rnd["stop_reason"]
+    if cleanup:
+        final["cleanup"] = cleanup
+    if rnd.get("cleanup_pending"):
+        final["cleanup_pending"] = rnd["cleanup_pending"]
     if rnd.get("warnings"):
         final["warnings"] = rnd["warnings"]
     return _finalize(meta, rnd, run_dir, rdir, task, status, error, reply, reply_tmp, changes, final)
+
+
+def _changes_after(before, project, cleanup, launched):
+    """写入任务的实测改动。执行方没确认停干净时不取“改动后”快照：它可能还在改，列表会误导人。"""
+    if launched and not _cleanup_clean(cleanup):
+        return {"final": False, "note": "确认不了执行方已经停止，改动可能还在发生；请直接查看目录差异（如 git diff）"}
+    try:
+        return _diff_snapshots(before, _snapshot(project))
+    except OSError:
+        return {"final": False, "note": "读取目录快照失败；请直接查看目录差异"}
 
 
 def _under(path, root):
@@ -621,6 +736,9 @@ def _evaluate(result, expected, reply_tmp, schema_path):
     if expected and result.native_session_id and result.native_session_id != expected:
         return "failed", {"code": "session_mismatch", "message": "续接得到的会话 ID 与记录不一致",
                           "expected": expected, "got": result.native_session_id}, None
+    if result.output_limit:
+        return "failed", dict({"code": "output_limit_exceeded", "message": "执行方输出超过上限，已停止"},
+                              **result.output_limit), None
     if result.error:
         return "failed", {"code": "reader_failed", "message": result.error}, None
     if result.infrastructure_error:
@@ -637,6 +755,13 @@ def _evaluate(result, expected, reply_tmp, schema_path):
     if not result.completed:
         return "failed", {"code": "not_completed", "message": "执行方没有报告本轮正常完成",
                           "diagnostics": result.diagnostics[-3:]}, None
+    try:
+        size = os.path.getsize(reply_tmp)
+    except FileNotFoundError:
+        return "failed", {"code": "missing_output", "message": "执行方没有写出回复"}, None
+    if size > REPLY_MAX_BYTES:
+        return "failed", {"code": "reply_too_large", "message": "回复文件超过上限，不读取",
+                          "bytes": size, "limit_bytes": REPLY_MAX_BYTES}, None
     try:
         with open(reply_tmp, encoding="utf-8") as fh:
             reply = json.load(fh)
@@ -693,6 +818,127 @@ def _cleaned_note(meta):
         return ""
     names = "、".join(os.path.basename(e["source"]) for e in cleaned)
     return f"注意：之前轮次的附件副本已被清理（{names}）。如果需要它们的内容，请在 questions 里请用户重新提供。\n"
+
+
+# ---------------------------------------------------------------- 清理记录 / 目录锁
+
+def _pending(meta):
+    return [r for r in meta.get("rounds", []) if r.get("cleanup_pending")]
+
+
+def _marker_view(meta, rnd):
+    m = rnd["cleanup_pending"]
+    return {"run_id": meta["run_id"], "marker": m.get("id"), "round": rnd.get("n"), "pgid": m.get("pgid"),
+            "leader_pid": m.get("leader_pid"), "leader_started": m.get("leader_started"),
+            "state": m.get("state", "running"), "since": m.get("since"), "task": meta.get("task", "review"),
+            "project_dir": meta.get("project_dir"),
+            "auto_release": bool(m.get("pgid")) and m.get("auto_release") is not False}
+
+
+def _auto_release(meta):
+    """只查询、不发信号：记录的进程组已不存在，或只剩僵尸 → 清除标记。领头 PID 和启动时间只用于诊断。
+    返回是否有改动。没有进程组证据（pgid 为空）、查询失败、仍有活进程时保留。"""
+    changed = False
+    for rnd in _pending(meta):
+        marker = rnd["cleanup_pending"]
+        if not marker.get("pgid") or marker.get("auto_release") is False:
+            continue
+        state = group_state(marker["pgid"])
+        if state in CLEAN_STATES:
+            rnd["cleanup_released"] = {"id": marker.get("id"), "at": now_iso(), "by": "auto", "state": state,
+                                       "pgid": marker["pgid"]}
+            rnd.pop("cleanup_pending")
+            changed = True
+    return changed
+
+
+def _check_markers(run_dir, meta):
+    """持 run 锁时调用：自动复核这个 run 的清理记录，复核不了就拒绝（退出码 3）。"""
+    if not _pending(meta):
+        return
+    if _auto_release(meta):
+        mailbox.save_meta(run_dir, meta)
+    left = _pending(meta)
+    if left:
+        raise NeedsUser("cleanup_unconfirmed",
+                        "这个 run 上一次运行的执行方进程没能确认已经退出，可能还在运行；不能续接。请让用户核实"
+                        "（例如 ps -o pid,pgid,command -g <pgid>），确认已停止后运行 agent-bridge release --run <run_id> --marker <标记>",
+                        run_id=meta["run_id"], markers=[_marker_view(meta, r) for r in left])
+
+
+def _dir_lock_path(data_dir, project):
+    digest = hashlib.sha256(os.path.realpath(project).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(data_dir, "locks", f"dir-{digest}.lock")
+
+
+@contextlib.contextmanager
+def _dir_lock(data_dir, project):
+    """写入任务的目录锁：同一个数据目录下，同一可写目录同时只有一个写入任务。
+    锁顺序固定为 目录锁 → run 锁 → 会话锁。"""
+    path = _dir_lock_path(data_dir, project)
+    try:
+        with file_lock(path, blocking=False):
+            yield
+    except LockBusy:
+        raise BridgeError("busy", f"这个目录正在被另一个写入任务使用：{project}", project_dir=project,
+                          lock=path) from None
+
+
+def _dir_markers(data_dir, project, exclude_run=None):
+    """同一可写目录上、别的写入 run 留下的未解除清理记录（先尽力自动复核）。"""
+    found = []
+    for meta in mailbox.iter_metas(data_dir):
+        if meta.get("task") != "implement" or meta.get("project_dir") != project \
+                or meta.get("run_id") == exclude_run or not _pending(meta):
+            continue
+        run_dir = mailbox.run_path(data_dir, meta["run_id"])
+        try:
+            with file_lock(mailbox.run_lock(run_dir), blocking=False):
+                meta = mailbox.load_meta(run_dir)
+                if _auto_release(meta):
+                    mailbox.save_meta(run_dir, meta)
+        except LockBusy:
+            pass   # 那个 run 正被别的进程持有：当作还在运行
+        found += [_marker_view(meta, r) for r in _pending(meta)]
+    return found
+
+
+def _check_dir_markers(data_dir, project, exclude_run=None):
+    left = _dir_markers(data_dir, project, exclude_run)
+    if left:
+        raise NeedsUser("cleanup_unconfirmed",
+                        "这个目录上有别的写入任务的执行方进程没能确认已经退出，可能还在改文件；不能开始新的写入。"
+                        "请让用户核实，确认已停止后对那个 run 运行 agent-bridge release --run <run_id> --marker <标记>",
+                        project_dir=project, markers=left)
+
+
+def release(data_dir, run_id, marker_id):
+    """用户核实后人工解除清理记录。标记 ID 必须匹配（迟到的 release 不会清掉之后新生成的标记）。"""
+    run_dir = mailbox.run_path(data_dir, run_id)
+    meta = mailbox.load_meta(run_dir)
+    ctx = _dir_lock(data_dir, meta["project_dir"]) if meta.get("task") == "implement" else contextlib.nullcontext()
+    with ctx, file_lock(mailbox.run_lock(run_dir), blocking=False):
+        meta = mailbox.load_meta(run_dir)
+        for rnd in meta.get("rounds", []):
+            marker = rnd.get("cleanup_pending")
+            if marker and marker.get("id") == marker_id:
+                rnd["cleanup_released"] = {"id": marker_id, "at": now_iso(), "by": "user", "pgid": marker.get("pgid"),
+                                           "state_at_release": group_state(marker["pgid"]) if marker.get("pgid")
+                                           else None}
+                rnd.pop("cleanup_pending")
+                mailbox.save_meta(run_dir, meta)
+                out = {"event": "released", "run_id": run_id, "marker": marker_id, "round": rnd.get("n"),
+                       "pending": [_marker_view(meta, r) for r in _pending(meta)]}
+                emit(out)
+                return out
+            released = rnd.get("cleanup_released") or {}
+            if released.get("id") == marker_id:
+                out = {"event": "released", "run_id": run_id, "marker": marker_id, "already": True,
+                       "pending": [_marker_view(meta, r) for r in _pending(meta)]}
+                emit(out)
+                return out
+    raise BridgeError("marker_not_found", f"这个 run 没有标记 {marker_id}", run_id=run_id,
+                      pending=[_marker_view(meta, r) for r in _pending(meta)])
 
 
 def _check_owner(meta, sessions, host):
@@ -752,6 +998,9 @@ def clean(data_dir, older_than_days=None, run_id=None, dry_run=False, quiet=Fals
         inputs = os.path.join(run_dir, "inputs")
         if not os.path.isdir(inputs):
             continue
+        if _pending(meta):   # 执行方进程没能确认已退出：可能还在读附件副本
+            skipped.append({"run_id": meta["run_id"], "reason": "cleanup_pending"})
+            continue
         if meta.get("status") in mailbox.ACTIVE_STATES:
             skipped.append({"run_id": meta["run_id"], "reason": "running"})
             continue
@@ -763,7 +1012,7 @@ def clean(data_dir, older_than_days=None, run_id=None, dry_run=False, quiet=Fals
         try:
             with file_lock(mailbox.run_lock(run_dir), blocking=False):
                 meta = mailbox.load_meta(run_dir)  # 持锁后重新检查：扫描后可能刚跑完一轮
-                if not os.path.isdir(inputs) or meta.get("status") in mailbox.ACTIVE_STATES:
+                if not os.path.isdir(inputs) or meta.get("status") in mailbox.ACTIVE_STATES or _pending(meta):
                     continue
                 if cutoff is not None and _ended(meta).timestamp() > cutoff:
                     continue

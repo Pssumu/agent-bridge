@@ -32,4 +32,6 @@ agent-bridge send --worker deepseek --task implement --project <可写目录的�
 - 以 `changes` 为准，不以执行方自述为准；两者不一致时 `reply.md` 会提示。
 - 快照只能看到目录内的变化（dsh 写到临时目录的东西看不到），也分不清同一时间窗口里别人做的改动：执行方运行期间，主窗口不要改这个目录。
 - 失败或中断时同样会记录 `changes`；中断时也请直接看目录差异（如 `git diff`）。
+- 确认不了执行方已经停止时，`changes` 是 `{"final": false, "note": ...}`，没有三个列表：改动可能还在发生，不能当成“没改”。这时也会留下清理记录（见 `sessions.md` 的 `cleanup_unconfirmed`）。
+- 同一个数据目录下，同一可写目录同时只能有一个写入任务（目录锁）；另一个正在跑时报 `busy`。这个目录上有没停干净的写入进程时，新的写入任务报 `cleanup_unconfirmed`，只读审核照常派发但会提醒文件可能还在变。
 - 向用户汇报前先审 diff，不自动合并或提交。

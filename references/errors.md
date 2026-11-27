@@ -16,6 +16,11 @@
 | `not_completed` | 执行方没报告本轮正常完成（Codex 没有 turn.completed；Claude 的 result 是错误或没有结构化输出）；看 `diagnostics` |
 | `data_dir_unwritable` / `data_io_failed` / `data_corrupt` | 已发 accepted，但结果没能完整写进数据目录。`worker_stage` 说明执行方进行到哪一步（`launching` = 可能没启动，`running` = 已收到任务，`finished` = 已跑完）；`worker_status` 是执行方本身的结果（只在已确定时出现）；`state_saved: false` 表示记录里这一轮可能还显示 running。`show` 只认记录里已确认完成的轮次，这时只给出 `unconfirmed_reply` 路径，不把回复当正式结果 |
 | `missing_output` / `bad_json` / `schema_invalid` | 回复缺失或不符合格式。DeepSeek 偶尔会漏转义双引号；`reply.invalid.json` 里有原文，可以读给用户，但不算正式结果 |
+| `output_limit_exceeded` | 执行方输出超过上限（stdout / stderr 各 8 MiB，单行 2 MiB），已停止。`stream`、`limit` 指出是哪条流、哪个上限；日志只保留上限以内的部分 |
+| `reply_too_large` | 回复文件超过 2 MiB，不读取 |
+| `termination_unverified` | 执行方报告正常完成，但确认不了它的进程都已退出：回复不作为正式结果，并留下清理记录（`cleanup_pending`），续接前要先处理，见 `sessions.md` |
+
+final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop_reason` 是触发停止的原因（`completed` / `session_mismatch` / `output_limit_exceeded` / `timeout` / `reader_failed` / `signal`，同时发生时按这个顺序取前面的）；`cleanup` 是执行方进程组的终止状态（`gone` / `zombies_only` = 已停干净，`alive` / `unverified` = 没能确认）。没停干净时 final 带 `cleanup_pending`（标记 ID、进程组号），要告诉用户。
 
 ## 退出码 2（未派发）
 
@@ -29,7 +34,8 @@
 | `worker_unavailable` / `unknown_worker` | 跑 `doctor`，必要时重新 setup。Claude 执行方版本不在已验证范围、或发现托管配置时也报这个，见 `hosts.md` |
 | `project_missing` / `request_unreadable` / `request_empty` | 修正参数 |
 | `attachment_missing` / `attachment_unreadable` / `pandoc_missing` | 见 `attachments.md` |
-| `busy` | 同一个 run 正在跑另一轮，等它结束 |
+| `busy` | 同一个 run 正在跑另一轮，或（写入任务）同一个目录正被另一个写入任务使用；等它结束 |
+| `marker_not_found` | `release` 的标记 ID 不对；用回执里 `markers[].marker` 的值 |
 | `unsupported_task` / `unknown_task` | 这个执行方不支持该任务类型（如 Codex、Claude 不支持 implement） |
 | `host_required` | 没写 `--host`，环境里却有别的主窗口的标记（如 `CODEX_THREAD_ID`）。按 SKILL.md 的表补上 `--host`；不要靠默认值 |
 | `data_dir_unwritable` | 数据目录写不进去（`path`、`operation` 指出位置）。常见原因：主窗口命令跑在沙箱里（Codex workspace-write、dsh 默认沙箱），或目录权限不对。告诉用户放行或换目录 |

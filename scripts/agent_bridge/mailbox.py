@@ -125,6 +125,9 @@ def summarize(meta, owner=None):
         "updated": meta.get("updated"),
         "host_session": meta.get("host_session"),
     }
+    pending = [r["cleanup_pending"].get("id") for r in rounds if r.get("cleanup_pending")]
+    if pending:
+        out["cleanup_pending"] = pending   # 执行方进程没能确认已退出：续接前要先处理
     if owner and owner.get("conflict"):
         out["owner_conflict"] = owner["evidence"]
     return out

@@ -1,0 +1,325 @@
+"""第二期端到端测试：终止状态、清理记录、release、目录锁、输出上限（走 CLI，用 fake_script.py 当执行方）。
+
+运行：python3 -m unittest tests.test_phase2 -v
+"""
+
+import contextlib
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CLI = os.path.join(ROOT, "scripts", "agent-bridge")
+FAKE = os.path.join(ROOT, "tests", "fake_script.py")
+REPLY = {"verdict": "approve", "summary": "ok", "issues": [], "questions": []}
+IMPL_REPLY = {"status": "done", "summary": "写好了", "files_changed": [], "notes": [], "questions": []}
+
+
+def j(obj):
+    return json.dumps(obj, ensure_ascii=False)
+
+
+CODEX_OK = {"lines": [j({"type": "thread.started", "thread_id": "{SID}"}), j({"type": "turn.completed"})],
+            "reply": j(REPLY)}
+
+
+def oc_lines(reply):
+    return [j({"type": "step_start", "sessionID": "{SID}", "part": {}}),
+            j({"type": "text", "sessionID": "{SID}", "part": {"text": j(reply)}}),
+            j({"type": "step_finish", "sessionID": "{SID}", "part": {"reason": "stop"}})]
+
+
+class Phase2(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ab-p2-")
+        self.project = os.path.join(self.tmp, "project")
+        os.makedirs(self.project)
+        self.pidfile = os.path.join(self.tmp, "child.pid")
+        os.chmod(FAKE, os.stat(FAKE).st_mode | stat.S_IXUSR)
+        self.env = dict(os.environ, AGENT_BRIDGE_CONFIG=os.path.join(self.tmp, "cfg", "config.json"),
+                        AGENT_BRIDGE_TESTING="1", FAKE_SCRIPT_CHILD=self.pidfile,
+                        FAKE_SCRIPT_LOG=os.path.join(self.tmp, "calls.log"),
+                        AGENT_BRIDGE_SANDBOX_EXEC=os.path.join(ROOT, "tests", "fake_sandbox_exec.py"))
+        for k in ("AGENT_BRIDGE_HOME", "AGENT_BRIDGE_HOST", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+                  "FAKE_SANDBOX_MODE", "AGENT_BRIDGE_TEST_LIMITS", "FAKE_SCRIPT_FORCE_SID"):
+            self.env.pop(k, None)
+        rc, out = self.cli("setup", "--non-interactive", "--workers", "codex,oc", "--bin", f"codex={FAKE}",
+                           "--bin", f"oc={FAKE}", "--adapter", "oc=opencode", "--default-worker", "codex",
+                           "--data-dir", "data", "--recent-hours", "0")
+        self.assertEqual(rc, 0, out)
+        self.data = os.path.join(self.tmp, "cfg", "data")
+        self.req = os.path.join(self.tmp, "req.md")
+        with open(self.req, "w", encoding="utf-8") as fh:
+            fh.write("# 测试\n\n内容")
+        self.script(CODEX_OK)
+
+    def tearDown(self):
+        if os.path.exists(self.pidfile):
+            with open(self.pidfile) as fh:
+                pid = int(fh.read() or 0)
+            if pid:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(pid, signal.SIGKILL)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def script(self, script):
+        path = os.path.join(self.tmp, f"script-{time.monotonic_ns()}.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(script, fh, ensure_ascii=False)
+        self.env["FAKE_SCRIPT"] = path
+
+    def cli(self, *args, env=None, timeout=90):
+        p = subprocess.run([sys.executable, CLI, *args], capture_output=True, text=True,
+                           env=dict(self.env, **(env or {})), timeout=timeout)
+        events = [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
+        return p.returncode, events or p.stdout + p.stderr
+
+    def send(self, *extra, session="s1", env=None):
+        return self.cli("send", "--host", "claude", "--project", self.project, "--request-file", self.req,
+                        "--host-session", session, *extra, env=env)
+
+    def resume(self, run_id, session="s1"):
+        return self.cli("resume", "--host", "claude", "--run", run_id, "--request-file", self.req,
+                        "--host-session", session)
+
+    def meta(self, run_id):
+        with open(os.path.join(self.data, "runs", run_id, "meta.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def calls(self):
+        path = self.env["FAKE_SCRIPT_LOG"]
+        if not os.path.exists(path):
+            return 0
+        with open(path, encoding="utf-8") as fh:
+            return len(fh.readlines())
+
+    def child(self):
+        with open(self.pidfile) as fh:
+            return int(fh.read())
+
+    def kill_child(self):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(self.child(), signal.SIGKILL)
+        time.sleep(0.3)
+
+    # ------------------------------------------------------------------
+
+    def test_normal_round_records_cleanup_and_no_marker(self):
+        rc, ev = self.send()
+        self.assertEqual(rc, 0, ev)
+        final = ev[-1]
+        self.assertEqual(final["stop_reason"], "completed")
+        self.assertIn(final["cleanup"]["state"], ("gone", "zombies_only"))
+        self.assertNotIn("cleanup_pending", final)
+        rnd = self.meta(final["run_id"])["rounds"][0]
+        self.assertNotIn("cleanup_pending", rnd)
+        self.assertEqual(rnd["stop_reason"], "completed")
+
+    def test_escaped_process_blocks_resume_until_release(self):
+        self.script(dict(CODEX_OK, child={"setsid": True}))
+        rc, ev = self.send()
+        self.assertEqual(rc, 1, ev)
+        final = ev[-1]
+        self.assertEqual(final["error"]["code"], "reader_failed")   # 管道没读完
+        self.assertEqual(final["cleanup"]["state"], "unverified")
+        marker = final["cleanup_pending"]["id"]
+        run_id = final["run_id"]
+        self.assertEqual(self.meta(run_id)["rounds"][0]["cleanup_pending"]["auto_release"], False)
+        rc, ev = self.cli("list")
+        self.assertEqual(ev[0]["runs"][0]["cleanup_pending"], [marker])
+
+        self.script(CODEX_OK)
+        before = self.calls()
+        rc, ev = self.resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
+        self.assertEqual(ev[-1]["markers"][0]["marker"], marker)
+        self.assertFalse(ev[-1]["markers"][0]["auto_release"])
+        self.assertEqual(self.calls(), before)                      # 执行方没被启动
+        self.assertEqual(len(self.meta(run_id)["rounds"]), 1)       # 没建新轮
+
+        # 即使逃出去的进程已经结束，进程组号也证明不了什么：仍要用户 release
+        self.kill_child()
+        rc, ev = self.resume(run_id)
+        self.assertEqual(rc, 3, ev)
+
+        rc, ev = self.cli("release", "--run", run_id, "--marker", "deadbeef")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "marker_not_found"))
+        rc, ev = self.cli("release", "--run", run_id, "--marker", marker)
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[-1]["event"], "released")
+        rc, ev = self.cli("release", "--run", run_id, "--marker", marker)
+        self.assertTrue(ev[-1].get("already"))
+        rc, ev = self.resume(run_id)
+        self.assertEqual(rc, 0, ev)
+        rounds = self.meta(run_id)["rounds"]
+        self.assertEqual(rounds[0]["cleanup_released"]["by"], "user")
+        self.assertEqual(len(rounds), 2)
+
+    def test_completed_but_unverified_is_termination_unverified(self):
+        """回复合法、但进程组停不干净（这里用 patch 模拟）→ termination_unverified，不发布回复。"""
+        # 用一个回复合法、但留下逃逸进程且管道已关闭的脚本：逃逸进程不占管道，进程组本身也没了
+        # —— 运行器认为干净。所以直接在进程内调用 core，patch 运行器的 group_state。
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        from unittest import mock
+        from agent_bridge import cli
+        from agent_bridge.adapters import runner
+        env_backup = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.env)
+        out = []
+        try:
+            with mock.patch.object(runner, "group_state", return_value="alive"), \
+                    mock.patch.object(runner, "stop_group",
+                                      return_value={"state": "alive", "pgid": 1, "signals": ["TERM", "KILL"]}), \
+                    mock.patch("agent_bridge.core.emit", side_effect=out.append):
+                rc = cli.main(["send", "--host", "claude", "--project", self.project, "--request-file", self.req,
+                               "--host-session", "s1"])
+        finally:
+            os.environ.clear()
+            os.environ.update(env_backup)
+        final = out[-1]
+        self.assertEqual(rc, 1)
+        self.assertEqual(final["error"]["code"], "termination_unverified")
+        self.assertNotIn("reply_md", final)
+        self.assertEqual(final["cleanup_pending"]["state"], "alive")
+        rnd = self.meta(final["run_id"])["rounds"][0]
+        self.assertFalse(os.path.exists(os.path.join(self.data, "runs", final["run_id"], "rounds", "01",
+                                                     "reply.json")))
+        self.assertIn("cleanup_pending", rnd)
+
+    def _plant_marker(self, run_id, pgid):
+        path = os.path.join(self.data, "runs", run_id, "meta.json")
+        meta = self.meta(run_id)
+        meta["rounds"][-1]["cleanup_pending"] = {"id": "abcd1234", "round": 1, "pgid": pgid,
+                                                 "leader_pid": pgid, "leader_started": None, "since": "x"}
+        meta["rounds"][-1]["status"] = "running"
+        meta["status"] = "running"
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(meta, fh)
+
+    def test_crash_with_live_group_blocks_then_auto_releases(self):
+        """桥接进程崩溃后留下的记录：组里还有活进程 → 拒绝；组没了 → 自动解除、照常续接。"""
+        att = os.path.join(self.tmp, "a.md")
+        with open(att, "w", encoding="utf-8") as fh:
+            fh.write("附件")
+        rc, ev = self.send("--attach", att)   # 有附件副本，clean 才会考虑这个 run
+        run_id = ev[-1]["run_id"]
+        live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        try:
+            self._plant_marker(run_id, live.pid)
+            rc, ev = self.resume(run_id)
+            self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
+            self.assertTrue(ev[-1]["markers"][0]["auto_release"])
+            rc, ev = self.cli("clean", "--run", run_id)
+            self.assertIn({"run_id": run_id, "reason": "cleanup_pending"}, ev[-1]["skipped"])
+        finally:
+            live.kill()
+            live.wait()
+        rc, ev = self.resume(run_id)
+        self.assertEqual(rc, 0, ev)
+        rounds = self.meta(run_id)["rounds"]
+        self.assertEqual(rounds[0]["cleanup_released"]["by"], "auto")
+        self.assertEqual(rounds[0]["status"], "interrupted")   # 崩溃的那一轮：解除后按中断记，不重发
+
+    def test_crash_without_pgid_needs_user(self):
+        rc, ev = self.send()
+        run_id = ev[-1]["run_id"]
+        self._plant_marker(run_id, None)
+        rc, ev = self.resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"))
+        self.assertFalse(ev[-1]["markers"][0]["auto_release"])
+
+    def test_output_limit_exceeded(self):
+        self.script(dict(CODEX_OK, flood={"stream": "stderr", "bytes": 300000}, hang=30))
+        rc, ev = self.send(env={"AGENT_BRIDGE_TEST_LIMITS": "1000000,100000,1000000"})
+        self.assertEqual(rc, 1, ev)
+        final = ev[-1]
+        self.assertEqual(final["error"]["code"], "output_limit_exceeded")
+        self.assertEqual(final["error"]["stream"], "stderr")
+        self.assertEqual(final["stop_reason"], "output_limit_exceeded")
+        self.assertNotIn("cleanup_pending", final)
+
+    def test_reply_too_large(self):
+        big = dict(REPLY, summary="x" * (2 << 20))
+        self.script(dict(CODEX_OK, reply=j(big)))
+        rc, ev = self.send()
+        self.assertEqual((rc, ev[-1]["error"]["code"]), (1, "reply_too_large"))
+
+    def test_sigterm_records_cleanup(self):
+        self.script(dict(CODEX_OK, lines=CODEX_OK["lines"][:1], hang=60))
+        p = subprocess.Popen([sys.executable, CLI, "send", "--host", "claude", "--project", self.project,
+                              "--request-file", self.req, "--host-session", "s1"],
+                             stdout=subprocess.PIPE, text=True, env=self.env)
+        self.assertIn('"accepted"', p.stdout.readline())
+        time.sleep(0.8)
+        p.send_signal(signal.SIGTERM)
+        rest = p.stdout.read().strip().splitlines()
+        p.wait(timeout=60)
+        final = json.loads(rest[-1])
+        self.assertEqual((final["status"], p.returncode), ("interrupted", 143))
+        self.assertEqual(final["stop_reason"], "signal")
+        self.assertIn(final["cleanup"]["state"], ("gone", "zombies_only"))
+        self.assertNotIn("cleanup_pending", self.meta(final["run_id"])["rounds"][0])
+
+    # --- 写入任务的目录锁 ---
+
+    def impl_send(self, session, *extra):
+        return self.cli("send", "--host", "claude", "--worker", "oc", "--task", "implement",
+                        "--project", self.project, "--request-file", self.req, "--host-session", session, *extra)
+
+    def test_implement_dir_lock_busy_while_running(self):
+        self.script({"lines": oc_lines(IMPL_REPLY)[:1], "hang": 8})
+        first = subprocess.Popen([sys.executable, CLI, "send", "--host", "claude", "--worker", "oc", "--task",
+                                  "implement", "--project", self.project, "--request-file", self.req,
+                                  "--host-session", "a"], stdout=subprocess.PIPE, text=True, env=self.env)
+        self.assertIn('"accepted"', first.stdout.readline())
+        try:
+            rc, ev = self.impl_send("b", "--new")
+            self.assertEqual((rc, ev[-1]["code"]), (2, "busy"), ev)
+            self.assertIn("目录", ev[-1]["message"])
+            # 只读审核不受目录锁影响
+            self.script(CODEX_OK)
+            rc, ev = self.send(session="c")
+            self.assertEqual(rc, 0, ev)
+        finally:
+            first.kill()
+            first.wait()
+
+    def test_implement_pending_marker_blocks_other_implement_and_warns_review(self):
+        self.script({"lines": oc_lines(IMPL_REPLY), "child": {"setsid": True}})
+        rc, ev = self.impl_send("a")
+        self.assertEqual(rc, 1, ev)
+        final = ev[-1]
+        self.assertEqual(final["changes"]["final"], False)
+        self.assertNotIn("added", final["changes"])
+        run_a = final["run_id"]
+
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        before = self.calls()
+        for extra in ((), ("--new",)):
+            rc, ev = self.impl_send("b", *extra)
+            self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
+            self.assertEqual(ev[-1]["markers"][0]["run_id"], run_a)
+        self.assertEqual(self.calls(), before)
+        # 换执行方也绕不过（目录锁按目录，不按执行方）——这里只有 oc 支持写入，用 review 验证提醒
+        self.script(CODEX_OK)
+        rc, ev = self.send(session="c")
+        self.assertEqual(rc, 0, ev)
+        self.assertTrue(any("implement_cleanup_pending" in w for w in ev[0]["warnings"]), ev[0])
+
+        rc, ev = self.cli("release", "--run", run_a, "--marker", final["cleanup_pending"]["id"])
+        self.assertEqual(rc, 0, ev)
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl_send("b")
+        self.assertEqual(rc, 0, ev)
+
+
+if __name__ == "__main__":
+    unittest.main()

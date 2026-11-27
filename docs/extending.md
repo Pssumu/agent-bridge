@@ -1,12 +1,13 @@
 # 扩展指南
 
-## 新增执行方（例如 Claude）
+## 新增执行方
 
-可参考已有的两个实现：`adapters/codex.py`（执行方强制 schema、有系统沙箱）和 `adapters/opencode.py`（`enforces_schema = False`，用工具权限实现只读，执行方名字 deepseek 通过 `setup.ADAPTER_ALIASES` 映射到它）。
+可参考已有的三个实现：`adapters/claude.py`（`--json-schema` 强制 schema，参数组合实现只读和隔离）、`adapters/codex.py`（执行方强制 schema、有系统沙箱）和 `adapters/opencode.py`（`enforces_schema = False`，用工具权限实现只读，执行方名字 deepseek 通过 `setup.ADAPTER_ALIASES` 映射到它）。
 
 1. 新建 `scripts/agent_bridge/adapters/<name>.py`，继承 `adapters/base.py` 的 `Adapter`：
    - `check()`：返回问题列表。
-   - `run_round(req)`：按 `req.native_session_id` 新建或续接；看到会话 ID 立即调用 `req.on_session_id(sid)`；把最终回复写到 `req.reply_tmp`；stdout/stderr 写到 `req.stdout_path` / `req.stderr_path`；超时由 `req.timeout_s` 控制；返回 `RoundResult`。
+   - 环境用 `self.base_env()`（已移除宿主标记）；需要额外移除的变量写在 `extra_env_remove`。
+   - `run_round(req)`：按 `req.native_session_id` 新建或续接；看到会话 ID 立即调用 `req.on_session_id(sid)`；出现不一致的会话 ID 时立即停止进程组并填 `RoundResult.session_conflict`；把最终回复写到 `req.reply_tmp`；stdout/stderr 写到 `req.stdout_path` / `req.stderr_path`；超时由 `req.timeout_s` 控制；返回 `RoundResult`。
    - 只读任务必须用该 agent 的只读模式。
 2. 在 `adapters/__init__.py` 的 `REGISTRY` 里登记。
 3. `setup.py`：在 `KNOWN_AGENTS` 加名字；需要时加模型探测。
@@ -24,7 +25,12 @@
 
 ## 新增主窗口
 
-主窗口只需要能运行命令并读 stdout。在 `references/hosts.md` 写清楚它怎么等待（后台 / 前台）、是否有会话 ID（有就传 `--host-session`，并用 `--host <name>` 区分）。
+主窗口只需要能运行命令并读 stdout。
+
+1. 在 `SKILL.md` 开头的表里加一行：`--host <name>` 和它的会话 ID 来源。
+2. 在 `references/hosts.md` 写清楚它怎么等待（后台 / 前台）、沙箱要放行哪些操作。
+3. `setup.KNOWN_HOSTS` 加名字；如果它也能当执行方，adapter 名要和主窗口名一致，这样“不派给自己”的检查才能生效。
+4. 把它的会话标记变量加进 `hosts.HOST_MARKERS`。
 
 ## 跨设备（第二版）
 

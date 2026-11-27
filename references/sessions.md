@@ -2,9 +2,11 @@
 
 规则：同一个主窗口对话里，**同一执行方 + 同一任务类型**对应一个 run（一个执行方会话）。同一对话可以同时有“Codex 审核”和“DeepSeek 写入”两个话题。新对话开新 run。找不回时先问用户，绝不自动新开。
 
+每个 run 属于建它的主窗口（claude 或 codex），**不能跨主窗口续接**。下面命令里的 `<主窗口参数>` 见 SKILL.md 开头的表。
+
 ## 选 send 还是 resume
 
-- 这个对话里已经有这个执行方的 run_id → `resume --run <run_id> --project <当前项目目录>`（带上 `--project`，工具会核对项目没换）。
+- 这个对话里已经有这个执行方的 run_id → `resume --run <run_id> --project <当前项目目录> <主窗口参数>`（带上 `--project`，工具会核对项目没换）。
 - 没有 run_id，但用户说的是之前的话题、或你不确定 → 先 `find` / `list`；确定不了就问用户，不要直接 `send`。
 - 确定是新话题 → `send`。工具也会检查，冲突时返回退出码 3。
 
@@ -15,14 +17,16 @@
 | code | 含义 | 问用户什么 |
 |---|---|---|
 | `binding_exists` | 当前对话已绑定 `run_id` | 接着这个话题（resume），还是新开一个（用户同意后 `send --new`） |
-| `recent_runs` | 同项目同执行方最近有别的对话的 run（列在 `runs` 里） | 列出这些 run 的标题和时间，问接哪一个，还是新开 |
+| `recent_runs` | 同项目、同执行方、同一主窗口最近有别的对话的 run（列在 `runs` 里） | 列出这些 run 的标题和时间，问接哪一个，还是新开 |
 | `no_native_session` | 这个 run 没拿到执行方会话 ID，无法续接 | 是否新开 |
 | `project_mismatch` | 指定的项目目录和 run 不一致 | 确认用哪个目录 |
+| `host_mismatch` | 这个 run 属于另一个主窗口（`run_host`） | 告诉用户回那个主窗口续接；或者在当前窗口新开（用户同意后 `send --new`） |
+| `host_unknown` | 记录不全或互相矛盾，判断不出 run 属于哪个主窗口（`evidence`） | 把证据给用户看，问回原窗口续接还是新开；不要自己改记录 |
 
-用户选了某个 run 就 `resume --run <它> --project <确认过的项目目录> --host-session <当前会话ID>`，会自动把当前对话重新绑定到这个 run。
+用户选了某个 run 就 `resume --run <它> --project <确认过的项目目录> <主窗口参数>`，会自动把当前对话重新绑定到这个 run（只限同一主窗口的 run）。
 
 ## 找回
 
-- `agent-bridge find --host-session <会话ID>`：当前对话绑定的所有 run（每个带 worker 和 task）。
-- `agent-bridge list [--project <dir>]`：最近的 run。
+- `agent-bridge find <主窗口参数>`：当前对话绑定的所有 run（每个带 worker、task、host、`resumable`）。顶层 `run_id` 只在恰好一个可续接时给出。没有会话 ID 时它会提示改用 `list`。
+- `agent-bridge list [--project <dir>]`：最近的 run，带 `host`；归属有矛盾的带 `owner_conflict`。
 - 对话被压缩后，以对话里记下的 run_id 为准；也找不到就问用户。

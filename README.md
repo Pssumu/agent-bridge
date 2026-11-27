@@ -1,6 +1,10 @@
 # agent-bridge
 
-在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。目前支持：主窗口 Claude Code → 执行方 Codex，或 DeepSeek（经 OpenCode）。任务类型：只读审核（`review`，两者都支持），受限写入（`implement`，只有 DeepSeek，只能写指定目录）。
+在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。
+
+- 主窗口：Claude Code、Codex，可以同时启用。在 Claude 里聊天就派 Codex / DeepSeek，在 Codex 里聊天就派 Claude Code / DeepSeek，两边共用同一份 skill、配置和数据目录，记录互不干扰。
+- 执行方：Codex、Claude Code、DeepSeek（经 OpenCode）。不会派给自己。
+- 任务类型：只读审核（`review`，都支持），受限写入（`implement`，只有 DeepSeek，只能写指定目录）。
 
 核心功能参考 [Orca](https://github.com/stablyai/orca)（MIT 许可证）的 agent 协作机制：“信箱 → 开场白 → 叫醒 → 交差”，对应关系见 [docs/design.md](docs/design.md)。
 
@@ -27,7 +31,7 @@
 ./install.sh --skills-dir <skill目录> --link-to <宿主skills目录> --bin-dir <命令目录> --data-dir <数据目录>
 ```
 
-开发时用 `--mode link`，skill 目录直接链接到本仓库，改代码立即生效。
+开发时用 `--mode link`，skill 目录直接链接到本仓库，改代码立即生效。验收新版本时可以用 `--name agent-bridge-dev` 加临时目录装一份不同名的副本，不影响正式版。
 
 ## 首次设置
 
@@ -36,7 +40,8 @@
 | 项目 | 默认 |
 |---|---|
 | 数据目录（全部通信记录） | **必问**；回车采用 `~/.agent-bridge`（Finder 中隐藏），可改为如 `~/Documents/agent-bridge-data` |
-| 主窗口 agent | claude |
+| 主窗口 agent | claude（可多选，如 claude,codex） |
+| 每个主窗口的默认执行方 | 全局默认会派给自己时自动换一个（如 codex→claude） |
 | 执行方 agent、路径 | 自动探测 |
 | 每个执行方的默认模型、推理强度 | 读执行方自己的默认设置 |
 | 每个执行方的分工说明 | 空（由你填写，skill 不预设） |
@@ -59,18 +64,20 @@ agent-bridge show --run <run_id>
 agent-bridge list
 ```
 
-单次换模型：`--model gpt-6.2-sol --effort xhigh`。指定执行方：`--worker deepseek`（默认用配置里的 `default_worker`）。
+单次换模型：`--model gpt-6.2-sol --effort xhigh`。指定执行方：`--worker deepseek`（默认用这个主窗口的 `default_worker_by_host`，再退到全局 `default_worker`）。主窗口：`--host claude|codex`（见 SKILL.md）。
 
 | 执行方 | adapter | 只读怎么保证 | 回复格式 |
 |---|---|---|---|
 | codex | codex | Codex 系统级只读沙箱（`-s read-only`） | Codex 按 schema 强制输出 |
 | deepseek | opencode | 临时只读 agent：默认全部拒绝，只放开 read/grep/glob/list；不是系统沙箱 | 格式要求写进请求，桥接层校验，不合格记为失败 |
+| claude | claude | `--safe-mode` 等参数关闭 hooks / MCP / CLAUDE.md，只给 Read/Grep/Glob，`dontAsk` 拒绝其余；不是系统沙箱，见 `references/hosts.md` | `--json-schema` 强制输出 |
 
 ## 规则
 
 - 只在你明确要求时派发。
 - 只读：执行方可以读整台电脑上你有权限读的文件，但不能写。
 - 同一对话里，同一执行方 + 同一任务类型续接同一个执行方会话；找不回时先问你，不会自动新开。
+- 每个话题属于发起它的主窗口，不能从另一个主窗口续接。
 - 写入任务（`--task implement`）只能写 `--project` 目录，改了什么由 agent-bridge 实测核对。
 - 失败、超时不自动重试，由你决定。
 - 执行方的意见先汇报给你，不会直接照改。
@@ -94,7 +101,7 @@ agent-bridge list
 python3 -m unittest discover -s tests -v
 ```
 
-使用假的 Codex（`tests/fake_codex.py`），不消耗额度。
+使用假的 Codex / OpenCode / Claude（`tests/fake_*.py`），不消耗额度。
 
 ## 卸载
 

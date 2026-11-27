@@ -165,6 +165,32 @@ def _ask(prompt, default=None):
     return answer or (default or "")
 
 
+KNOWN_HOSTS = ("claude", "codex")
+
+
+def _host_defaults(cfg, explicit, interactive):
+    """每个主窗口的默认执行方。没设置、且全局默认会派给自己时，自动选第一个不是自己的执行方。"""
+    workers = cfg["workers"]
+    by_host = {h: w for h, w in (cfg.get("default_worker_by_host") or {}).items() if w in workers}
+    by_host.update(explicit)
+    for host in cfg["main_agents"]:
+        if host not in by_host and workers.get(cfg["default_worker"], {}).get("adapter") == host:
+            alt = next((n for n, w in workers.items() if w.get("adapter") != host), None)
+            if alt:
+                by_host[host] = alt
+        if interactive and len(cfg["main_agents"]) > 1:
+            choice = _ask(f"主窗口 {host} 的默认执行方", by_host.get(host) or cfg["default_worker"])
+            if choice and choice != cfg["default_worker"]:
+                by_host[host] = choice
+    for host, worker in by_host.items():
+        if worker not in workers:
+            raise BridgeError("bad_argument", f"主窗口 {host} 的默认执行方 {worker} 不在执行方列表里",
+                              workers=sorted(workers))
+        if workers[worker].get("adapter") == host:
+            raise BridgeError("self_dispatch", f"主窗口 {host} 的默认执行方 {worker} 就是它自己")
+    return by_host
+
+
 def run(args):
     found = detect()
     if args.detect:
@@ -183,6 +209,7 @@ def run(args):
     bins, models, efforts, roles = _kv(args.bin, "--bin"), _kv(args.model, "--model"), \
         _kv(args.effort, "--effort"), _kv(args.role, "--role")
     adapters = dict(ADAPTER_ALIASES, **_kv(getattr(args, "adapter", None), "--adapter"))
+    prev_workers = dict((existing or {}).get("workers") or {})
 
     if interactive:
         print("agent-bridge 首次部署（回车采用方括号里的默认值）\n")
@@ -195,8 +222,10 @@ def run(args):
         aliases = "、".join(f"{k}（经 {v}）" for k, v in ADAPTER_ALIASES.items())
         print(f"本机探测到的 agent：{', '.join(found['agents']) or '无'}；"
               f"目前可当执行方的：{', '.join(REGISTRY)}，以及 {aliases}")
+        existing_names = list(prev_workers)
         workers = [s.strip() for s in _ask(
-            "执行方 agent（逗号分隔）", ",".join(args.workers or [w for w in REGISTRY if w in found["agents"]])
+            "执行方 agent（逗号分隔；没列出的已有执行方会保留）",
+            ",".join(args.workers or existing_names or [w for w in REGISTRY if w in found["agents"]])
         ).split(",") if s.strip()]
     else:
         if not existing and not getattr(args, "data_dir", None):
@@ -210,11 +239,13 @@ def run(args):
             cfg["data_dir"] = args.data_dir
         if args.main_agents:
             cfg["main_agents"] = args.main_agents
-        workers = args.workers or [w for w in REGISTRY if w in found["agents"]]
+        workers = args.workers or list(prev_workers) or [w for w in REGISTRY if w in found["agents"]]
 
-    cfg["workers"] = {}
+    # 已有执行方默认保留；列出的执行方以已有设置为默认值，只覆盖参数里明确给出的项
+    cfg["workers"] = {k: dict(v) for k, v in prev_workers.items()}
     for name in workers:
-        adapter = adapters.get(name) or (name if name in REGISTRY else None)
+        prev = prev_workers.get(name, {})
+        adapter = adapters.get(name) or prev.get("adapter") or (name if name in REGISTRY else None)
         if adapter not in REGISTRY:
             raise BridgeError("unsupported_worker", f"{name} 暂时不能当执行方",
                               supported=sorted(REGISTRY), aliases=ADAPTER_ALIASES)
@@ -224,13 +255,15 @@ def run(args):
             info["models"] = [m for m in info.get("models", []) if m["model"].startswith(prefix)]
             if not (info.get("default_model") or "").startswith(prefix):
                 info["default_model"] = info["models"][0]["model"] if info["models"] else None
-        wcfg = {
+        same = prev.get("adapter") == adapter   # adapter 变了就不沿用旧的路径和模型
+        wcfg = dict(prev if same else {}, **{
             "adapter": adapter,
-            "bin": bins.get(name) or info.get("bin"),
-            "model": models.get(name, info.get("default_model")),
-            "effort": efforts.get(name, info.get("default_effort")),
-            "role_note": roles.get(name, ""),
-        }
+            "bin": bins.get(name) or (prev.get("bin") if same else None) or info.get("bin"),
+            "model": models.get(name, prev["model"] if same and "model" in prev else info.get("default_model")),
+            "effort": efforts.get(name, prev["effort"] if same and "effort" in prev
+                                  else info.get("default_effort")),
+            "role_note": roles.get(name, prev.get("role_note", "") if same else ""),
+        })
         if interactive:
             print(f"\n== {name}（adapter：{adapter}）==")
             if info.get("models"):
@@ -251,7 +284,13 @@ def run(args):
         cfg["workers"][name] = wcfg
     if not cfg["workers"]:
         raise BridgeError("no_worker", "没有可用的执行方")
-    cfg["default_worker"] = args.default_worker or (workers[0] if workers else None)
+    keep_default = cfg.get("default_worker") if cfg.get("default_worker") in cfg["workers"] else None
+    cfg["default_worker"] = args.default_worker or keep_default or (workers[0] if workers else None)
+    if cfg["default_worker"] not in cfg["workers"]:
+        raise BridgeError("bad_argument", f"默认执行方 {cfg['default_worker']} 不在执行方列表里",
+                          workers=sorted(cfg["workers"]))
+    cfg["default_worker_by_host"] = _host_defaults(cfg, _kv(getattr(args, "default_worker_by_host", None),
+                                                            "--default-worker-by-host"), interactive)
 
     if interactive:
         mode = _ask("附件副本清理方式：manual=你要求时才清理，auto=自动清理", args.cleanup or "manual")
@@ -297,8 +336,11 @@ def run(args):
     path = save_config(cfg, config_path())
     data_dir = resolve_data_dir(None, dict(cfg, _path=path))
     os.makedirs(data_dir, exist_ok=True)
+    warnings = [f"主窗口 {h} 不是已知的宿主（{'、'.join(KNOWN_HOSTS)}），skill 里没有它的用法说明"
+                for h in cfg["main_agents"] if h not in KNOWN_HOSTS]
     return {"event": "configured", "config_path": path, "data_dir": data_dir,
-            "default_worker": cfg["default_worker"],
+            "main_agents": cfg["main_agents"], "default_worker": cfg["default_worker"],
+            "default_worker_by_host": cfg["default_worker_by_host"], "warnings": warnings,
             "workers": {k: {kk: v[kk] for kk in ("bin", "model", "effort", "role_note")}
                         for k, v in cfg["workers"].items()},
             "cleanup": cfg["cleanup"], "timeout_minutes": cfg["timeout_minutes"],

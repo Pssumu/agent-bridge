@@ -29,7 +29,8 @@
 | `--project <dir>` | 执行方的工作目录。只读任务也能读目录外的文件 |
 | `--attach <file>` | 可重复。docx 会转 Markdown，见 `attachments.md` |
 | `--model` / `--effort` | 只对这一轮生效；send 不写就用配置里的默认值，resume 不写就沿用这个 run 首轮的设置 |
-| `--worker <name>` | 不写就用配置里的默认执行方；例如 `codex`、`deepseek` |
+| `--worker <name>` | 不写就用这个主窗口的默认执行方（`default_worker_by_host`），再退到全局 `default_worker`；例如 `codex`、`claude`、`deepseek` |
+| `--host` / `--host-session` | 主窗口和它的会话 ID，见 SKILL.md 开头的表 |
 | `--task` | `review`（默认，只读审核）或 `implement`（只能写 `--project` 目录，见 `implement.md`） |
 | `--title` | 话题名（默认取请求第一行） |
 | `--timeout-minutes` | 只对这次生效，默认见配置（初始 20） |

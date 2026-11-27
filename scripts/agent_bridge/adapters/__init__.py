@@ -1,12 +1,14 @@
 """执行方 adapter 登记表。新增执行方：写 adapters/<name>.py，再在这里登记。"""
 
 from ..errors import BridgeError
+from .claude import ClaudeAdapter
 from .codex import CodexAdapter
 from .opencode import OpenCodeAdapter
 
 REGISTRY = {
     "codex": CodexAdapter,
     "opencode": OpenCodeAdapter,   # DeepSeek 等模型通过 OpenCode 接入
+    "claude": ClaudeAdapter,       # Claude Code 当执行方（主窗口是 Codex 等时用）
 }
 
 

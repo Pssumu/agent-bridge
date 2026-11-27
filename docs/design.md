@@ -22,6 +22,7 @@ scripts/agent_bridge/
   config.py                配置定位、数据目录优先级
   mailbox.py               run 目录、meta、信件
   sessions.py              主窗口会话 ↔ run 绑定（全局锁）
+  hosts.py                 主窗口解析、run 归属判定、子进程环境清理
   convert.py               附件检查与转换
   validate.py              回复 schema 校验
   receipt.py               回执与回复渲染
@@ -38,6 +39,10 @@ scripts/agent_bridge/
 5. `sessions.json` 读改写持有全局锁；每轮持有 run 锁，同一 run 不并发。
 6. 清理只删 `inputs/`，记录和回执保留。
 7. 运行时只读配置，不重新探测。
+8. 主窗口只认显式 `--host` > `AGENT_BRIDGE_HOST` > 默认 claude，不按环境变量推断。
+9. run 归属由 `hosts.run_owner` 统一判定（meta.host、host_session 前缀、绑定键前缀）；`resume` 在写绑定和轮次之前判定，跨主窗口返回 `host_mismatch`，判定不了返回 `host_unknown`，都不改任何记录。
+10. 执行方不能是主窗口自己（按 adapter 比较）。
+11. 启动执行方前移除明确列出的宿主标记（`hosts.HOST_MARKERS`），认证、策略、沙箱提示变量保留。
 
 ## 退出码
 
@@ -49,5 +54,7 @@ scripts/agent_bridge/
 - 只读沙箱只限制写，不限制读。
 - OpenCode（DeepSeek）没有系统级沙箱：只读靠 OpenCode 的工具权限（默认拒绝 + 只放开读取类工具）。
 - OpenCode 不强制 JSON schema：模型偶尔输出不合法 JSON，会被记为 bad_json。
+- Claude 执行方的只读靠 CLI 参数（`--safe-mode`、`--tools` 等），不是系统沙箱；企业托管策略不受控制，服务器下发的策略本地检测不到。只在已验证的 CLI 版本上启用。
+- 回退到 0.2.0 时只恢复桥接层状态（数据目录快照、配置）；执行方自己保存的会话历史不回退。
 - pdf 不转换。
 - `${CLAUDE_SESSION_ID}` 不稳定或不可用时，靠对话里记下的 run_id 和 `recent_runs` 检查兜底。

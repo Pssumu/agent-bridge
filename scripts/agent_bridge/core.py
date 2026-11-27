@@ -193,7 +193,6 @@ def resume(cfg, data_dir, args):
     meta = mailbox.load_meta(run_dir)
     host = resolve_host(args.host)
     worker, wcfg = worker_config(cfg, meta["worker"])
-    check_not_self(host, worker, wcfg)
     if wcfg.get("adapter") != meta.get("adapter"):
         raise BridgeError("worker_changed", "这个 run 的执行方类型与当前配置不一致", run_adapter=meta.get("adapter"))
     adapter = get_adapter(wcfg)
@@ -221,6 +220,7 @@ def resume(cfg, data_dir, args):
         with SessionStore(data_dir).locked() as sessions:
             # 用持锁的同一份快照先判定归属、再写绑定；不一致就抛出（locked() 不会回写，meta 也没保存）
             _check_owner(meta, sessions, host)
+            check_not_self(host, worker, wcfg)   # 放在归属判定之后：跨主窗口时先报 host_mismatch，更有用
             if key:
                 SessionStore.bind(sessions, binding_key(key, meta["worker"], meta.get("task", "review")),
                                   meta["run_id"])
@@ -384,7 +384,8 @@ def _evaluate(result, expected, reply_tmp, schema_path):
         return "failed", {"code": "exit_code", "message": f"执行方退出码 {result.exit_code}",
                           "diagnostics": result.diagnostics[-3:]}, None
     if not result.completed:
-        return "failed", {"code": "not_completed", "message": "没有收到 turn.completed"}, None
+        return "failed", {"code": "not_completed", "message": "执行方没有报告本轮正常完成",
+                          "diagnostics": result.diagnostics[-3:]}, None
     try:
         with open(reply_tmp, encoding="utf-8") as fh:
             reply = json.load(fh)

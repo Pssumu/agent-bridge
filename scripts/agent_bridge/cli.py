@@ -73,6 +73,8 @@ def build_parser():
     p.add_argument("--main-agents", type=lambda s: [x.strip() for x in s.split(",") if x.strip()])
     p.add_argument("--workers", type=lambda s: [x.strip() for x in s.split(",") if x.strip()])
     p.add_argument("--default-worker")
+    p.add_argument("--default-worker-by-host", action="append",
+                   help="按主窗口的默认执行方：主窗口=执行方（如 codex=claude），可重复")
     p.add_argument("--bin", action="append", help="执行方路径：名称=路径")
     p.add_argument("--adapter", action="append", help="执行方使用的 adapter：名称=adapter（如 deepseek=opencode）")
     p.add_argument("--model", action="append", help="默认模型：名称=模型")
@@ -183,7 +185,10 @@ def _doctor(cfg, data_dir):
     except OSError as exc:
         problems.append(f"数据目录不可写：{data_dir}（{exc.strerror}）")
     emit({"event": "doctor", "ok": not problems, "problems": problems, "config_path": cfg["_path"],
-          "data_dir": data_dir, "default_worker": cfg.get("default_worker"),
+          "data_dir": data_dir, "cli": os.path.realpath(sys.argv[0]) if sys.argv and sys.argv[0] else None,
+          "version": __version__, "main_agents": cfg.get("main_agents"),
+          "default_worker": cfg.get("default_worker"),
+          "default_worker_by_host": cfg.get("default_worker_by_host") or {},
           "timeout_minutes": cfg.get("timeout_minutes"), "cleanup": cfg.get("cleanup")})
     return EXIT_OK if not problems else EXIT_FAILED
 

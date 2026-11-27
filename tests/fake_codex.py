@@ -2,6 +2,7 @@
 """假的 codex CLI，只模拟 agent-bridge 用到的 `codex exec [resume]`。
 
 FAKE_CODEX_MODE: ok | mismatch_hang | orphan | bad_json | schema_invalid | timeout | exit_before_uuid | mismatch | no_complete | fail
+                 | second_thread
 FAKE_CODEX_LOG:  每次调用追加一行 JSON（argv、stdin），供测试检查参数。
 """
 import json
@@ -37,6 +38,9 @@ if mode == "exit_before_uuid":
 if mode in ("mismatch", "mismatch_hang") and is_resume:
     sid = str(uuid.uuid4())
 say({"type": "thread.started", "thread_id": sid})
+if mode == "second_thread":
+    say({"type": "thread.started", "thread_id": str(uuid.uuid4())})
+    time.sleep(120)   # 桥接层应立即停止
 say({"type": "turn.started"})
 if mode == "orphan":
     # 留下一个忽略 SIGTERM、继承 stdout 的子进程，然后自己也挂起

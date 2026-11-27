@@ -8,8 +8,9 @@
 1. 探测环境：`agent-bridge setup --detect`。输出里有本机找到的 agent、路径、Codex 可选模型和推理强度、pandoc 路径。
 2. 用一次提问把下面几项问清楚（给出探测到的默认值）：
    - **数据目录**：存放 agent 之间的全部通信记录（请求、回复、附件副本）。必须问，不能替用户选；首次部署不传 `--data-dir` 会报 `data_dir_required`。告诉用户：默认 `~/.agent-bridge` 以点开头，在 Finder 里是隐藏的；想方便查看可以放在 `~/Documents/agent-bridge-data` 这类位置
-   - 主窗口 agent（例如 claude）
-   - 执行方 agent：`codex`，或 `deepseek`（经 OpenCode，自动用 opencode adapter）。`setup --detect` 的 `worker_aliases` 列出这类别名
+   - 主窗口 agent：`claude`、`codex`，可以都选（两边都能发起派发）
+   - 执行方 agent：`codex`、`claude`，或 `deepseek`（经 OpenCode，自动用 opencode adapter）。`setup --detect` 的 `worker_aliases` 列出这类别名
+   - 有多个主窗口时，每个主窗口的默认执行方（例如 claude→codex、codex→claude）。不能是它自己
    - 每个执行方的默认模型和推理强度
    - 每个执行方的分工说明（用户自己写，可留空；不要替用户编）
    - 附件副本清理方式：`manual`（用户要求时才清理）或 `auto`（再问保留几天）
@@ -18,12 +19,15 @@
 
 ```
 agent-bridge setup --non-interactive [--force] \
-  --data-dir <目录> --main-agents claude --workers codex \
+  --data-dir <目录> --main-agents claude,codex --workers codex,claude \
+  --default-worker codex --default-worker-by-host codex=claude \
   --model codex=<模型> --effort codex=<强度> --role "codex=<分工>" \
   --cleanup manual|auto [--keep-days 30] --timeout-minutes 20
 ```
 
-多个执行方：`--workers codex,deepseek --model deepseek=deepseek/deepseek-v4-pro --effort deepseek=high`（DeepSeek 推理强度为 low / high / max）。
+`--force` 时没列出的已有执行方会保留，列出的执行方沿用已有的路径、模型、强度和分工，只改参数里明确给出的项。
+
+多个执行方：`--workers codex,deepseek --model deepseek=deepseek/deepseek-v4-pro --effort deepseek=high`（DeepSeek 推理强度为 low / high / max）。Claude 执行方：`--model claude=<模型或别名> --effort claude=<强度>`，不写就用 Claude 自己的默认。
 
 可选：`--bin codex=<路径>`（探测不到时）、`--adapter <名字>=<adapter>`（自定义名字）、`--pandoc <路径>`、`--recent-hours 12`（同项目最近有别的对话时先问用户；0 关闭）。
 

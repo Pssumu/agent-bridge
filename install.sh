@@ -2,13 +2,14 @@
 # agent-bridge 安装脚本
 #
 #   ./install.sh [--skills-dir DIR] [--link-to DIR]... [--no-link] [--bin-dir DIR]
-#                [--mode copy|link] [--data-dir DIR] [--no-setup] [--force]
+#                [--mode copy|link] [--name NAME] [--data-dir DIR] [--no-setup] [--force]
 #   ./install.sh --check      只检查所需工具（见 INSTALL.md），不安装任何东西
 #
 # 默认：skill 复制到 ~/.agents/skills/agent-bridge（Codex 从这里读），
 #       再在 ~/.claude/skills 建软链接（Claude Code 从这里读），
 #       命令行链接到 ~/.local/bin/agent-bridge，然后进入交互式 setup。
 # --mode link：skill 目录直接软链接到本仓库（开发用，改代码立即生效）。
+# --name NAME：skill 用别的名字安装（只支持 copy 模式），例如验收用的 agent-bridge-dev，避免和正式版同名。
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -17,6 +18,7 @@ LINK_TO=()
 NO_LINK=0
 BIN_DIR="$HOME/.local/bin"
 MODE=copy
+NAME=agent-bridge
 DATA_DIR=""
 RUN_SETUP=1
 FORCE=0
@@ -64,6 +66,7 @@ while [ $# -gt 0 ]; do
     --link-to) LINK_TO+=("$2"); shift 2 ;;
     --no-link) NO_LINK=1; shift ;;
     --bin-dir) BIN_DIR="$2"; shift 2 ;;
+    --name) NAME="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --data-dir) DATA_DIR="$2"; shift 2 ;;
     --no-setup) RUN_SETUP=0; shift ;;
@@ -76,17 +79,20 @@ done
 if [ $CHECK_ONLY -eq 1 ]; then check_tools; exit $?; fi
 [ ${#LINK_TO[@]} -eq 0 ] && [ $NO_LINK -eq 0 ] && LINK_TO=("$HOME/.claude/skills")
 case "$MODE" in copy|link) ;; *) echo "--mode 只能是 copy 或 link" >&2; exit 2 ;; esac
+case "$NAME" in ""|*/*|.*) echo "--name 不合法：$NAME" >&2; exit 2 ;; esac
+if [ "$NAME" != agent-bridge ] && [ "$MODE" = link ]; then echo "--name 只支持 copy 模式（link 模式会改到仓库里的 SKILL.md）" >&2; exit 2; fi
 
 command -v python3 >/dev/null || { echo "需要 python3（3.9+），见 INSTALL.md；可先运行 ./install.sh --check" >&2; exit 2; }
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' || { echo "需要 Python 3.9+" >&2; exit 2; }
 
-TARGET="$SKILLS_DIR/agent-bridge"
+TARGET="$SKILLS_DIR/$NAME"
 mkdir -p "$SKILLS_DIR"
 
 # 已存在同名 skill：只有它本来就是我们装的（或加了 --force）才替换
 if [ -e "$TARGET" ] || [ -L "$TARGET" ]; then
   if [ -L "$TARGET" ] && [ "$(cd "$TARGET" 2>/dev/null && pwd -P)" = "$SRC" ]; then
-    : # 已经链接到本仓库
+    # 已经链接到本仓库：link 模式保留；copy 模式必须先删掉链接，否则会把文件复制到仓库自己身上
+    if [ "$MODE" = copy ]; then rm "$TARGET"; fi
   elif [ -f "$TARGET/.agent-bridge-install" ] || [ $FORCE -eq 1 ]; then
     rm -rf "$TARGET"
   else
@@ -103,6 +109,15 @@ else
     [ -e "$SRC/$item" ] && cp -R "$SRC/$item" "$TARGET/"
   done
   find "$TARGET" -name '__pycache__' -type d -prune -exec rm -rf {} +
+  if [ "$NAME" != agent-bridge ]; then
+    python3 - "$TARGET/SKILL.md" "$NAME" <<'PYEOF'
+import re, sys
+path, name = sys.argv[1], sys.argv[2]
+text = open(path, encoding="utf-8").read()
+text = re.sub(r"^name: .*$", "name: " + name, text, count=1, flags=re.M)
+open(path, "w", encoding="utf-8").write(text)
+PYEOF
+  fi
   echo "source=$SRC" > "$TARGET/.agent-bridge-install"
 fi
 chmod +x "$TARGET/scripts/agent-bridge"
@@ -110,7 +125,7 @@ echo "skill：$TARGET"
 
 for dir in "${LINK_TO[@]}"; do
   mkdir -p "$dir"
-  link="$dir/agent-bridge"
+  link="$dir/$NAME"
   if [ -L "$link" ]; then
     rm "$link"
   elif [ -e "$link" ]; then

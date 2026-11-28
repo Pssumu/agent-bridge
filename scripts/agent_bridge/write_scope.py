@@ -4,26 +4,31 @@
   文件系统里的真实大小写）和目录身份（设备号 + inode）。续接时复核：路径或身份变了 → 范围已变，要新开 run。
 - 不允许当 project 的目录：根目录、主目录及其祖先、数据目录本身、包含数据目录的目录、数据目录里的目录。
   比较一律按目录身份做，不按字符串：大小写别名（/users/x）、/var 与 /private/var 之类的别名都绕不过。
+  macOS 的系统数据卷经 firmlink 挂在 /System/Volumes/Data 下（/Users 与 /System/Volumes/Data/Users 是同一目录），
+  祖先链按两种写法都算，/System/Volumes/Data 这类“包含主目录”的目录同样拒绝。
 - state：执行方自身必需的状态叶子目录（按执行方 + 版本登记，第 3、4 步才有内容）。
 - tmp：本轮私有临时目录 <run>/rounds/NN/tmp（0700）。
 """
 
 import os
+import stat
 import sys
 
-from .errors import BridgeError, NeedsUser
-from .fsutil import makedirs, storage_error
+from .errors import BridgeError, NeedsUser, StorageError
+from .fsutil import storage_error
 
 TMP_NAME = "tmp"
+DATA_VOLUME = "/System/Volumes/Data"   # macOS 系统数据卷的挂载点（firmlink）
 
 
 def canonical(path):
     """规范路径：realpath；macOS 上再取文件系统记录的真实路径（修正大小写）。取不到就退回 realpath。"""
     real = os.path.realpath(os.path.expanduser(path))
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and os.path.isdir(real):
         try:
             import fcntl
-            fd = os.open(real, os.O_RDONLY)
+            # 只按目录打开、不阻塞：路径在检查后被换成 FIFO 等也不会卡住
+            fd = os.open(real, os.O_RDONLY | os.O_DIRECTORY | os.O_NONBLOCK)
         except (ImportError, OSError):
             return real
         try:
@@ -55,6 +60,25 @@ def _ancestors(path):
         cur = parent
 
 
+def _aliases(path):
+    """path 的等价写法：macOS 上加上（或去掉）系统数据卷前缀，只取实际存在的。"""
+    out = [path]
+    if sys.platform == "darwin":
+        if path == DATA_VOLUME or path.startswith(DATA_VOLUME + "/"):
+            out.append(path[len(DATA_VOLUME):] or "/")
+        else:
+            out.append(DATA_VOLUME + path)
+    return [p for p in out if os.path.exists(p)] or [path]
+
+
+def _chain_identities(path):
+    """path 的所有等价写法及其祖先目录的身份。"""
+    found = set()
+    for alias in _aliases(path):
+        found |= _identities(_ancestors(alias))
+    return found
+
+
 def _identities(paths):
     found = set()
     for p in paths:
@@ -75,9 +99,9 @@ def check_project(path, data_dir):
     if _has_control_chars(raw):
         raise BridgeError("project_not_allowed", "可写目录的路径里有控制字符，不能作为写入任务的 --project",
                           project_dir=raw)
+    if not os.path.isdir(os.path.realpath(raw)):
+        raise BridgeError("project_missing", f"项目目录不存在或不是目录：{os.path.realpath(raw)}")
     real = canonical(raw)
-    if not os.path.isdir(real):
-        raise BridgeError("project_missing", f"项目目录不存在：{real}")
     if _has_control_chars(real):
         raise BridgeError("project_not_allowed", "可写目录的真实路径里有控制字符，不能作为写入任务的 --project",
                           project_dir=real)
@@ -91,11 +115,10 @@ def check_project(path, data_dir):
                           "请让用户指定一个具体的项目目录", project_dir=real)
 
     home = os.path.realpath(os.path.expanduser("~"))
-    if ident in _identities(_ancestors(home)):
+    if ident in _chain_identities(home):
         refuse("这是根目录、主目录或主目录的上级目录")
     data_real = os.path.realpath(os.path.expanduser(data_dir))
-    data_chain = _ancestors(data_real)
-    if ident in _identities(data_chain):
+    if ident in _chain_identities(data_real):
         refuse("这是数据目录本身或包含数据目录的目录")
     try:
         data_ident = dir_identity(data_real)
@@ -135,13 +158,20 @@ def verify_project(registered, data_dir):
 
 
 def make_round_tmp(rdir):
-    """本轮私有临时目录（0700）。已存在（不该发生）时也收紧权限。"""
+    """本轮私有临时目录：以 0700 独占创建。已存在时只接受本用户拥有的真实目录（不跟随符号链接），再收紧权限。"""
     path = os.path.join(os.path.realpath(rdir), TMP_NAME)   # 真实路径：系统沙箱按真实路径匹配
-    makedirs(path)
     try:
-        os.chmod(path, 0o700)
+        try:
+            os.mkdir(path, 0o700)
+            return path
+        except FileExistsError:
+            st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise StorageError("data_corrupt", f"本轮临时目录的位置被别的东西占了（不是本用户的真实目录）：{path}",
+                               path=path, operation="mkdir_tmp")
+        os.chmod(path, 0o700)   # 上面已确认是真实目录（lstat），chmod 不会落到链接目标上
     except OSError as exc:
-        raise storage_error(exc, path, "chmod") from None
+        raise storage_error(exc, path, "mkdir_tmp") from None
     return path
 
 

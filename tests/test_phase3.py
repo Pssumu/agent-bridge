@@ -115,6 +115,52 @@ class WriteScopeUnit(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
 
 
+class WriteScopeMacTopology(unittest.TestCase):
+    """真实的 macOS 路径拓扑（只读）：系统数据卷 firmlink 不能绕过“包含主目录 / 数据目录”的规则。"""
+
+    @unittest.skipUnless(os.path.isdir("/System/Volumes/Data/Users"), "需要 macOS 系统数据卷")
+    def test_data_volume_aliases_refused(self):
+        data = tempfile.mkdtemp(prefix="ab-p3m-")
+        self.addCleanup(shutil.rmtree, data, True)
+        home = os.path.realpath(os.path.expanduser("~"))
+        for path in ("/System", "/System/Volumes", "/System/Volumes/Data", "/System/Volumes/Data/Users",
+                     "/System/Volumes/Data" + home, "/System/Volumes/Data" + os.path.realpath(data)):
+            with self.assertRaises(BridgeError, msg=path) as cm:
+                write_scope.check_project(path, data)
+            self.assertEqual(cm.exception.code, "project_not_allowed", path)
+
+
+class WriteScopeEdges(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ab-p3e-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_fifo_is_refused_without_blocking(self):
+        fifo = os.path.join(self.tmp, "pipe")
+        os.mkfifo(fifo)
+        old = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError("blocked")))
+        signal.alarm(5)
+        try:
+            with self.assertRaises(BridgeError) as cm:
+                write_scope.check_project(fifo, os.path.join(self.tmp, "data"))
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertEqual(cm.exception.code, "project_missing")
+
+    def test_round_tmp_symlink_refused_and_target_untouched(self):
+        target = os.path.join(self.tmp, "target")
+        os.mkdir(target, 0o755)
+        os.chmod(target, 0o755)
+        rdir = os.path.join(self.tmp, "round")
+        os.mkdir(rdir)
+        os.symlink(target, os.path.join(rdir, "tmp"))
+        with self.assertRaises(BridgeError) as cm:
+            write_scope.make_round_tmp(rdir)
+        self.assertEqual(cm.exception.code, "data_corrupt")
+        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o755)
+
+
 class IdentityUnit(unittest.TestCase):
     def test_unknown_host_matches_adapter_worker_or_agent(self):
         dsh = {"adapter": "dsh"}
@@ -253,8 +299,8 @@ class Phase3(unittest.TestCase):
         rc, ev = self.impl("b", project=self.other_project())
         self.assertEqual(rc, 0, ev)
 
-    def test_crashed_bridge_on_other_project_blocks_until_group_gone(self):
-        """桥接进程被 SIGKILL：全局锁随进程释放，但清理记录还在 → 别的项目也不能开始写入；组没了自动解除。"""
+    def test_crashed_implement_marker_never_auto_releases(self):
+        """桥接进程崩溃留下的写入标记：进程组没了也不自动解除（逃出进程组的子进程可能还在写），只能 release。"""
         self.script({"lines": oc_lines(IMPL_REPLY)})
         rc, ev = self.impl("a")
         self.assertEqual(rc, 0, ev)
@@ -264,14 +310,36 @@ class Phase3(unittest.TestCase):
             self._plant_marker(run_a, live.pid)
             rc, ev = self.impl("b", project=self.other_project())
             self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
-            self.assertTrue(ev[-1]["markers"][0]["auto_release"])
+            self.assertFalse(ev[-1]["markers"][0]["auto_release"])
         finally:
             live.kill()
             live.wait()
         self.script({"lines": oc_lines(IMPL_REPLY)})
+        for _ in range(2):                              # 组已经没了：仍然拒绝，续接自己也一样
+            rc, ev = self.impl("b", project=self.other_project())
+            self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
+        rc, ev = self.impl_resume(run_a)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
+        self.assertIn("cleanup_pending", self.meta(run_a)["rounds"][0])
+        rc, ev = self.cli("release", "--run", run_a, "--marker", "abcd1234")
+        self.assertEqual(rc, 0, ev)
         rc, ev = self.impl("b", project=self.other_project())
         self.assertEqual(rc, 0, ev)
-        self.assertEqual(self.meta(run_a)["rounds"][0]["cleanup_released"]["by"], "auto")
+
+    def test_unreadable_run_record_blocks_implement_not_review(self):
+        bad = os.path.join(self.data, "runs", "20260101-000000-broken-000000")
+        os.makedirs(bad)
+        with open(os.path.join(bad, "meta.json"), "w") as fh:
+            fh.write("{ not json")
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        before = self.calls()
+        rc, ev = self.impl("a")
+        self.assertEqual((rc, ev[-1]["code"]), (3, "implement_state_unverified"), ev)
+        self.assertEqual(ev[-1]["unreadable"][0]["run_id"], os.path.basename(bad))
+        self.assertEqual(self.calls(), before)
+        self.script(CODEX_OK)
+        rc, ev = self.send(session="r")
+        self.assertEqual(rc, 0, ev)
 
     def test_release_waits_for_global_implement_lock(self):
         self.script({"lines": oc_lines(IMPL_REPLY), "child": {"setsid": True}})
@@ -356,6 +424,106 @@ class Phase3(unittest.TestCase):
         rc, ev = self.cli("resume", "--host", "claude", "--run", run_id, "--request-file", self.req,
                           "--host-session", "a", env={"HOME": home})   # 现在它成了“主目录”
         self.assertEqual((rc, ev[-1]["code"]), (3, "write_scope_changed"), ev)
+
+    def test_resume_refuses_when_project_moved_away(self):
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+        os.rename(self.project, os.path.join(self.tmp, "moved"))
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "write_scope_changed"), ev)
+        self.assertEqual(ev[-1]["reason"], "project_missing")
+
+    def test_legacy_symlink_project_is_normalized_and_pinned(self):
+        """旧 run 的 project_dir 是指向 B 的链接：续接时登记并改用 B；之后链接改指 C，仍在 B 里工作。"""
+        b = os.path.realpath(self.project)
+        c = self.other_project()
+        link = os.path.join(self.tmp, "link")
+        os.symlink(b, link)
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+
+        def legacy(meta):
+            meta.pop("write_scope")
+            meta["project_dir"] = link
+        self.edit_meta(run_id, legacy)
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual(rc, 0, ev)
+        meta = self.meta(run_id)
+        self.assertEqual((meta["project_dir"], meta["write_scope"]["project"]["path"]), (b, b))
+        os.unlink(link)
+        os.symlink(c, link)
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(self.meta(run_id)["rounds"][-1]["write_scope"]["project"], b)
+
+    def test_registered_scope_must_match_project_dir(self):
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+        other = os.path.realpath(self.other_project())
+        self.edit_meta(run_id, lambda m: m.update(project_dir=other))
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "write_scope_changed"), ev)
+
+    def test_project_replaced_between_commit_and_launch_does_not_start_worker(self):
+        """派发登记之后、启动之前目录被换掉（这里在做快照时替换）：不启动执行方，本轮记为失败。"""
+        from agent_bridge import cli, core
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        real_snapshot = core._snapshot
+        project = self.project
+
+        def swap_then_snapshot(root):
+            if not getattr(swap_then_snapshot, "done", False):
+                swap_then_snapshot.done = True
+                os.rename(project, project + "-old")
+                os.mkdir(project)
+            return real_snapshot(root)
+
+        out = []
+        env_backup = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.env)
+        try:
+            with mock.patch.object(core, "_snapshot", side_effect=swap_then_snapshot), \
+                    mock.patch("agent_bridge.core.emit", side_effect=out.append):
+                rc = cli.main(["send", "--host", "claude", "--worker", "oc", "--task", "implement",
+                               "--project", project, "--request-file", self.req, "--host-session", "a"])
+        finally:
+            os.environ.clear()
+            os.environ.update(env_backup)
+        self.assertEqual(rc, 1, out)
+        final = out[-1]
+        self.assertEqual((final["status"], final["error"]["code"]), ("failed", "write_scope_changed"), final)
+        self.assertEqual(self.calls(), 0)
+        rnd = self.meta(final["run_id"])["rounds"][0]
+        self.assertNotIn("cleanup_pending", rnd)
+        self.assertEqual(rnd["status"], "failed")
+
+    def test_duplicate_project_rejected(self):
+        before = self.calls()
+        rc, ev = self.cli("send", "--host", "claude", "--worker", "oc", "--task", "implement",
+                          "--project", self.project, "--project", self.other_project(),
+                          "--request-file", self.req, "--host-session", "a")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "bad_argument"), ev)
+        rc, ev = self.cli("resume", "--host", "claude", "--run", "x", "--project", self.project,
+                          "--project", self.project, "--request-file", self.req)
+        self.assertEqual((rc, ev[-1]["code"]), (2, "bad_argument"), ev)
+        self.assertEqual(self.calls(), before)
+
+    @unittest.skipUnless(sys.platform == "darwin", "大小写别名只在 macOS 上测")
+    def test_list_finds_run_by_case_alias(self):
+        alias = self.project.upper()
+        if not os.path.isdir(alias):
+            self.skipTest("文件系统大小写敏感")
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a", project=alias)
+        self.assertEqual(rc, 0, ev)
+        run_id = ev[-1]["run_id"]
+        self.assertNotEqual(self.meta(run_id)["project_dir"], os.path.realpath(alias))   # 记录的是真实大小写
+        rc, ev = self.cli("list", "--project", alias)
+        self.assertEqual([r["run_id"] for r in ev[-1]["runs"]], [run_id], ev)
 
     # ------------------------------------------------------------------ identity
 

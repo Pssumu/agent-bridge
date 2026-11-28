@@ -17,6 +17,15 @@ from .receipt import emit
 from .sessions import SessionStore, bindings_for, host_key
 
 
+class _Once(argparse.Action):
+    """只能给一次的参数（如 --project）：重复给出时记下来，由 main 报 bad_argument（未派发）。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            namespace._repeated = sorted(set(getattr(namespace, "_repeated", []) + [option_string]))
+        setattr(namespace, self.dest, values)
+
+
 def _round_opts(p):
     p.add_argument("--request-file", required=True, help="请求正文（Markdown）文件")
     p.add_argument("--attach", action="append", help="附件，可重复")
@@ -36,7 +45,8 @@ def build_parser():
 
     p = sub.add_parser("send", help="新话题：派发第一轮")
     p.add_argument("--worker", help="执行方（默认用配置里的 default_worker）")
-    p.add_argument("--project", required=True, help="项目目录（执行方的工作目录）")
+    p.add_argument("--project", required=True, action=_Once,
+                   help="项目目录（执行方的工作目录；写入任务唯一的可写目录，只能给一个）")
     p.add_argument("--title", help="话题标题（默认取请求第一行）")
     p.add_argument("--new", action="store_true", help="用户已确认新开话题")
     p.add_argument("--task", choices=["review", "implement"], default="review",
@@ -45,7 +55,7 @@ def build_parser():
 
     p = sub.add_parser("resume", help="续接同一话题，新增一轮")
     p.add_argument("--run", required=True)
-    p.add_argument("--project", help="可选：核对项目目录")
+    p.add_argument("--project", action=_Once, help="可选：核对项目目录")
     _round_opts(p)
 
     p = sub.add_parser("show", help="查看回复")
@@ -259,6 +269,9 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, _on_sigterm)
     args = build_parser().parse_args(argv)
     try:
+        if getattr(args, "_repeated", None):
+            raise BridgeError("bad_argument", f"{'、'.join(args._repeated)} 只能给一次（0.5.0 只支持一个可写目录）",
+                              repeated=args._repeated)
         if args.cmd == "setup":
             from . import setup
             emit(setup.run(args))
@@ -273,11 +286,12 @@ def main(argv=None):
             return _show(data_dir, args)
         if args.cmd == "list":
             project = os.path.realpath(os.path.expanduser(args.project)) if args.project else None
+            # 目录存在时按目录身份匹配（大小写别名也能找到）；不存在时按历史路径字符串匹配
             bound = binding_hosts(SessionStore(data_dir).snapshot()["bindings"])
             unreadable = []
             runs = [mailbox.summarize(m, run_owner(m, bound.get(m.get("run_id"), ())))
                     for m in mailbox.iter_metas(data_dir, unreadable)
-                    if not project or m.get("project_dir") == project]
+                    if not project or core._same_project(m.get("project_dir"), project)]
             out = {"event": "list", "data_dir": data_dir, "runs": runs[: args.limit]}
             if unreadable:
                 out["unreadable"] = unreadable

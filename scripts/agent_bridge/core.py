@@ -359,7 +359,7 @@ def resume(cfg, data_dir, args):
     if meta.get("task", "review") not in adapter.tasks:
         raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {meta.get('task')} 任务")
     implement = meta.get("task", "review") == "implement"
-    if not os.path.isdir(meta["project_dir"]):
+    if not implement and not os.path.isdir(meta["project_dir"]):   # 写入任务在持锁后按范围复核（write_scope_changed）
         raise BridgeError("project_missing", f"这个 run 的项目目录不存在了：{meta['project_dir']}")
     if args.project:
         given = _project_dir(args.project)
@@ -395,6 +395,7 @@ def resume(cfg, data_dir, args):
         if implement and "write_scope" not in meta:
             # 0.4.0 的写入 run 没有登记范围：按新规则校验通过后，以这次续接时的目录身份登记
             meta["write_scope"] = {"project": scope, "registered_at": "resume"}
+            meta["project_dir"] = scope["path"]   # 之后的工作目录、快照、回执都用这个已校验的路径
         if key:
             meta["host_session"] = key
         if meta.get("status") in mailbox.ACTIVE_STATES:
@@ -469,7 +470,7 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     progress["accepted"] = True
     try:
         return _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min,
-                         model, effort, progress)
+                         model, effort, progress, data_dir)
     except (StorageError, OSError) as exc:
         return _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress)
 
@@ -583,7 +584,7 @@ def _settle_marker(rnd, cleanup, launched):
 
 
 def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min, model, effort,
-              progress):
+              progress, data_dir=None):
     expected = meta.get("native_session_id")
     reply_tmp = os.path.join(rdir, "reply.tmp.json")
 
@@ -628,6 +629,18 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         tmp_dir=(rnd.get("write_scope") or {}).get("tmp"),
     )
     before = _snapshot(meta["project_dir"]) if task == "implement" else None
+    if task == "implement":
+        # 登记、回执、快照都做完了，紧挨着启动再复核一次：这段时间里目录被换掉就不启动
+        try:
+            write_scope.verify_project(meta["write_scope"]["project"], data_dir)
+        except BridgeError as exc:
+            _settle_marker(rnd, None, launched=False)
+            rnd.update(status="failed", ended=now_iso())
+            final = {"event": "final", "run_id": meta["run_id"], "round": n, "status": "failed",
+                     "native_session_id": meta.get("native_session_id"), "worker_stage": None}
+            error = exc.to_event()
+            error.pop("event", None)
+            return _finalize(meta, rnd, run_dir, rdir, task, "failed", error, None, reply_tmp, None, final)
     progress["stage"] = "launching"
     try:
         result = adapter.run_round(request)
@@ -869,13 +882,18 @@ def _marker_view(meta, rnd):
             "leader_pid": m.get("leader_pid"), "leader_started": m.get("leader_started"),
             "state": m.get("state", "running"), "since": m.get("since"), "task": meta.get("task", "review"),
             "project_dir": meta.get("project_dir"),
-            "auto_release": bool(m.get("pgid")) and m.get("auto_release") is not False}
+            "auto_release": bool(m.get("pgid")) and m.get("auto_release") is not False
+                            and meta.get("task") != "implement"}
 
 
 def _auto_release(meta):
     """只查询、不发信号：记录的进程组已不存在，或只剩僵尸 → 清除标记。领头 PID 和启动时间只用于诊断。
-    返回是否有改动。没有进程组证据（pgid 为空）、查询失败、仍有活进程时保留。"""
+    返回是否有改动。没有进程组证据（pgid 为空）、查询失败、仍有活进程时保留。
+    写入任务的标记不自动解除：进程组没了证明不了逃出进程组的子进程也停了（它们可能还在改文件），
+    只能由用户核实后 release。"""
     changed = False
+    if meta.get("task") == "implement":
+        return False
     for rnd in _pending(meta):
         marker = rnd["cleanup_pending"]
         if not marker.get("pgid") or marker.get("auto_release") is False:
@@ -928,11 +946,16 @@ def _implement_locks(data_dir, project):
                           project_dir=project, lock=exc.details.get("lock")) from None
 
 
-def _dir_markers(data_dir, project, exclude_run=None):
+def _same_project(a, b):
+    """同一个项目目录：字符串相同，或（都存在时）是同一个目录（大小写别名等）。"""
+    return a == b or (isinstance(a, str) and isinstance(b, str) and write_scope.same_dir(a, b))
+
+
+def _dir_markers(data_dir, project, exclude_run=None, errors=None):
     """别的写入 run 留下的未解除清理记录（先尽力自动复核）。project 为 None 时不分项目。"""
     found = []
-    for meta in mailbox.iter_metas(data_dir):
-        if meta.get("task") != "implement" or (project is not None and meta.get("project_dir") != project) \
+    for meta in mailbox.iter_metas(data_dir, errors):
+        if meta.get("task") != "implement" or (project is not None and not _same_project(meta.get("project_dir"), project)) \
                 or meta.get("run_id") == exclude_run or not _pending(meta):
             continue
         run_dir = mailbox.run_path(data_dir, meta["run_id"])
@@ -948,8 +971,14 @@ def _dir_markers(data_dir, project, exclude_run=None):
 
 
 def _check_implement_markers(data_dir, exclude_run=None):
-    """持全局写入锁时调用：检查所有写入 run（不分项目）留下的未解除清理记录，复核不了就拒绝。"""
-    left = _dir_markers(data_dir, None, exclude_run)
+    """持全局写入锁时调用：检查所有写入 run（不分项目）留下的未解除清理记录，复核不了就拒绝。
+    有读不了的 run 记录时也拒绝：确认不了它是不是一个还没停下的写入任务。"""
+    unreadable = []
+    left = _dir_markers(data_dir, None, exclude_run, errors=unreadable)
+    if unreadable:
+        raise NeedsUser("implement_state_unverified",
+                        "数据目录里有读不了或损坏的 run 记录，确认不了其中有没有还没停下的写入任务；不能开始新的写入。"
+                        "请把这些记录告诉用户，由用户检查或移走后再试", unreadable=unreadable[:10])
     if left:
         raise NeedsUser("cleanup_unconfirmed",
                         "有别的写入任务的执行方进程没能确认已经退出，可能还在改文件；不能开始新的写入。"
@@ -961,6 +990,10 @@ def _resume_scope(meta, data_dir):
     """续接写入 run 时的范围：新 run 复核登记的目录身份；0.4.0 的旧 run 按新规则校验当前目录。"""
     registered = (meta.get("write_scope") or {}).get("project")
     if registered:
+        if registered.get("path") != meta.get("project_dir"):
+            raise NeedsUser("write_scope_changed", "这个写入任务记录里的工作目录和登记的可写目录不一致，不能续接；"
+                            "请和用户确认后新开（send --new）", run_project=meta.get("project_dir"),
+                            registered=registered.get("path"))
         return write_scope.verify_project(registered, data_dir)
     try:
         return write_scope.check_project(meta["project_dir"], data_dir)

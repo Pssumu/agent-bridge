@@ -167,6 +167,7 @@ def run_stream(req, cmd, env, on_event):
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=req.project_dir, env=env, start_new_session=True,
+            close_fds=True,   # 系统沙箱管不到已经打开的描述符：除了三个管道，什么都不传给执行方
         )
     except BaseException:
         out.close()

@@ -13,9 +13,13 @@ op, args = sys.argv[1], sys.argv[2:]
 
 
 def run(cmd):
+    """跑一个外部命令做文件操作：只有它报的是“Operation not permitted”才算被拒，别的失败原样报出（防误判）。"""
     p = subprocess.run(cmd, capture_output=True)
     if p.returncode != 0:
-        raise PermissionError(errno.EPERM, p.stderr.decode(errors="replace")[:200])
+        err = p.stderr.decode(errors="replace")
+        if "Operation not permitted" in err:
+            raise PermissionError(errno.EPERM, err[:200])
+        raise OSError(errno.EIO, f"命令失败但不是权限错误：{err[:200]}")
 
 
 def do():
@@ -40,6 +44,8 @@ def do():
         os.rmdir(a)
     elif op == "rename":
         os.rename(a, b)
+    elif op == "symlink":
+        os.symlink(a, b)         # 在 b 建一个指向 a 的软链接
     elif op == "hardlink":
         os.link(a, b)            # 在 b 建一个指向 a 的硬链接
     elif op == "chmod":

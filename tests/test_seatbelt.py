@@ -51,7 +51,7 @@ def state_of(path):
     elif stat.S_ISREG(st.st_mode):
         with open(path, "rb") as fh:
             out["content"] = fh.read()
-    p = subprocess.run(["/usr/bin/xattr", path], capture_output=True, text=True)
+    p = subprocess.run(["/usr/bin/xattr", "-lx", path], capture_output=True, text=True)   # 名称和值
     out["xattrs"] = p.stdout
     return out
 
@@ -149,17 +149,76 @@ class SeatbeltBoundary(unittest.TestCase):
         self.assertEqual(rc, DENIED)
         self.assertEqual(state_of(self.o("file")), before)
 
-    def test_existing_hardlink_is_a_known_limitation_and_is_reported(self):
-        """已知限制：事先存在的硬链接按项目内路径判断，会被放行；预检会把它列进提醒。"""
+    def test_new_symlinks(self):
+        # 在范围外新建软链接：被拒；在范围内新建指向外面的软链接：可以建，但经它写不出去
+        self.assert_denied_but_normally_allowed("symlink", self.i("file"), self.o("sl"), watch=(self.outside,))
+        self.fixture()
+        rc, _ = self.probe("symlink", self.o("file"), self.i("sl"))
+        self.assertEqual(rc, OK)
+        before = state_of(self.o("file"))
+        rc, _ = self.probe("append", self.i("sl"))
+        self.assertEqual(rc, DENIED)
+        self.assertEqual(state_of(self.o("file")), before)
+
+    def guard(self, **kw):
+        return write_guard.SeatbeltGuard().prepare({"project": self.project, "state": [], "tmp": self.tmp},
+                                                   self.real, **kw)
+
+    def test_existing_external_hardlink_refuses_dispatch(self):
+        """Seatbelt 按路径判断，拦不住事先存在、和外面共用 inode 的硬链接 → 派发前扫描到就拒绝。"""
         self.fixture()
         os.link(self.o("file"), self.i("hl"))
         rc, _ = self.probe("append", self.i("hl"))
-        self.assertEqual(rc, OK)                                  # 记录现状：Seatbelt 拦不住
-        linked, complete = seatbelt.hardlinked_files(self.project)
-        self.assertEqual((linked, complete), (["hl"], True))
-        plan = write_guard.SeatbeltGuard().prepare({"project": self.project, "state": [], "tmp": self.tmp},
-                                                   self.real)
-        self.assertTrue(any("hardlinks_in_project" in w and "hl" in w for w in plan.warnings), plan.warnings)
+        self.assertEqual(rc, OK)                                  # 记录 Seatbelt 本身的行为
+        for where in ("hl", os.path.join(".git", "objects", "x"), os.path.join("node_modules", "p", "f")):
+            with self.subTest(where=where):
+                self.fixture()
+                target = self.i(where)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                os.link(self.o("file"), target)
+                with self.assertRaises(BridgeError) as cm:
+                    self.guard()
+                self.assertEqual(cm.exception.code, "write_guard_unavailable")
+                self.assertEqual(cm.exception.details["hardlinks"], [target])
+
+    def test_hardlinks_entirely_inside_are_fine(self):
+        self.fixture()
+        os.link(self.i("file"), self.i("same"))
+        os.makedirs(self.i("sub"))
+        os.link(self.i("file"), self.i("sub", "third"))
+        self.assertEqual(self.guard().describe()["preflight"], "ok")
+
+    def test_incomplete_hardlink_scan_refuses(self):
+        self.assertEqual(seatbelt.external_hardlinks([self.project], limit=0), ([], False))
+        with mock.patch.object(seatbelt, "external_hardlinks", return_value=([], False)):
+            with self.assertRaises(BridgeError) as cm:
+                self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+        locked = self.i("locked")
+        os.makedirs(os.path.join(locked, "d"))
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        self.assertEqual(seatbelt.external_hardlinks([self.project]), ([], False))   # 读不了的子目录
+
+    def test_registered_identity_must_match(self):
+        st = os.stat(self.project)
+        with self.assertRaises(BridgeError) as cm:
+            self.guard(registered={"path": self.project, "dev": st.st_dev, "ino": st.st_ino + 1})
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+        self.guard(registered={"path": self.project, "dev": st.st_dev, "ino": st.st_ino})
+
+    def test_directory_swapped_while_building_policy_refuses(self):
+        real_preflight = seatbelt.preflight
+        project = self.project
+
+        def swap(*a, **kw):
+            real_preflight(*a, **kw)
+            os.rename(project, project + "-old")
+            os.mkdir(project)
+        with mock.patch.object(seatbelt, "preflight", side_effect=swap):
+            with self.assertRaises(BridgeError) as cm:
+                self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
 
     def test_var_and_private_var_aliases(self):
         if not self.base.startswith("/var/"):
@@ -168,8 +227,9 @@ class SeatbeltBoundary(unittest.TestCase):
         alias_out = os.path.join(self.base, "outside", "via-alias")
         self.assert_allowed("create", alias_in)
         self.assert_denied_but_normally_allowed("create", alias_out, watch=(self.outside,))
-        # 用 /var 写法给出的可写根也按真实路径登记
-        self.assertEqual(seatbelt.build_profile([os.path.join(self.base, "project"), self.tmp]), self.profile)
+        # 可写根必须是已登记的真实路径：/var 写法（路径里有链接）不再被悄悄解析成别的目录
+        with self.assertRaises(BridgeError):
+            seatbelt.build_profile([os.path.join(self.base, "project"), self.tmp])
 
     def test_system_tmp_and_devices(self):
         shared = os.path.join("/private/tmp", f"ab-sb-probe-{os.getpid()}")
@@ -186,22 +246,30 @@ class SeatbeltBoundary(unittest.TestCase):
         self.assert_allowed("create", os.path.join(self.tmp, "scratch"))
 
     def test_inherited_descriptors_are_not_covered_so_runner_must_not_pass_them(self):
-        """Seatbelt 不管已经打开的描述符：传进去就能写外面。运行器启动执行方时不传任何额外描述符。"""
+        """Seatbelt 不管已经打开的描述符：传进去就能写外面。用真实运行器确认：即使父进程里有一个可继承的
+        描述符，执行方也拿不到它。"""
+        from agent_bridge.adapters.base import RoundRequest
+        from agent_bridge.adapters.runner import run_stream
         self.fixture()
         fd = os.open(self.o("file"), os.O_WRONLY | os.O_APPEND)
         self.addCleanup(os.close, fd)
         rc, _ = self.probe("fd", str(fd), pass_fds=(fd,))
-        self.assertEqual(rc, OK)                                  # 记录现状：传进去的描述符不受限
+        self.assertEqual(rc, OK)                                  # 记录 Seatbelt 本身的行为
         self.fixture()
         fd2 = os.open(self.o("file"), os.O_WRONLY | os.O_APPEND)
         self.addCleanup(os.close, fd2)
-        rc, err = self.probe("fd", str(fd2))                      # 默认 close_fds=True：子进程里没有这个描述符
-        self.assertEqual(rc, 11, err)
-        self.assertIn("Bad file descriptor", err)
-        with open(os.path.join(ROOT, "scripts", "agent_bridge", "adapters", "runner.py"), encoding="utf-8") as fh:
-            src = fh.read()
-        self.assertNotIn("pass_fds", src)
-        self.assertNotIn("close_fds=False", src)
+        os.set_inheritable(fd2, True)                             # 故意设成可继承
+        before = state_of(self.o("file"))
+        logs = os.path.join(self.real, "logs")
+        os.makedirs(logs)
+        req = RoundRequest(prompt="", project_dir=self.project, schema_path="", reply_tmp="",
+                           stdout_path=os.path.join(logs, "out"), stderr_path=os.path.join(logs, "err"), timeout_s=30)
+        run = run_stream(req, seatbelt.wrap([PY, "-I", "-B", PROBE, "fd", str(fd2)], self.profile),
+                         dict(os.environ, TMPDIR=self.tmp), lambda _e: None)
+        self.assertEqual(run.proc.returncode, 11)
+        with open(os.path.join(logs, "err"), encoding="utf-8") as fh:
+            self.assertIn("Bad file descriptor", fh.read())
+        self.assertEqual(state_of(self.o("file")), before)
 
     def test_paths_needing_escapes(self):
         tricky = os.path.join(self.real, 'we"ird\\name')
@@ -234,19 +302,19 @@ class ProfileBuilding(unittest.TestCase):
         self.assertEqual(self.code(seatbelt.build_profile, ["relative/path"]), "write_guard_unavailable")
         self.assertEqual(self.code(seatbelt.build_profile, ["/"]), "write_guard_unavailable")
         self.assertEqual(self.code(seatbelt.build_profile, []), "write_guard_unavailable")
-        for remote in ("example.com:443", "*:0", "*:http", "1.2.3.4:443"):
-            self.assertEqual(self.code(seatbelt.build_profile, [self.tmp], outbound=(remote,)),
-                             "write_guard_unavailable", remote)
+        link = os.path.join(self.tmp, "link")
+        os.symlink(self.tmp, link)
+        self.assertEqual(self.code(seatbelt.build_profile, [link]), "write_guard_unavailable")   # 不再悄悄解析
 
     def test_default_deny_shape(self):
-        p = seatbelt.build_profile([self.tmp], mach_services=("com.apple.example",), outbound=("*:443",))
+        p = seatbelt.build_profile([self.tmp], mach_services=("com.apple.example",))
         lines = p.splitlines()
         self.assertEqual(lines[:2], ["(version 1)", "(deny default)"])
         self.assertNotIn("(allow default)", p)
         self.assertIn(f'(allow file-write* (subpath "{self.tmp}"))', p)
         self.assertIn('(allow file-write-data (literal "/dev/null"))', p)
         self.assertIn('(allow mach-lookup (global-name "com.apple.example"))', p)
-        self.assertIn('(allow network-outbound (remote tcp "*:443"))', p)
+        self.assertNotIn("network", p)                            # 网络一律拒绝（第 3、4 步另行设计）
         plain = seatbelt.build_profile([self.tmp])
         self.assertNotIn("network", plain)
         self.assertNotIn("mach-lookup", plain)
@@ -266,52 +334,76 @@ class Preflight(unittest.TestCase):
         self.rdir = os.path.dirname(self.tmp)
         os.makedirs(self.project)
         os.makedirs(self.tmp, 0o700)
+        self.roots = [self.project, self.tmp]
 
     def leftovers(self):
-        return [p for p in (os.path.join(self.tmp, seatbelt.PROBE_IN), os.path.join(self.rdir, seatbelt.PROBE_OUT))
-                if os.path.lexists(p)]
+        return [os.path.join(d, n) for d in (self.project, self.tmp, self.rdir) for n in os.listdir(d)
+                if n.startswith(seatbelt.PROBE_PREFIX)]
 
-    def test_real_profile_passes(self):
-        profile = seatbelt.build_profile([self.project, self.tmp])
-        self.assertIsNone(seatbelt.preflight(profile, self.tmp, self.rdir))
+    def refused(self, profile, roots=None):
+        with self.assertRaises(BridgeError) as cm:
+            seatbelt.preflight(profile, roots or self.roots, self.rdir)
+        self.assertEqual(self.leftovers(), [])
+        return cm.exception
+
+    def test_real_profile_passes_and_cleans_up(self):
+        profile = seatbelt.build_profile(self.roots)
+        self.assertIsNone(seatbelt.preflight(profile, self.roots, self.rdir))
         self.assertEqual(self.leftovers(), [])
 
     def test_profile_that_allows_outside_is_refused(self):
-        profile = seatbelt.build_profile([self.project, self.tmp, self.rdir])
-        with self.assertRaises(BridgeError) as cm:
-            seatbelt.preflight(profile, self.tmp, self.rdir)
-        self.assertEqual(cm.exception.code, "write_guard_unavailable")
-        self.assertIn("范围以外", cm.exception.message)
-        self.assertEqual(self.leftovers(), [])
+        exc = self.refused(seatbelt.build_profile([*self.roots, self.rdir]))
+        self.assertEqual(exc.code, "write_guard_unavailable")
+        self.assertIn("范围以外", exc.message)
 
-    def test_profile_without_tmp_is_refused(self):
-        profile = seatbelt.build_profile([self.project])
-        with self.assertRaises(BridgeError) as cm:
-            seatbelt.preflight(profile, self.tmp, self.rdir)
-        self.assertEqual(cm.exception.code, "write_guard_unavailable")
-        self.assertIn("临时目录", cm.exception.message)
+    def test_profile_missing_a_root_is_refused(self):
+        for kept in ([self.project], [self.tmp]):
+            with self.subTest(kept=kept):
+                exc = self.refused(seatbelt.build_profile(kept))
+                self.assertEqual(exc.code, "write_guard_unavailable")
+                missing = [r for r in self.roots if r not in kept]
+                self.assertEqual(exc.details["unwritable"], missing)
+
+    def test_outside_location_that_is_not_writable_anyway_proves_nothing(self):
+        """范围外的位置本来就写不了（权限）：即使策略放行一切也证明不了隔离 → 拒绝。"""
+        os.chmod(self.rdir, 0o500)
+        self.addCleanup(os.chmod, self.rdir, 0o755)
+        exc = self.refused(seatbelt.build_profile([*self.roots]))
+        self.assertEqual(exc.code, "write_guard_unavailable")
+        self.assertIn("本来就写不了", exc.message)
+
+    def test_preexisting_probe_names_cannot_be_hijacked(self):
+        """探针名每次随机、独占创建：事先放好的链接不会被跟随，也不会被删掉。"""
+        victim = os.path.join(self.real, "victim")
+        with open(victim, "w") as fh:
+            fh.write("keep")
+        planted = os.path.join(self.tmp, seatbelt.PROBE_PREFIX + "planted")
+        os.symlink(victim, planted)
+        seatbelt.preflight(seatbelt.build_profile(self.roots), self.roots, self.rdir)
+        with open(victim) as fh:
+            self.assertEqual(fh.read(), "keep")
+        self.assertTrue(os.path.islink(planted))
 
     def test_nested_sandbox_reports_sandbox_unavailable(self):
         """真的嵌套：在一个默认拒绝的外层沙箱里跑预检。"""
         outer = seatbelt.build_profile([self.real])
         code = ("import sys; sys.path.insert(0, %r)\n"
                 "from agent_bridge import seatbelt\nfrom agent_bridge.errors import BridgeError\n"
-                "p = seatbelt.build_profile([%r, %r])\n"
-                "try:\n    seatbelt.preflight(p, %r, %r); print('ok')\n"
+                "roots = [%r, %r]\np = seatbelt.build_profile(roots)\n"
+                "try:\n    seatbelt.preflight(p, roots, %r); print('ok')\n"
                 "except BridgeError as e:\n    print(e.code)\n"
-                % (os.path.join(ROOT, "scripts"), self.project, self.tmp, self.tmp, self.rdir))
+                % (os.path.join(ROOT, "scripts"), self.project, self.tmp, self.rdir))
         env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BRIDGE")}
         p = subprocess.run(seatbelt.wrap([sys.executable, "-I", "-B", "-c", code], outer), capture_output=True,
                            text=True, env=dict(env, TMPDIR=self.tmp))
         self.assertEqual(p.stdout.strip(), "sandbox_unavailable", p.stderr)
 
     def test_missing_sandbox_exec(self):
-        profile = seatbelt.build_profile([self.project, self.tmp])
+        profile = seatbelt.build_profile(self.roots)
         with mock.patch.dict(os.environ, {"AGENT_BRIDGE_TESTING": "1",
                                           "AGENT_BRIDGE_SANDBOX_EXEC": os.path.join(self.real, "nope")}):
-            with self.assertRaises(BridgeError) as cm:
-                seatbelt.preflight(profile, self.tmp, self.rdir)
-        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+            exc = self.refused(profile)
+        self.assertEqual(exc.code, "write_guard_unavailable")
 
     def test_guard_plan_wraps_and_sets_tmp(self):
         plan = write_guard.SeatbeltGuard().prepare({"project": self.project, "state": [], "tmp": self.tmp}, self.rdir)
@@ -328,6 +420,11 @@ class Preflight(unittest.TestCase):
 
 
 class GuardRegistry(unittest.TestCase):
+    def test_native_sandbox_does_not_claim_a_preflight(self):
+        plan = write_guard.NativeSandboxGuard().prepare({"project": "/p", "state": [], "tmp": "/t"}, "/r")
+        self.assertEqual(plan.describe()["preflight"], "adapter_managed")
+        self.assertEqual(plan.wrap(["x"]), ["x"])
+
     def test_unknown_guard_is_unavailable(self):
         for kind in (None, "", "nope"):
             with self.assertRaises(BridgeError) as cm:

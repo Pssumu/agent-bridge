@@ -488,7 +488,7 @@ def _prepare_guard(meta, rnd, rdir, adapter):
     if not tspec or not tspec.write_guard:
         return None
     guard = write_guard.get_guard(tspec.write_guard, meta["worker"])
-    plan = guard.prepare(rnd["write_scope"], rdir, tspec.guard_params, SKIP_DIRS)
+    plan = guard.prepare(rnd["write_scope"], rdir, tspec.guard_params, registered=meta["write_scope"]["project"])
     rnd["write_guard"] = plan.describe()
     return plan
 

@@ -14,6 +14,7 @@
 以后的 Windows 等后端在这里登记，通用流程不用改。
 """
 
+import os
 from dataclasses import dataclass, field
 
 from . import seatbelt
@@ -24,12 +25,14 @@ TMP_VARS = ("TMPDIR", "TMP", "TEMP")
 
 @dataclass
 class GuardPlan:
-    """本轮的写入保护方案（预检已通过）。"""
+    """本轮的写入保护方案。"""
     kind: str
     tmp: str
     prefix: list = field(default_factory=list)     # 加在执行方命令前面的部分（如 sandbox-exec -p <profile>）
     warnings: list = field(default_factory=list)   # 不拦派发、但要告诉用户的情况（进 accepted 回执）
     detail: dict = field(default_factory=dict)     # 记进 meta 的这一轮（不含 profile 全文）
+    # ok：桥接层用本轮实际策略做过预检；adapter_managed：执行方自带沙箱，桥接层没有验证（由 adapter 负责）
+    preflight: str = "ok"
 
     def wrap(self, cmd):
         return [*self.prefix, *cmd]
@@ -41,35 +44,65 @@ class GuardPlan:
         return out
 
     def describe(self):
-        return dict({"kind": self.kind, "preflight": "ok"}, **self.detail)
+        return dict({"kind": self.kind, "preflight": self.preflight}, **self.detail)
+
+
+def _unavailable(message, **details):
+    return BridgeError("write_guard_unavailable", message, **details)
 
 
 class SeatbeltGuard:
     kind = "seatbelt"
 
-    def prepare(self, scope, probe_dir, params=None, skip_dirs=()):
+    def prepare(self, scope, probe_dir, params=None, registered=None):
         """scope：本轮写入范围 {"project", "state": [...], "tmp"}；probe_dir：范围外、桥接层自己的目录（本轮目录），
-        预检用它确认“范围外写不进去”。params：adapter 登记的 {"mach_services", "sysctls", "outbound"}。"""
+        预检用它确认“范围外写不进去”；registered：project 登记时的 {"path", "dev", "ino"}。
+        params：adapter 登记的 {"mach_services", "sysctls"}。
+        策略、预检和回执用的是同一组已登记的真实路径：生成策略前后都核对目录身份。"""
         params = params or {}
-        roots = [scope["project"], *scope.get("state", []), scope["tmp"]]
-        profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
-                                         sysctls=params.get("sysctls", ()), outbound=params.get("outbound", ()))
-        seatbelt.preflight(profile, scope["tmp"], probe_dir)
-        warnings = []
-        linked, complete = seatbelt.hardlinked_files(scope["project"], skip_dirs)
+        roots = list(dict.fromkeys([scope["project"], *scope.get("state", []), scope["tmp"]]))
+        ids = self._identities(roots)
+        if registered and (registered.get("path") != scope["project"] or
+                           ids[scope["project"]] != (registered.get("dev"), registered.get("ino"))):
+            raise _unavailable("可写目录和登记的不是同一个目录，不生成写入保护策略", project=scope["project"])
+        linked, complete = seatbelt.external_hardlinks(roots)
+        if not complete:
+            raise _unavailable("可写目录太大（文件超过扫描上限）或有读不了的子目录，确认不了里面有没有和目录外共用的"
+                               "硬链接，不派发", roots=roots, limit=seatbelt.HARDLINK_SCAN_LIMIT)
         if linked:
-            warnings.append("[hardlinks_in_project] 可写目录里有链接数大于 1 的文件（例如 "
-                            + "、".join(linked[:3]) + ("" if complete else " 等") +
-                            "）：它们可能和目录外的文件是同一份，经这些路径写入会改到外面")
-        return GuardPlan(kind=self.kind, tmp=scope["tmp"], prefix=seatbelt.wrap([], profile), warnings=warnings,
-                         detail={"backend": "sandbox-exec", "roots": [*roots]})
+            raise _unavailable("可写目录里有和目录外文件共用 inode 的硬链接：系统沙箱按路径判断，经这些路径写入会改到"
+                               "外面那份，不派发。请让用户处理这些文件（例如复制一份替换硬链接）后再试",
+                               hardlinks=linked[:5])
+        profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
+                                         sysctls=params.get("sysctls", ()))
+        seatbelt.preflight(profile, roots, probe_dir)
+        if self._identities(roots) != ids:
+            raise _unavailable("生成写入保护策略期间可写目录变了，不派发", roots=roots)
+        return GuardPlan(kind=self.kind, tmp=scope["tmp"], prefix=seatbelt.wrap([], profile),
+                         detail={"backend": "sandbox-exec", "roots": roots})
+
+    @staticmethod
+    def _identities(roots):
+        out = {}
+        for root in roots:
+            if os.path.realpath(root) != root:
+                raise _unavailable(f"可写目录不是真实路径（路径里有链接）：{root}", path=root)
+            try:
+                st = os.stat(root)
+            except OSError as exc:
+                raise _unavailable(f"读不到可写目录：{root}（{exc.strerror}）", path=root) from None
+            out[root] = (st.st_dev, st.st_ino)
+        return out
 
 
 class NativeSandboxGuard:
+    """执行方自带的沙箱：写入范围由 adapter 通过启动参数传给执行方，桥接层不套外层、也不声称预检通过。
+    adapter 启用前必须有该执行方 + 版本的真实验收证据（第 4 步）。"""
     kind = "native_sandbox"
 
-    def prepare(self, scope, probe_dir, params=None, skip_dirs=()):
-        return GuardPlan(kind=self.kind, tmp=scope["tmp"], detail={"backend": "adapter"})
+    def prepare(self, scope, probe_dir, params=None, registered=None):
+        return GuardPlan(kind=self.kind, tmp=scope["tmp"], detail={"backend": "adapter"},
+                         preflight="adapter_managed")
 
 
 GUARDS = {g.kind: g for g in (SeatbeltGuard(), NativeSandboxGuard())}

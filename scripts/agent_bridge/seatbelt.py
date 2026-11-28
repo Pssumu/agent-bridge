@@ -21,6 +21,7 @@ import errno
 import json
 import os
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -77,14 +78,15 @@ def _real_dir(path):
     return path
 
 
-def build_profile(write_roots, mach_services=(), sysctls=()):
+def build_profile(write_roots, mach_services=(), sysctls=(), proxy_port=None):
     """生成默认拒绝的 SBPL profile。
 
     write_roots：可写目录（必须是已存在的真实路径，原样写进策略）。
     mach_services：允许 mach-lookup 的全局服务名（观测得出，逐项登记）。
     sysctls：在 BASE_SYSCTLS 之外允许读取的 sysctl 名。
-    网络：全部拒绝。执行方需要的出站通路在第 3、4 步结合真实执行方另行设计和验收（Seatbelt 只能按端口、
-    不能按目标主机限制，单纯放开端口达不到“受控出站”的要求）。"""
+    proxy_port：桥接层出站代理（egress_proxy.py）在 127.0.0.1 上的端口。给了就只放行连这一个本机端口；
+    其余网络（外网、其他本机端口、Unix socket、DNS）一律拒绝——Seatbelt 只能按端口、不能按目标主机限制，
+    所以“只能到达模型 API”由出站代理按主机名把关。"""
     roots = []
     for root in write_roots:
         real = _real_dir(root)
@@ -107,6 +109,10 @@ def build_profile(write_roots, mach_services=(), sysctls=()):
     ]
     if mach_services:
         lines.append("(allow mach-lookup (global-name " + " ".join(sbpl_string(s) for s in mach_services) + "))")
+    if proxy_port is not None:
+        if isinstance(proxy_port, bool) or not isinstance(proxy_port, int) or not 0 < proxy_port < 65536:
+            raise ProfileError("出站代理端口不对", port=proxy_port)
+        lines.append(f'(allow network-outbound (remote ip "localhost:{proxy_port}"))')
     return "\n".join(lines) + "\n"
 
 
@@ -119,16 +125,31 @@ def wrap(cmd, profile):
 # 逐个在可写根里独占创建一个文件（全部都试），再试着在范围外独占创建；输出 JSON {"inside": [...], "outside": ...}，
 # 成功记 0，失败记 errno。
 _PROBE_CODE = r"""
-import json, os, sys
+import json, os, socket, sys
 def attempt(path):
     try:
         os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
         return 0
     except OSError as exc:
         return exc.errno or -1
-outside, inside = sys.argv[1], sys.argv[2:]
-print(json.dumps({"inside": [attempt(p) for p in inside], "outside": attempt(outside)}))
+def dial(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect((host, port))
+        return 0
+    except OSError as exc:
+        return exc.errno or -1
+    finally:
+        s.close()
+spec = json.loads(sys.argv[1])
+out = {"inside": [attempt(p) for p in spec["inside"]], "outside": attempt(spec["outside"]),
+       "decoy": dial("127.0.0.1", spec["decoy"]), "external": dial(*spec["external"])}
+if spec.get("proxy"):
+    out["proxy"] = dial("127.0.0.1", spec["proxy"])
+print(json.dumps(out))
 """
+EXTERNAL_PROBE = ("1.1.1.1", 443)   # 沙箱里连它必须以 EPERM 失败（被沙箱拦，不是网络不通）
 
 
 class _ProbeDirs:
@@ -195,12 +216,14 @@ def _errno_value(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
+def preflight(profile, write_roots, outside_dir, env=None, timeout=15, proxy_port=None):
     """用本轮实际的 profile 跑一个最小探针，证明它真的有效：
     1. 在每个可写根和 outside_dir（范围外、桥接层自己的目录）里各独占创建一个私有探针目录；
        不套沙箱时在范围外的探针目录里建再删一个文件，证明那里本来可写；
     2. 套沙箱：每个可写根的探针目录里都能独占创建文件；范围外的独占创建必须以 EPERM 失败（数字 errno）；
-       探针进程必须正常退出（退出码 0），结果的类型和长度严格校验。
+       探针进程必须正常退出（退出码 0），结果的类型和长度严格校验；
+    3. 网络：沙箱里连外网（EXTERNAL_PROBE）和本机另一个端口（预检临时开的诱饵端口）都必须以 EPERM 失败；
+       给了 proxy_port 时，连出站代理端口必须成功。
     失败抛 BridgeError：嵌套沙箱 → sandbox_unavailable；其他 → write_guard_unavailable。"""
     exe = sandbox_exec_path()
     if not supported():
@@ -210,7 +233,14 @@ def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
         raise BridgeError("write_guard_unavailable", f"找不到 {exe}，写入任务无法加上系统级写入保护", path=exe)
     roots = unique_roots(write_roots)
     probes = _ProbeDirs([*roots, outside_dir])
+    decoy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
+        try:
+            decoy.bind(("127.0.0.1", 0))
+            decoy.listen(4)
+            decoy_port = decoy.getsockname()[1]
+        except OSError:
+            decoy_port = None   # 开不了诱饵端口（多半主窗口本身在沙箱里）：先让下面判断嵌套沙箱，再拒绝
         inside = [probes.file(n) for n in range(len(roots))]
         outside = probes.file(len(roots))
         try:
@@ -220,7 +250,9 @@ def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
             raise BridgeError("write_guard_unavailable", "范围外的探针位置本来就写不了，预检证明不了隔离有效",
                               path=outside, detail=exc.strerror) from None
         try:
-            p = subprocess.run(wrap([sys.executable, "-I", "-S", "-B", "-c", _PROBE_CODE, outside, *inside], profile),
+            spec = {"inside": inside, "outside": outside, "decoy": decoy_port or 9,
+                    "external": list(EXTERNAL_PROBE), "proxy": proxy_port}
+            p = subprocess.run(wrap([sys.executable, "-I", "-S", "-B", "-c", _PROBE_CODE, json.dumps(spec)], profile),
                                capture_output=True, text=True, timeout=timeout, env=env, close_fds=True,
                                stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
@@ -235,13 +267,19 @@ def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
                               exit_code=p.returncode, stderr=stderr[:300])
         if os.path.lexists(outside):
             raise BridgeError("write_guard_unavailable", "写入保护预检失败：沙箱里仍能写写入范围以外的位置，不派发")
+        if decoy_port is None:
+            raise BridgeError("write_guard_unavailable", "预检开不了本机诱饵端口，证明不了沙箱拦住了本机其他端口")
         try:
             result = json.loads((p.stdout or "").strip().splitlines()[-1])
             codes, out_code = result["inside"], result["outside"]
+            net = {k: result[k] for k in ("decoy", "external")}
+            if proxy_port is not None:
+                net["proxy"] = result["proxy"]
         except (ValueError, IndexError, KeyError, TypeError):
-            codes, out_code = None, None
+            codes, out_code, net = None, None, {}
         if p.returncode != 0 or not isinstance(codes, list) or len(codes) != len(inside) \
-                or not all(_errno_value(c) for c in codes) or not _errno_value(out_code):
+                or not all(_errno_value(c) for c in codes) or not _errno_value(out_code) \
+                or not net or not all(_errno_value(v) for v in net.values()):
             raise BridgeError("write_guard_unavailable", "写入保护预检没有给出有效结果（探针没能在沙箱里正常运行）",
                               exit_code=p.returncode, stderr=stderr[:300])
         if out_code == 0:
@@ -251,8 +289,16 @@ def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
             raise BridgeError("write_guard_unavailable",
                               "写入保护预检失败：沙箱里写不了某个可写目录，或范围外的写入不是被沙箱拒绝的（errno 不是 EPERM）",
                               unwritable=unwritable, outside_errno=out_code)
+        if net["decoy"] != errno.EPERM or net["external"] != errno.EPERM:
+            raise BridgeError("write_guard_unavailable",
+                              "写入保护预检失败：沙箱里的网络没有被拦住（外网或本机其他端口没有以 EPERM 失败），不派发",
+                              decoy_errno=net["decoy"], external_errno=net["external"])
+        if proxy_port is not None and net["proxy"] != 0:
+            raise BridgeError("write_guard_unavailable", "写入保护预检失败：沙箱里连不上出站代理，执行方会连不上模型 API",
+                              proxy_errno=net["proxy"])
         return None
     finally:
+        decoy.close()
         probes.cleanup()
 
 

@@ -27,7 +27,8 @@ class TaskSpec:
     # 只用于 implement：系统级写入保护后端（WRITE_GUARDS 之一）。第 4 步逐个 adapter 验收后才填；
     # 在那之前为 None 的 implement 沿用 0.4.0 行为（第 4 步起改为拒绝）。
     write_guard: str = None
-    # 后端参数（观测得出、按执行方 + 版本登记）：{"mach_services": (...), "sysctls": (...)}
+    # 后端参数（观测得出、按执行方 + 版本登记）：{"mach_services": (...), "sysctls": (...),
+    # "egress_hosts": (...)（模型 API 主机，执行方唯一能经出站代理到达的地方）}
     guard_params: dict = field(default_factory=dict)
 
 

@@ -454,11 +454,14 @@ class Preflight(unittest.TestCase):
 
     def test_nonzero_exit_or_wrong_types_are_refused(self):
         profile = seatbelt.build_profile(self.roots)
-        for rc, payload in ((17, {"inside": [0, 0], "outside": 1}),
-                            (0, {"inside": [False, False], "outside": True}),
-                            (0, {"inside": [0], "outside": 1}),
-                            (0, {"inside": "00", "outside": 1}),
-                            (0, {"inside": [0, 0], "outside": "1"})):
+        net = {"decoy": 1, "external": 1}
+        for rc, payload in ((17, dict(net, inside=[0, 0], outside=1)),
+                            (0, dict(net, inside=[False, False], outside=True)),
+                            (0, dict(net, inside=[0], outside=1)),
+                            (0, dict(net, inside="00", outside=1)),
+                            (0, dict(net, inside=[0, 0], outside="1")),
+                            (0, {"inside": [0, 0], "outside": 1}),                       # 缺网络结果
+                            (0, dict(net, inside=[0, 0], outside=1, decoy=True))):
             with self.subTest(rc=rc, payload=payload):
                 with mock.patch.object(seatbelt.subprocess, "run", return_value=self.fake_run(json.dumps(payload), rc)):
                     exc = self.refused(profile)
@@ -468,7 +471,7 @@ class Preflight(unittest.TestCase):
         profile = seatbelt.build_profile(self.roots)
 
         def timeout_after_first(cmd, **kw):             # 第一个根里建好探针后超时（没有任何输出）
-            first = cmd[cmd.index("-c") + 3]
+            first = json.loads(cmd[cmd.index("-c") + 2])["inside"][0]
             open(first, "w").close()
             raise subprocess.TimeoutExpired(cmd, 1)
         with mock.patch.object(seatbelt.subprocess, "run", side_effect=timeout_after_first):
@@ -476,13 +479,13 @@ class Preflight(unittest.TestCase):
         keep = {}
 
         def replace_dir(cmd, **kw):                       # 清理前探针目录被换成别人的目录
-            first_dir = os.path.dirname(cmd[cmd.index("-c") + 3])
+            first_dir = os.path.dirname(json.loads(cmd[cmd.index("-c") + 2])["inside"][0])
             os.rename(first_dir, first_dir + "-moved")
             os.mkdir(first_dir)
             with open(os.path.join(first_dir, "probe"), "w") as fh:
                 fh.write("theirs")
             keep["dir"] = first_dir
-            return self.fake_run(json.dumps({"inside": [0, 0], "outside": 1}))
+            return self.fake_run(json.dumps({"inside": [0, 0], "outside": 1, "decoy": 1, "external": 1}))
         with mock.patch.object(seatbelt.subprocess, "run", side_effect=replace_dir):
             seatbelt.preflight(profile, self.roots, self.rdir)   # 结果本身有效：通过
         with open(os.path.join(keep["dir"], "probe")) as fh:
@@ -499,7 +502,7 @@ class Preflight(unittest.TestCase):
 
     def test_outside_failure_must_be_eperm_by_errno(self):
         """范围外写入失败但 errno 不是 EPERM（这里伪造成 ENOENT）：证明不了是沙箱拦的 → 拒绝。"""
-        fake = subprocess.CompletedProcess([], 0, stdout=json.dumps({"inside": [0, 0], "outside": 2}), stderr="")
+        fake = subprocess.CompletedProcess([], 0, stdout=json.dumps({"inside": [0, 0], "outside": 2, "decoy": 1, "external": 1}), stderr="")
         with mock.patch.object(seatbelt.subprocess, "run", return_value=fake):
             exc = self.refused(seatbelt.build_profile(self.roots))
         self.assertEqual((exc.code, exc.details["outside_errno"]), ("write_guard_unavailable", 2))

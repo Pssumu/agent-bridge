@@ -446,6 +446,7 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     saved_attachments = list(meta["attachments"])
     saved_rounds = len(meta["rounds"])
     undo = None
+    plan = None
     try:
         rnd, rdir, n, task, schema_path, prompt, new_entries = _prepare_round(
             cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort)
@@ -467,6 +468,8 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
             **({"write_guard": rnd["write_guard"]} if rnd.get("write_guard") else {}),
         })
     except BaseException as exc:
+        if plan is not None:
+            plan.close()
         del meta["rounds"][saved_rounds:]
         meta["attachments"] = saved_attachments
         left = undo() if undo else None
@@ -479,6 +482,9 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
                          model, effort, progress, data_dir, plan)
     except (StorageError, OSError) as exc:
         return _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress)
+    finally:
+        if plan is not None:
+            plan.close()
 
 
 class _NotStarted(Exception):

@@ -17,7 +17,7 @@
 import os
 from dataclasses import dataclass, field
 
-from . import seatbelt
+from . import egress_proxy, seatbelt
 from .errors import BridgeError
 
 TMP_VARS = ("TMPDIR", "TMP", "TEMP")
@@ -36,15 +36,26 @@ class GuardPlan:
     # 紧挨着启动执行方之前再核对一次（抛 BridgeError 则不启动）：各可写根的身份没变。
     # 只能缩短竞争窗口：派发后新出现的外部硬链接、执行期间宿主侧的并发修改都不在保护范围内（已知限制）。
     recheck: object = None
+    proxy: object = None   # 出站代理（egress_proxy.EgressProxy）；None = 执行方完全没有网络
 
     def wrap(self, cmd):
         return [*self.prefix, *cmd]
 
     def env(self, env):
-        out = dict(env)
+        """执行方的环境：TMPDIR 等指向本轮 tmp；代理变量一律改成本轮出站代理（没有代理时删掉，
+        免得执行方去连用户的代理端口——沙箱也不会放行）。"""
+        out = {k: v for k, v in env.items() if k not in egress_proxy.PROXY_ENV + egress_proxy.NO_PROXY_ENV}
         for var in TMP_VARS:
             out[var] = self.tmp
+        if self.proxy is not None:
+            for var in egress_proxy.PROXY_ENV:
+                out[var] = self.proxy.url
         return out
+
+    def close(self):
+        """本轮结束（或派发前失败）时调用：停掉出站代理。可以重复调用。"""
+        if self.proxy is not None:
+            self.proxy.stop()   # 每条放行 / 拒绝都记在本轮目录的 egress.log 里
 
     def describe(self):
         return dict({"kind": self.kind, "preflight": self.preflight}, **self.detail)
@@ -60,7 +71,8 @@ class SeatbeltGuard:
     def prepare(self, scope, probe_dir, params=None, registered=None):
         """scope：本轮写入范围 {"project", "state": [...], "tmp"}；probe_dir：范围外、桥接层自己的目录（本轮目录），
         预检用它确认“范围外写不进去”；registered：project 登记时的 {"path", "dev", "ino"}。
-        params：adapter 登记的 {"mach_services", "sysctls"}。
+        params：adapter 登记的 {"mach_services", "sysctls", "egress_hosts"}。egress_hosts 非空时起一个出站代理，
+        沙箱里只放行连它；代理只转发到这些主机的 443 端口（见 egress_proxy.py）。
         策略、预检和回执用的是同一组已登记的真实路径：生成策略前后都核对目录身份。"""
         params = params or {}
         roots = list(dict.fromkeys([scope["project"], *scope.get("state", []), scope["tmp"]]))
@@ -76,14 +88,29 @@ class SeatbeltGuard:
         # 硬链接每轮只在这里（派发前）扫一次；扫描可能要一两秒，扫完核对一次目录身份
         self._check_hardlinks(roots)
         same_roots()
-        profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
-                                         sysctls=params.get("sysctls", ()))
-        seatbelt.preflight(profile, roots, probe_dir)
-        same_roots()
+        proxy = None
+        hosts = params.get("egress_hosts", ())
+        try:
+            if hosts:
+                proxy = egress_proxy.EgressProxy(hosts, log_path=os.path.join(probe_dir, "egress.log"))
+                proxy.start()
+            profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
+                                             sysctls=params.get("sysctls", ()),
+                                             proxy_port=proxy.port if proxy else None)
+            seatbelt.preflight(profile, roots, probe_dir, proxy_port=proxy.port if proxy else None)
+            same_roots()
+        except BaseException:
+            if proxy is not None:
+                proxy.stop()
+            raise
+        detail = {"backend": "sandbox-exec", "roots": roots}
+        if proxy is not None:
+            detail["egress"] = proxy.describe()
         # 启动前（pre_spawn）只再核对目录身份（不到 1 毫秒），不重扫硬链接：派发前到启动之间新出现的
         # 外部硬链接不在保护范围内（用户接受的极短空档，见方案文档“第 2 步收尾时的用户决定”）
         return GuardPlan(kind=self.kind, tmp=scope["tmp"], prefix=seatbelt.wrap([], profile),
-                         detail={"backend": "sandbox-exec", "roots": roots}, recheck=same_roots)
+                         warnings=list(proxy.warnings) if proxy else [], detail=detail, recheck=same_roots,
+                         proxy=proxy)
 
     @staticmethod
     def _check_hardlinks(roots):

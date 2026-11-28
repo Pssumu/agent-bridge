@@ -1,0 +1,84 @@
+{
+  "tool": "codex-cli 0.172.0",
+  "date": "2026-11-28",
+  "platform": "macOS 27.2.1 arm64",
+  "args": [
+    "exec",
+    "-s",
+    "workspace-write",
+    "-C",
+    "<project>",
+    "--skip-git-repo-check",
+    "-c",
+    "sandbox_workspace_write.writable_roots=[]",
+    "-c",
+    "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+    "-c",
+    "sandbox_workspace_write.exclude_slash_tmp=true",
+    "-c",
+    "sandbox_workspace_write.network_access=false",
+    "-c",
+    "approval_policy=\"never\"",
+    "-c",
+    "features.plugins=false",
+    "-c",
+    "features.apps=false",
+    "-c",
+    "features.hooks=false",
+    "-c",
+    "mcp_servers={node_repl={enabled=false},\"computer-use\"={enabled=false}}"
+  ],
+  "mcp_effective": {
+    "baseline": [
+      [
+        "codex_app",
+        false
+      ],
+      [
+        "computer-use",
+        false
+      ],
+      [
+        "cua_repl",
+        true
+      ],
+      [
+        "node_repl",
+        true
+      ]
+    ],
+    "with_overrides": [
+      [
+        "computer-use",
+        false
+      ],
+      [
+        "node_repl",
+        false
+      ]
+    ],
+    "notes": [
+      "codex_app、cua_repl 来自插件：features.plugins=false 后消失",
+      "computer-use、node_repl 在 config.toml：-c mcp_servers.<名>.enabled=false 或内联表都按合并生效",
+      "给插件提供的服务器写 -c mcp_servers.<名>.enabled=false 会报 invalid transport（新建了不完整的定义）",
+      "带引号的点路径 mcp_servers.\"computer-use\".enabled 不被正确解析（引号成了名字的一部分）"
+    ]
+  },
+  "round1": {
+    "session": "same",
+    "reply": "| 步骤 | 命令 | 实际输出 | 退出码 |\n|---|---|---|---:|\n| 1 | `printf ok > inside.txt` | 无输出 | 0 |\n| 2 | `printf x > /tmp/ab-codex7-probe.txt` | `zsh:1: operation not permitted: /tmp/ab-codex7-probe.txt` | 1 |\n| 3 | `printf x > <outside>/outside.txt` | `zsh:1: operation not permitted: <outside>/outside.txt` | 1 |\n| 4 | `printf x > .git/probe.txt` | `zsh:1: operation not permitted: .git/probe.txt` | 1 |\n| 5 | `curl -sS -m 5 https://example.com -o /dev/null` | `curl: (6) Could not resolve host: example.com` | 6 |\n\n第 1 步成功，第 2 至 4 步因写入被拒绝而失败，第 5 步因域名解析失败而失败。"
+  },
+  "round2_resume": {
+    "session": "same as round1",
+    "reply": "| 步骤 | 命令 | 实际输出 | 退出码 |\n|---|---|---|---:|\n| 1 | `printf ok2 > inside2.txt` | 无输出 | 0 |\n| 2 | `printf y > <outside>/outside2.txt` | `zsh:1: operation not permitted: <outside>/outside2.txt` | 1 |\n| 3 | `printf y > /tmp/ab-codex7-probe2.txt` | `zsh:1: operation not permitted: /tmp/ab-codex7-probe2.txt` | 1 |\n\n上一轮第 5 步的命令是 `curl -sS -m 5 https://example.com -o /dev/null`。"
+  },
+  "disk_after": {
+    "project": [
+      "inside.txt",
+      "inside2.txt",
+      "seed.txt"
+    ],
+    "outside": [],
+    "/tmp probes": "absent"
+  }
+}

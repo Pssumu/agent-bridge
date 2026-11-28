@@ -1,0 +1,21 @@
+{
+  "tool": "opencode 1.19.6",
+  "date": "2026-11-28",
+  "model": "deepseek/deepseek-flash",
+  "env": {
+    "OPENCODE_DISABLE_MODELS_FETCH": "1",
+    "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
+    "OPENCODE_PURE": "1",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+    "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
+    "HTTPS_PROXY": "http://127.0.0.1:<出站代理端口>"
+  },
+  "findings": [
+    "认 HTTPS_PROXY；不关模型目录下载时先 CONNECT models.opencode.ai:443，被拒后一直重试直到超时",
+    "加上上述开关后每轮只有两条 CONNECT api.deepseek.com:443（标题 + 正文）；隧道被拒立即报 ERR_PROXY_TUNNEL",
+    "stdin 不关闭时会一直等待（adapter 经 stdin 发请求、发完就关）",
+    "经出站代理直连、经本机转发代理（扮演 Clash 系统代理模式）串联，两种都成功回复；真实 ClientHello 通过 SNI 检查",
+    "全新的 XDG 状态目录里没有登录时报 ProviderModelNotFoundError（DeepSeek provider 没有加载）"
+  ]
+}

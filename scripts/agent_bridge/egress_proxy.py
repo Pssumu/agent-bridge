@@ -171,10 +171,16 @@ def _recv(sock, deadline, stopping, size=4096):
 
 
 def _send_all(sock, data, deadline, stopping):
+    """限时、可被停止打断的发送（套接字保持非阻塞）：处理短写、BlockingIOError、零字节发送。"""
     view = memoryview(data)
     while view:
         _wait(sock, deadline, stopping, write=True)
-        sent = sock.send(view)
+        try:
+            sent = sock.send(view)
+        except BlockingIOError:
+            continue
+        if sent == 0:
+            raise ConnectionError("对端关闭了连接")
         view = view[sent:]
 
 
@@ -193,8 +199,7 @@ def _read_head(sock, deadline, stopping=None):
             raise ValueError("请求头太大")
     if time.monotonic() > deadline:
         raise TimeoutError("请求头超时")
-    sock.setblocking(True)
-    head, _, rest = data.partition(b"\r\n\r\n")
+    head, _, rest = data.partition(b"\r\n\r\n")   # 套接字保持非阻塞：之后的读写都走限时函数
     return head.decode("latin-1"), rest
 
 
@@ -469,7 +474,15 @@ class EgressProxy:
                     self._active -= 1
                 self._untrack(client)
 
+    def _reply(self, client, data):
+        """给客户端发一个短回复（403 / 502）：限时、可被停止打断，发不出去就算了。"""
+        try:
+            _send_all(client, data, time.monotonic() + 5, self._stopping)
+        except (OSError, ConnectionError, TimeoutError, _Stopping):
+            pass
+
     def _serve(self, client):
+        client.setblocking(False)   # 从接受连接开始就非阻塞：读写都走限时、可被停止打断的函数
         upstream = None
         try:
             try:
@@ -482,7 +495,7 @@ class EgressProxy:
             host = normalize_host(match.group(1)) if match else None
             if not match or int(match.group(2)) != 443 or host not in self.allow:
                 self._log("deny", target, "only CONNECT <registered host>:443 is allowed")
-                client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                self._reply(client, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
             try:
                 upstream = self._open_upstream(host)
@@ -490,11 +503,11 @@ class EgressProxy:
                 return
             except PermissionError as exc:
                 self._log("deny", target, str(exc))
-                client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                self._reply(client, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
             except (OSError, ValueError, ConnectionError) as exc:
                 self._log("deny", target, f"upstream failed: {type(exc).__name__}")
-                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                self._reply(client, b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 return
             _send_all(client, b"HTTP/1.1 200 Connection Established\r\n\r\n", time.monotonic() + SEND_TIMEOUT,
                       self._stopping)
@@ -568,9 +581,7 @@ class EgressProxy:
                     if err:
                         raise OSError(err, os.strerror(err))
             self._check_stopping()
-            s.setblocking(True)
-            s.settimeout(None)
-            return s
+            return s                       # 保持非阻塞：之后的读写都走限时函数
         except BaseException:
             self._untrack(s)
             raise
@@ -579,7 +590,9 @@ class EgressProxy:
         """连上游（已登记，stop() 能关）。整个过程（解析、连接、上游 CONNECT）共用 CONNECT_TIMEOUT 总期限。"""
         deadline = time.monotonic() + CONNECT_TIMEOUT
         if self.connect:
-            return self._track(self.connect(host, 443))
+            s = self._track(self.connect(host, 443))
+            s.setblocking(False)
+            return s
         up = self.upstreams.get(host)
         if up is None:
             last = None

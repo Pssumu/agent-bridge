@@ -160,10 +160,21 @@ def _check_bridge_config(bridge_config):
         except FileNotFoundError:
             missing.append((target, content))
             continue
-        with open(target, encoding="utf-8") as fh:
-            same = fh.read() == content
-        if not (_stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and same):
-            extra.append(f"opencode/{name}（内容不对）")
+        # 先看类型和属主，再以不跟随链接、非阻塞的方式打开（同名放了 FIFO 也不会卡住），核对描述符身份、限长读取
+        same = False
+        if _stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+            try:
+                fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    fst = os.fstat(fd)
+                    if _stat.S_ISREG(fst.st_mode) and fst.st_ino == st.st_ino:
+                        same = os.read(fd, 4096).decode("utf-8", "replace") == content
+                finally:
+                    os.close(fd)
+            except OSError:
+                same = False
+        if not same:
+            extra.append(f"opencode/{name}（不是本用户的普通文件，或内容不对）")
     if extra:
         raise _unavailable("opencode 专用配置目录里有桥接层没放的东西，不认未验收的配置，不派发",
                            path=bridge_config, entries=sorted(extra)[:10])

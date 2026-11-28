@@ -585,7 +585,22 @@ class DeepSeekViaOpenCode(Bridge):
             fh.write('{"mcp": {"x": {"type": "local", "command": ["true"]}}}')
         with self.assertRaises(BridgeError) as cm:
             self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-        self.assertIn("opencode/opencode.jsonc（内容不对）", cm.exception.details["entries"])
+        self.assertIn("opencode/opencode.jsonc（不是本用户的普通文件，或内容不对）", cm.exception.details["entries"])
+
+    def test_opencode_bridge_config_fifo_or_link_refused_quickly(self):
+        adapter = self.oc_adapter()
+        adapter.prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+        target = os.path.join(os.path.realpath(self.data), "agent-state", "opencode", "bridge-config", "opencode",
+                              "opencode.jsonc")
+        for make in (lambda: os.mkfifo(target), lambda: os.symlink("/etc/hosts", target)):
+            os.unlink(target)
+            make()
+            start = time.monotonic()
+            with self.assertRaises(BridgeError) as cm:
+                self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertEqual(cm.exception.code, "write_guard_unavailable")
+        os.unlink(target)
 
     def test_opencode_node_bin_still_on_path(self):
         from agent_bridge.adapters.opencode import OpenCodeAdapter

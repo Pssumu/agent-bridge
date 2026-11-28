@@ -453,6 +453,23 @@ class ProxyBehaviour(unittest.TestCase):
     def test_unicode_line_separators_escaped(self):
         self.assertEqual(egress_proxy._clean("a\x85b\u2028c\nd"), "a\\u0085b\\u2028c\\u000ad")
 
+    def test_send_has_a_deadline_and_honours_stop(self):
+        """对端不读：发送到期限就停（不会卡住）；停止信号也能打断。"""
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.setblocking(False)
+        start = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            egress_proxy._send_all(a, b"x" * (8 << 20), time.monotonic() + 1, threading.Event())
+        self.assertLess(time.monotonic() - start, 3)
+        stop = threading.Event()
+        threading.Timer(0.3, stop.set).start()
+        start = time.monotonic()
+        with self.assertRaises(egress_proxy._Stopping):
+            egress_proxy._send_all(a, b"x" * (8 << 20), time.monotonic() + 30, stop)
+        self.assertLess(time.monotonic() - start, 3)
+
     def test_stop_racing_new_connections(self):
         p = self.proxy(connect=self.to_echo)
         port, errors = p.port, []

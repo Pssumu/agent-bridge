@@ -482,6 +482,76 @@ class SeatbeltBoundary(unittest.TestCase):
         self.assertFalse(complete)
         self.assertEqual(out[self.i(".git", "weird-fifo")][0], "s")
 
+    def test_include_targets_protected_even_if_missing_or_empty(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        self.git("config", "--add", "include.path", "../later.gitconfig")      # 相对 .git/config 所在目录解析
+        self.git("config", "--add", "includeIf.gitdir:/nowhere/.path", self.i("cond.gitconfig"))
+        open(self.i("empty.gitconfig"), "w").close()
+        self.git("config", "--add", "include.path", self.i("empty.gitconfig"))
+        plan = self.guard()
+        for rel in ("later.gitconfig", "cond.gitconfig", "empty.gitconfig"):
+            with self.subTest(rel=rel):
+                self.assertFalse(self.run_plan(plan, self.i(rel)), rel)
+        self.assertTrue(self.run_plan(plan, self.i("normal.txt")))
+
+    def test_every_link_on_the_way_is_protected(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        os.makedirs(self.i("real", "hooks"))
+        os.symlink("real", self.i("l2"))
+        os.symlink("l2", self.i("l1"))
+        self.git("config", "core.hooksPath", "l1/hooks")
+        plan = self.guard()
+        for link in ("l1", "l2"):
+            p = subprocess.run(plan.wrap(["/bin/rm", self.i(link)]), capture_output=True)
+            self.assertNotEqual(p.returncode, 0, link)
+        self.assertFalse(self.run_plan(plan, self.i("real", "hooks", "x")))
+
+    def test_dotdot_after_link_follows_the_link_target(self):
+        """core.hooksPath=lnk/../hooks2，lnk -> deep/inner：git 用的是 deep/hooks2，不是项目根下的 hooks2。"""
+        self.fixture()
+        self.git("init", "-q", self.project)
+        os.makedirs(self.i("deep", "inner"))
+        os.makedirs(self.i("deep", "hooks2"))
+        os.makedirs(self.i("hooks2"))
+        os.symlink(os.path.join("deep", "inner"), self.i("lnk"))
+        self.git("config", "core.hooksPath", "lnk/../hooks2")
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("deep", "hooks2", "pre-commit")))
+        self.assertTrue(self.run_plan(plan, self.i("hooks2", "unrelated")))
+
+    def test_git_dir_as_symlink_chain(self):
+        self.fixture()
+        self.git("init", "-q", "--bare", self.i("store"))
+        os.symlink("store", self.i("hop"))
+        os.makedirs(self.i("w"))
+        os.symlink(os.path.join("..", "hop"), self.i("w", ".git"))
+        plan = self.guard()
+        p = subprocess.run(plan.wrap(["/bin/rm", self.i("hop")]), capture_output=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(self.run_plan(plan, self.i("store", "config")))
+
+    def test_hardlink_between_git_and_state_leaf_refuses(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        state = os.path.join(self.real, "state-leaf")
+        os.makedirs(state)
+        os.link(self.i(".git", "config"), os.path.join(state, "copy"))
+        with self.assertRaises(BridgeError) as cm:
+            write_guard.SeatbeltGuard().prepare({"project": self.project, "state": [state], "tmp": self.tmp},
+                                                self.real)
+        self.assertEqual(cm.exception.details["hardlinks"], [os.path.join(state, "copy")])
+
+    def test_scan_limit_gives_structured_refusal(self):
+        self.fixture()
+        with self.assertRaises(BridgeError) as cm:
+            write_guard.git_protections(self.project, limit=0)
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+        plan = self.guard()
+        with mock.patch.object(seatbelt, "HARDLINK_SCAN_LIMIT", 0):
+            self.assertFalse(plan.git_changes()["complete"])
+
     def test_post_run_git_audit(self):
         """事后检查：沙箱拦住了就没有变化；沙箱外有人改了（模拟）就报出来。"""
         self.fixture()

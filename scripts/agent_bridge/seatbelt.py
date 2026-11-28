@@ -18,6 +18,7 @@ Seatbelt 按路径判断：可写根里**事先存在**的、和根外文件共�
 """
 
 import errno
+import json
 import os
 import secrets
 import stat
@@ -114,22 +115,24 @@ def wrap(cmd, profile):
     return [sandbox_exec_path(), "-p", profile, *cmd]
 
 
-# 沙箱里跑的探针：逐个在可写根里独占创建（set -C）一个文件（全部都试，不在第一个失败处停），再试着在范围外写；
-# 范围外必须以“Operation not permitted”失败（别的失败原因不能证明是沙箱拦的）。
-_PROBE_SCRIPT = r"""
-set -C
-out=$1; shift
-rc=0
-for p in "$@"; do printf ok > "$p" 2>/dev/null || rc=4; done
-if msg=$( { printf x > "$out"; } 2>&1 ); then exit 3; fi
-case "$msg" in *"Operation not permitted"*) exit $rc ;; esac
-printf '%s\n' "$msg" >&2
-exit 5
+# 沙箱里跑的探针（Python，直接报告每次写入的数字 errno，不靠解析错误文字）：
+# 逐个在可写根里独占创建一个文件（全部都试），再试着在范围外独占创建；输出 JSON {"inside": [...], "outside": ...}，
+# 成功记 0，失败记 errno。
+_PROBE_CODE = r"""
+import json, os, sys
+def attempt(path):
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+        return 0
+    except OSError as exc:
+        return exc.errno or -1
+outside, inside = sys.argv[1], sys.argv[2:]
+print(json.dumps({"inside": [attempt(p) for p in inside], "outside": attempt(outside)}))
 """
 
 
 def _remove_own(path):
-    """只删本次预检建的普通文件（被换成了链接也只删链接本身，不跟随）。"""
+    """删本次预检确认新建的普通文件（被换成了链接也只删链接本身，不跟随）。"""
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -138,11 +141,22 @@ def _remove_own(path):
         os.unlink(path)
 
 
+def _fresh_names(write_roots, outside_dir):
+    """随机探针名；万一和已有对象同名就换一个（只清理本次确认新建的）。"""
+    for _ in range(5):
+        tag = secrets.token_hex(8)
+        inside = [os.path.join(root, f"{PROBE_PREFIX}{tag}") for root in dict.fromkeys(write_roots)]
+        outside = os.path.join(outside_dir, f"{PROBE_PREFIX}{tag}-outside")
+        if not any(os.path.lexists(path) for path in (*inside, outside)):
+            return inside, outside
+    raise BridgeError("write_guard_unavailable", "找不到不冲突的探针文件名，预检无法进行")
+
+
 def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
     """用本轮实际的 profile 跑一个最小探针，证明它真的有效：
     1. 不套沙箱，在 outside_dir（范围外、桥接层自己的目录）独占创建再删除一个文件，证明那里本来可写；
-    2. 套沙箱：每个可写根里都能独占创建一个文件；范围外写入必须以 EPERM 失败。
-    探针文件名每次随机、独占创建，结束（含超时、异常）时只清理本次建的。
+    2. 套沙箱：每个可写根里都能独占创建一个文件；范围外的独占创建必须以 EPERM 失败（看数字 errno）。
+    探针名每次随机且事先确认不存在；只清理本次确认新建的普通文件。
     失败抛 BridgeError：嵌套沙箱 → sandbox_unavailable；其他 → write_guard_unavailable。"""
     exe = sandbox_exec_path()
     if not supported():
@@ -150,19 +164,18 @@ def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
                           platform=sys.platform)
     if not os.path.exists(exe):
         raise BridgeError("write_guard_unavailable", f"找不到 {exe}，写入任务无法加上系统级写入保护", path=exe)
-    tag = secrets.token_hex(8)
-    inside = [os.path.join(root, f"{PROBE_PREFIX}{tag}") for root in dict.fromkeys(write_roots)]
-    outside = os.path.join(outside_dir, f"{PROBE_PREFIX}{tag}-outside")
+    inside, outside = _fresh_names(write_roots, outside_dir)
+    created = []        # 本次确认新建、结束时要删的
     try:
         try:
             fd = os.open(outside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
-            os.unlink(outside)
         except OSError as exc:
             raise BridgeError("write_guard_unavailable", "范围外的探针位置本来就写不了，预检证明不了隔离有效",
                               path=outside, detail=exc.strerror) from None
+        os.close(fd)
+        os.unlink(outside)
         try:
-            p = subprocess.run(wrap(["/bin/sh", "-c", _PROBE_SCRIPT, "sh", outside, *inside], profile),
+            p = subprocess.run(wrap([sys.executable, "-I", "-S", "-B", "-c", _PROBE_CODE, outside, *inside], profile),
                                capture_output=True, text=True, timeout=timeout, env=env, close_fds=True,
                                stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
@@ -175,41 +188,46 @@ def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
                               "当前命令跑在系统沙箱里，写入任务的系统级写入保护套不上去（嵌套 sandbox-exec 被拒绝）；"
                               "请让主窗口用不受沙箱限制的方式运行 agent-bridge（例如批准提升权限）",
                               exit_code=p.returncode, stderr=stderr[:300])
-        if os.path.lexists(outside) or p.returncode == 3:
-            raise BridgeError("write_guard_unavailable", "写入保护预检失败：沙箱里仍能写写入范围以外的位置，不派发",
-                              exit_code=p.returncode)
-        missing = [path for path in inside if not _wrote_ok(path)]
-        if p.returncode != 0 or missing:
+        try:
+            result = json.loads((p.stdout or "").strip().splitlines()[-1])
+            codes, out_code = list(result["inside"]), result["outside"]
+        except (ValueError, IndexError, KeyError, TypeError):
+            raise BridgeError("write_guard_unavailable", "写入保护预检没有给出结果（探针没能在沙箱里运行）",
+                              exit_code=p.returncode, stderr=stderr[:300]) from None
+        created += [path for path, code in zip(inside, codes) if code == 0]
+        if out_code == 0:
+            created.append(outside)
+            raise BridgeError("write_guard_unavailable", "写入保护预检失败：沙箱里仍能写写入范围以外的位置，不派发")
+        unwritable = [os.path.dirname(path) for path, code in zip(inside, codes) if code != 0]
+        if len(codes) != len(inside) or unwritable or out_code != errno.EPERM:
             raise BridgeError("write_guard_unavailable",
-                              "写入保护预检失败：沙箱里写不了某个可写目录，或范围外的写入不是被沙箱拒绝的",
-                              exit_code=p.returncode, stderr=stderr[:300],
-                              unwritable=[os.path.dirname(m) for m in missing])
+                              "写入保护预检失败：沙箱里写不了某个可写目录，或范围外的写入不是被沙箱拒绝的（errno 不是 EPERM）",
+                              unwritable=unwritable, outside_errno=out_code)
         return None
     finally:
-        for path in (*inside, outside):
+        for path in created:
             _remove_own(path)
-
-
-def _wrote_ok(path):
-    try:
-        st = os.lstat(path)
-        if not stat.S_ISREG(st.st_mode):
-            return False
-        with open(path, encoding="utf-8") as fh:
-            return fh.read() == "ok"
-    except OSError:
-        return False
 
 
 def external_hardlinks(write_roots, limit=HARDLINK_SCAN_LIMIT):
     """扫描全部可写根（不跳过任何子目录、不跟随目录链接），找出链接没有全部落在可写根里的普通文件。
     返回 (路径列表（最多 20 个）, 是否完整扫描)。扫描出错、超过上限 → 不完整（调用方应当拒绝）。"""
     seen = {}       # (dev, ino) → [nlink, 在根里看到的次数, 第一个路径]
+    entries = set()  # 已经数过的目录项（父目录身份 + 名字）：根互相包含或是别名时不重复计数
     count = 0
     errors = []
     for root in dict.fromkeys(write_roots):
         for dirpath, _dirnames, filenames in os.walk(root, onerror=errors.append):
+            try:
+                parent = os.stat(dirpath)
+            except OSError as exc:
+                errors.append(exc)
+                continue
             for name in filenames:
+                entry_key = (parent.st_dev, parent.st_ino, name)
+                if entry_key in entries:
+                    continue
+                entries.add(entry_key)
                 count += 1
                 if count > limit:
                     return [], False

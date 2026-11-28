@@ -481,6 +481,24 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
         return _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress)
 
 
+class _NotStarted(Exception):
+    """启动前复核（pre_spawn）拒绝启动执行方：带着具体的 BridgeError。"""
+
+    def __init__(self, error):
+        super().__init__(error.message)
+        self.error = error
+
+
+def _pre_spawn_check(meta, data_dir, plan):
+    """紧挨着 Popen 之前：可写目录仍是登记的那个；写入保护的各个根没被替换、没出现新的外部硬链接。"""
+    try:
+        write_scope.verify_project(meta["write_scope"]["project"], data_dir)
+        if plan is not None and plan.recheck:
+            plan.recheck()
+    except BridgeError as exc:
+        raise _NotStarted(exc) from None
+
+
 def _prepare_guard(meta, rnd, rdir, adapter):
     """写入任务的系统级写入保护：本轮 tmp 建好之后、派发登记之前，用本轮实际策略做预检。
     失败原样抛出（accepted 之前，走派发前回滚）。adapter 还没声明写入保护（第 4 步前）时返回 None。"""
@@ -647,9 +665,8 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         native_session_id=expected, on_session_id=on_session_id, on_spawn=on_spawn,
         limits=_test_limits(), observed=observed,
         tmp_dir=(rnd.get("write_scope") or {}).get("tmp"),
-        # 写入任务：日志打开、命令准备好之后，紧挨着 Popen 再复核一次可写目录（被换掉就不启动）
-        pre_spawn=(lambda: write_scope.verify_project(meta["write_scope"]["project"], data_dir))
-        if task == "implement" else None,
+        # 写入任务：日志打开、命令准备好之后，紧挨着 Popen 再复核一次（被换掉就不启动）
+        pre_spawn=(lambda: _pre_spawn_check(meta, data_dir, plan)) if task == "implement" else None,
         guard=plan,
     )
     before = _snapshot(meta["project_dir"]) if task == "implement" else None
@@ -657,7 +674,8 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
     try:
         result = adapter.run_round(request)
         progress["stage"] = "finished"
-    except NeedsUser as exc:   # 只来自 pre_spawn 的范围复核：执行方没有启动
+    except _NotStarted as refused:   # 启动前复核没通过：执行方没有启动
+        exc = refused.error
         _settle_marker(rnd, observed.get("cleanup"), launched=False)
         before = None   # 路径已经指向别的目录：不做改动后快照，也不报告 changes
         result = None

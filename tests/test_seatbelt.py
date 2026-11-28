@@ -200,6 +200,36 @@ class SeatbeltBoundary(unittest.TestCase):
         self.addCleanup(os.chmod, locked, 0o755)
         self.assertEqual(seatbelt.external_hardlinks([self.project]), ([], False))   # 读不了的子目录
 
+    def test_overlapping_or_aliased_roots_do_not_double_count(self):
+        """根互相包含（或是大小写别名）时同一个目录项只数一次：只有一个链接在范围内的文件仍要拒绝。"""
+        self.fixture()
+        os.makedirs(self.i("sub"))
+        os.link(self.o("file"), self.i("sub", "hl"))   # nlink=2：一个在外，一个在内
+        self.assertEqual(seatbelt.external_hardlinks([self.project, self.i("sub")]), ([self.i("sub", "hl")], True))
+        alias = self.project.upper()
+        if sys.platform == "darwin" and os.path.isdir(alias):
+            self.assertEqual(len(seatbelt.external_hardlinks([self.project, alias])[0]), 1)
+        # 真正都在范围内的多个链接照样放行
+        os.unlink(self.i("sub", "hl"))
+        os.link(self.i("file"), self.i("sub", "hl2"))
+        self.assertEqual(seatbelt.external_hardlinks([self.project, self.i("sub")]), ([], True))
+
+    def test_recheck_before_launch_catches_new_hardlinks_and_swapped_roots(self):
+        self.fixture()
+        plan = self.guard()
+        plan.recheck()                                  # 什么都没变：通过
+        os.link(self.o("file"), self.i("late"))         # 预检之后出现的外部硬链接
+        with self.assertRaises(BridgeError) as cm:
+            plan.recheck()
+        self.assertEqual(cm.exception.details.get("hardlinks"), [self.i("late")])
+        os.unlink(self.i("late"))
+        plan.recheck()
+        os.rename(self.tmp, self.tmp + "-old")          # tmp 被替换
+        os.mkdir(self.tmp, 0o700)
+        with self.assertRaises(BridgeError) as cm:
+            plan.recheck()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
     def test_registered_identity_must_match(self):
         st = os.stat(self.project)
         with self.assertRaises(BridgeError) as cm:
@@ -372,6 +402,31 @@ class Preflight(unittest.TestCase):
         self.assertEqual(exc.code, "write_guard_unavailable")
         self.assertIn("本来就写不了", exc.message)
 
+    def test_exact_probe_name_collision_keeps_existing_objects(self):
+        """随机名恰好和已有对象同名：换一个名字，已有的文件和链接都不动；一直冲突就拒绝。"""
+        fixed = ["aaaa", "bbbb"]
+        clash_file = os.path.join(self.tmp, seatbelt.PROBE_PREFIX + "aaaa")
+        clash_link = os.path.join(self.rdir, seatbelt.PROBE_PREFIX + "aaaa-outside")
+        with open(clash_file, "w") as fh:
+            fh.write("mine")
+        os.symlink("/nonexistent", clash_link)
+        with mock.patch.object(seatbelt.secrets, "token_hex", side_effect=lambda _n: fixed.pop(0)):
+            seatbelt.preflight(seatbelt.build_profile(self.roots), self.roots, self.rdir)
+        with open(clash_file) as fh:
+            self.assertEqual(fh.read(), "mine")
+        self.assertTrue(os.path.islink(clash_link))
+        with mock.patch.object(seatbelt.secrets, "token_hex", return_value="aaaa"):
+            with self.assertRaises(BridgeError):
+                seatbelt.preflight(seatbelt.build_profile(self.roots), self.roots, self.rdir)
+        self.assertTrue(os.path.exists(clash_file) and os.path.islink(clash_link))
+
+    def test_outside_failure_must_be_eperm_by_errno(self):
+        """范围外写入失败但 errno 不是 EPERM（这里伪造成 ENOENT）：证明不了是沙箱拦的 → 拒绝。"""
+        fake = subprocess.CompletedProcess([], 0, stdout=json.dumps({"inside": [0, 0], "outside": 2}), stderr="")
+        with mock.patch.object(seatbelt.subprocess, "run", return_value=fake):
+            exc = self.refused(seatbelt.build_profile(self.roots))
+        self.assertEqual((exc.code, exc.details["outside_errno"]), ("write_guard_unavailable", 2))
+
     def test_preexisting_probe_names_cannot_be_hijacked(self):
         """探针名每次随机、独占创建：事先放好的链接不会被跟随，也不会被删掉。"""
         victim = os.path.join(self.real, "victim")
@@ -511,6 +566,28 @@ class GuardInDispatch(unittest.TestCase):
     def test_nested_sandbox_refuses_before_accepted(self):
         rc, out = self.run_impl({"FAKE_SANDBOX_MODE": "nested_denied"})
         self.assert_refused_before_accepted(rc, out, "sandbox_unavailable")
+
+    @unittest.skipUnless(USABLE, WHY)
+    def test_hardlink_appearing_before_launch_does_not_start_worker(self):
+        from agent_bridge.adapters import opencode
+        self.env.pop("AGENT_BRIDGE_SANDBOX_EXEC")
+        self.env.pop("FAKE_SCRIPT_LOG")
+        outside = os.path.join(self.tmp, "outside-file")
+        with open(outside, "w") as fh:
+            fh.write("x")
+        real_env = opencode.OpenCodeAdapter.env
+        project = self.project
+
+        def env_with_late_hardlink(adapter):            # 预检之后、启动之前出现外部硬链接
+            os.link(outside, os.path.join(project, "late"))
+            return real_env(adapter)
+        with mock.patch.object(opencode.OpenCodeAdapter, "env", env_with_late_hardlink):
+            rc, out = self.run_impl()
+        self.assertEqual(rc, 1, out)
+        final = out[-1]
+        self.assertEqual((final["status"], final["error"]["code"]), ("failed", "write_guard_unavailable"), final)
+        self.assertNotIn("changes", final)
+        self.assertNotIn("cleanup_pending", self.meta(final["run_id"])["rounds"][0])
 
     @unittest.skipUnless(USABLE, WHY)
     def test_real_seatbelt_dispatch_records_guard(self):

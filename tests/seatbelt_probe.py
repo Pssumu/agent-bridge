@@ -12,14 +12,18 @@ import sys
 op, args = sys.argv[1], sys.argv[2:]
 
 
-def run(cmd):
-    """跑一个外部命令做文件操作：只有它报的是“Operation not permitted”才算被拒，别的失败原样报出（防误判）。"""
-    p = subprocess.run(cmd, capture_output=True)
-    if p.returncode != 0:
-        err = p.stderr.decode(errors="replace")
-        if "Operation not permitted" in err:
-            raise PermissionError(errno.EPERM, err[:200])
-        raise OSError(errno.EIO, f"命令失败但不是权限错误：{err[:200]}")
+def child(op_, path):
+    """在子进程里再做一次操作，原样转交它的退出码（子进程同样直接按 errno 报告，不解析错误文字）。"""
+    sys.exit(subprocess.run([sys.executable, "-I", "-B", os.path.abspath(__file__), op_, path]).returncode)
+
+
+def setxattr(path):
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    value = b"1"
+    if libc.setxattr(os.fsencode(path), b"user.agent-bridge-probe", value, len(value), 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
 
 
 def do():
@@ -53,11 +57,11 @@ def do():
     elif op == "utime":
         os.utime(a, (0, 0))
     elif op == "xattr":
-        run(["/usr/bin/xattr", "-w", "user.agent-bridge-probe", "1", a])
+        setxattr(a)
     elif op == "child":
-        run(["/bin/sh", "-c", 'printf x >> "$1"', "sh", a])
+        child("append", a)
     elif op == "grandchild":
-        run(["/bin/sh", "-c", '/bin/sh -c \'printf x >> "$1"\' sh "$1"', "sh", a])
+        child("child", a)
     elif op == "fd":
         os.write(int(a), b"via-fd")   # 写一个继承来的文件描述符
     else:

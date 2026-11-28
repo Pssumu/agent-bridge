@@ -33,6 +33,9 @@ class GuardPlan:
     detail: dict = field(default_factory=dict)     # 记进 meta 的这一轮（不含 profile 全文）
     # ok：桥接层用本轮实际策略做过预检；adapter_managed：执行方自带沙箱，桥接层没有验证（由 adapter 负责）
     preflight: str = "ok"
+    # 紧挨着启动执行方之前再核对一次（抛 BridgeError 则不启动）：各可写根的身份没变、没有新出现的外部硬链接。
+    # 只能缩短竞争窗口：执行期间宿主侧的并发修改不在保护范围内（已知限制）。
+    recheck: object = None
 
     def wrap(self, cmd):
         return [*self.prefix, *cmd]
@@ -65,6 +68,22 @@ class SeatbeltGuard:
         if registered and (registered.get("path") != scope["project"] or
                            ids[scope["project"]] != (registered.get("dev"), registered.get("ino"))):
             raise _unavailable("可写目录和登记的不是同一个目录，不生成写入保护策略", project=scope["project"])
+        self._check_hardlinks(roots)
+        profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
+                                         sysctls=params.get("sysctls", ()))
+        seatbelt.preflight(profile, roots, probe_dir)
+
+        def recheck():
+            if self._identities(roots) != ids:
+                raise _unavailable("生成写入保护策略之后可写目录变了（被替换或移动），不启动", roots=roots)
+            self._check_hardlinks(roots)
+
+        recheck()
+        return GuardPlan(kind=self.kind, tmp=scope["tmp"], prefix=seatbelt.wrap([], profile),
+                         detail={"backend": "sandbox-exec", "roots": roots}, recheck=recheck)
+
+    @staticmethod
+    def _check_hardlinks(roots):
         linked, complete = seatbelt.external_hardlinks(roots)
         if not complete:
             raise _unavailable("可写目录太大（文件超过扫描上限）或有读不了的子目录，确认不了里面有没有和目录外共用的"
@@ -73,13 +92,6 @@ class SeatbeltGuard:
             raise _unavailable("可写目录里有和目录外文件共用 inode 的硬链接：系统沙箱按路径判断，经这些路径写入会改到"
                                "外面那份，不派发。请让用户处理这些文件（例如复制一份替换硬链接）后再试",
                                hardlinks=linked[:5])
-        profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
-                                         sysctls=params.get("sysctls", ()))
-        seatbelt.preflight(profile, roots, probe_dir)
-        if self._identities(roots) != ids:
-            raise _unavailable("生成写入保护策略期间可写目录变了，不派发", roots=roots)
-        return GuardPlan(kind=self.kind, tmp=scope["tmp"], prefix=seatbelt.wrap([], profile),
-                         detail={"backend": "sandbox-exec", "roots": roots})
 
     @staticmethod
     def _identities(roots):

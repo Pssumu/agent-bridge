@@ -491,6 +491,21 @@ class Phase3(unittest.TestCase):
         rc, ev = self.impl_resume(run_id)
         self.assertEqual((rc, ev[-1]["code"]), (3, "write_scope_changed"), ev)
 
+    def test_replaced_state_root_detected_before_any_preparation(self):
+        """专用状态根被换成另一个（已登录的）目录：在任何准备动作之前拒绝，新目录里什么都没建。"""
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+        root = os.path.join(self.data, "agent-state", "opencode")
+        os.rename(root, root + ".old")
+        os.makedirs(os.path.join(root, "data", "opencode"))
+        shutil.copy(os.path.join(root + ".old", "data", "opencode", "auth.json"),
+                    os.path.join(root, "data", "opencode", "auth.json"))
+        before = sorted(os.listdir(root))
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "write_scope_changed"), ev)
+        self.assertEqual(sorted(os.listdir(root)), before)     # 没建 db/、cache/ 等
+
     def test_legacy_run_with_now_forbidden_project_cannot_resume(self):
         self.script({"lines": oc_lines(IMPL_REPLY)})
         rc, ev = self.impl("a")

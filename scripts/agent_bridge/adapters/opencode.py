@@ -69,7 +69,15 @@ REVIEW_AGENT_CONFIG = {
 PROVIDER_HOSTS = {"deepseek": ("api.deepseek.com",)}
 WRITE_SYSCTLS = ("hw.pagesize_compat",)          # Bun 1.4.4 缺它启动即崩溃
 STATE_WRITABLE = ("db", "data/opencode/log")     # 状态根下需要写的叶子
-STATE_PRECREATE = ("data/opencode/log", "state/opencode", "cache/opencode/bin", "config", "db")
+# 桥接层控制的配置目录（XDG_CONFIG_HOME）：执行方不可写；里面只能有桥接层放的 opencode/opencode.jsonc（固定内容）。
+# opencode 启动时要求 <XDG_CONFIG_HOME>/opencode/ 存在（不存在就去 mkdir，沙箱里会失败）
+BRIDGE_CONFIG_DIR = "bridge-config"
+BRIDGE_CONFIG_FILES = {   # opencode 1.19.6 启动时会去写这两个文件（已存在且内容一样就不写），由桥接层预先放好
+    "opencode.jsonc": '{\n  "$schema": "https://opencode.ai/config.json"\n}',
+    ".gitignore": "node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore",
+}
+STATE_PRECREATE = ("data/opencode/log", "state/opencode", "cache/opencode/bin", "config", "db",
+                   BRIDGE_CONFIG_DIR + "/opencode")
 WRITE_ENV_FLAGS = {
     "OPENCODE_DISABLE_MODELS_FETCH": "1",    # 否则先连 models.opencode.ai 并一直重试
     "OPENCODE_DISABLE_AUTOUPDATE": "1",
@@ -94,6 +102,26 @@ def _unavailable(message, **details):
     return BridgeError("write_guard_unavailable", message, **details)
 
 
+def _managed_config():
+    """存在（或检查不了）的系统托管配置。用户名取系统账户（不信环境变量 USER）。"""
+    import pwd
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        return ["（查不到当前系统账户，检查不了托管配置）"]
+    found = []
+    for pattern in MANAGED_CONFIG:
+        path = pattern.format(user=user)
+        try:
+            os.lstat(path)
+            found.append(path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            found.append(f"{path}（检查不了）")
+    return found
+
+
 def _safe_dirs(base, rel_parts):
     """在 base（已校验的真实目录）下逐级确认 / 创建目录：已存在的必须是本用户拥有的真实目录（不是链接），
     不存在的以 0700 创建。任何一级不对都拒绝，什么都不在外面写。返回最终路径。"""
@@ -115,6 +143,34 @@ def _safe_dirs(base, rel_parts):
             raise _unavailable(f"opencode 专用状态目录的这一级不是本用户的真实目录（可能被换成了链接）：{path}",
                                path=path)
     return path
+
+
+def _check_bridge_config(bridge_config):
+    """桥接层的配置目录只能是：opencode/ 下内容固定的几个文件（BRIDGE_CONFIG_FILES，没有就写上）。别的东西一律
+    拒绝：执行方写不了这里，出现别的内容说明被人动过，桥接层不认未验收的配置（插件、MCP 等）。"""
+    import stat as _stat
+    extra = [n for n in os.listdir(bridge_config) if n != "opencode"]
+    inner = os.path.join(bridge_config, "opencode")
+    extra += [f"opencode/{n}" for n in os.listdir(inner) if n not in BRIDGE_CONFIG_FILES]
+    missing = []
+    for name, content in BRIDGE_CONFIG_FILES.items():
+        target = os.path.join(inner, name)
+        try:
+            st = os.lstat(target)
+        except FileNotFoundError:
+            missing.append((target, content))
+            continue
+        with open(target, encoding="utf-8") as fh:
+            same = fh.read() == content
+        if not (_stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and same):
+            extra.append(f"opencode/{name}（内容不对）")
+    if extra:
+        raise _unavailable("opencode 专用配置目录里有桥接层没放的东西，不认未验收的配置，不派发",
+                           path=bridge_config, entries=sorted(extra)[:10])
+    for target, content in missing:
+        with open(target, "x", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(target, 0o600)
 
 
 def _auth_ok(path):
@@ -288,6 +344,17 @@ class OpenCodeAdapter(Adapter):
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(REVIEW_AGENT_CONFIG)
         return env
 
+    def env_for_version(self):
+        env = self.base_env()
+        node = self.cfg.get("node_bin")   # opencode 1.19 是原生程序，一般为空；脚本版启动器才需要
+        if node:
+            env["PATH"] = os.pathsep.join([os.path.dirname(node), env.get("PATH", "")])
+        return env
+
+    def state_root_location(self, data_dir):
+        """专用状态根的位置（桥接层在任何准备动作之前用它核对已登记的身份）。"""
+        return state_root(data_dir)
+
     def prepare_write(self, data_dir, model, scope):
         """写入任务：确认版本 / 架构 / provider 已验收、没有托管配置、用户已在专用状态根登录，安全地预建状态目录、
         装好 ripgrep，返回可写的状态叶子、出站代理要放行的主机和状态根身份。任何一步不对都在 accepted 之前拒绝。"""
@@ -303,14 +370,16 @@ class OpenCodeAdapter(Adapter):
             raise _unavailable(f"opencode 的写入任务目前只验收了 DeepSeek（模型写成 deepseek/…），当前模型是 {model!r}；"
                                "请换用 deepseek/ 开头的模型，或改用只读审核", model=model,
                                verified=sorted(PROVIDER_HOSTS))
-        user = os.environ.get("USER") or ""
-        managed = [m.format(user=user) for m in MANAGED_CONFIG if os.path.exists(m.format(user=user))]
+        managed = _managed_config()
         if managed:
-            raise _unavailable("这台电脑上有 opencode 的系统托管配置，桥接层隔离不了它，不派发写入任务", managed=managed)
+            raise _unavailable("这台电脑上有 opencode 的系统托管配置（或检查不了），桥接层隔离不了它，不派发写入任务",
+                               managed=managed)
         base = os.path.realpath(data_dir)
         root = _safe_dirs(base, ["agent-state", "opencode"])
         for rel in STATE_PRECREATE:
             _safe_dirs(root, rel.split("/"))
+        bridge_config = os.path.join(root, BRIDGE_CONFIG_DIR)
+        _check_bridge_config(bridge_config)
         for path in (os.path.dirname(root), root):
             os.chmod(path, 0o700)
         if not _auth_ok(os.path.join(root, "data", "opencode", "auth.json")):
@@ -323,7 +392,7 @@ class OpenCodeAdapter(Adapter):
             warnings.append("[ripgrep_missing] 专用状态目录里没有 ripgrep，opencode 的 glob / grep 工具用不了"
                             "（它会尝试从 github.com 下载，被出站代理拒绝）；读写文件不受影响")
         self._write_env = dict(WRITE_ENV_FLAGS,
-                               XDG_DATA_HOME=os.path.join(root, "data"), XDG_CONFIG_HOME=os.path.join(root, "config"),
+                               XDG_DATA_HOME=os.path.join(root, "data"), XDG_CONFIG_HOME=bridge_config,
                                XDG_CACHE_HOME=os.path.join(root, "cache"), XDG_STATE_HOME=os.path.join(root, "state"),
                                OPENCODE_DB=os.path.join(root, "db", "opencode.db"),
                                OPENCODE_CONFIG_CONTENT=json.dumps(implement_config()))

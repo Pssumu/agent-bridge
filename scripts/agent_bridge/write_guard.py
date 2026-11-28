@@ -68,7 +68,7 @@ class GuardPlan:
         if not self.git_audit:
             return None
         project, paths, (before, complete_before, _unhashed) = self.git_audit
-        entries, metadirs, _repos, found_all = discover_git(project, strict=False)
+        entries, metadirs, _repos, found_all, _raws = discover_git(project, strict=False)
         now_paths = list(dict.fromkeys(list(paths) + entries + [m for m in metadirs if _inside(m, project)]))
         after, complete_after, unhashed = git_fingerprint(now_paths)
         changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
@@ -116,6 +116,44 @@ def _git(args, cwd):
     return out[:-1] if out.endswith("\n") else out
 
 
+def _read_gitfile_raw(path):
+    """`.git` 文件里写的 gitdir（按文件所在目录拼成绝对路径，不解析链接）。"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read(4096)
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    target = text[len("gitdir:"):].strip("\n").strip()
+    return os.path.abspath(os.path.join(os.path.dirname(path), target)) if target else None
+
+
+def _git_meta(args, gitdir):
+    """对一个 git 目录（裸仓库、独立 gitdir）直接查询：--git-dir 明确指定，不靠工作树推断。"""
+    try:
+        p = subprocess.run(["git", f"--git-dir={gitdir}", *args], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL, env=_git_env(), cwd=gitdir)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    out = p.stdout
+    return out[:-1] if out.endswith("\n") else out
+
+
+def _config_files(listing, base):
+    """`git config --list --show-origin --includes` 的输出里所有配置文件（含 include / includeIf 读进来的）。"""
+    files = []
+    for line in (listing or "").split("\n"):
+        origin = line.split("\t", 1)[0]
+        if origin.startswith("file:"):
+            path = os.path.abspath(os.path.join(base, origin[len("file:"):]))
+            if path not in files:
+                files.append(path)
+    return files
+
+
 def _read_gitfile(path):
     """`.git` 文件（子模块、链接工作树）：`gitdir: <路径>`，相对路径按文件所在目录解析。解析不了 → None。"""
     try:
@@ -139,14 +177,16 @@ def discover_git(project, limit=None, strict=True):
     看起来像裸仓库或独立 gitdir 的目录。返回 (入口列表, 元数据目录列表, 含 .git 的仓库目录, 是否完整)。
     strict=True 时解析不了的 .git 文件 / 链接抛 write_guard_unavailable。"""
     limit = limit or seatbelt.HARDLINK_SCAN_LIMIT
-    entries, metadirs, repos, errors = [], [], set(), []
+    entries, metadirs, repos, errors, raws = [], [], set(), [], []
     count = 0
 
     def commondir_of(gitdir):
         common = os.path.join(gitdir, "commondir")
         if os.path.isfile(common):
             with open(common, encoding="utf-8", errors="replace") as fh:
-                return os.path.realpath(os.path.join(gitdir, fh.read().strip("\n").strip()))
+                raw = os.path.abspath(os.path.join(gitdir, fh.read().strip("\n").strip()))
+            raws.append(raw)
+            return os.path.realpath(raw)
         return None
 
     for dirpath, dirnames, filenames in os.walk(project, onerror=errors.append):
@@ -160,6 +200,10 @@ def discover_git(project, limit=None, strict=True):
             entries.append(entry)
             repos.add(dirpath)
             if os.path.islink(entry) or os.path.isfile(entry):
+                if os.path.isfile(entry) and not os.path.islink(entry):
+                    raw = _read_gitfile_raw(entry)
+                    if raw:
+                        raws.append(raw)
                 gitdir = os.path.realpath(entry) if os.path.islink(entry) else _read_gitfile(entry)
                 if not gitdir or not os.path.isdir(gitdir):
                     if strict:
@@ -174,7 +218,7 @@ def discover_git(project, limit=None, strict=True):
         if dirpath != project and _looks_bare(dirpath) and dirpath not in metadirs:
             metadirs.append(dirpath)
         dirnames[:] = [d for d in dirnames if d.lower() != ".git"]
-    return entries, metadirs, repos, not errors
+    return entries, metadirs, repos, not errors, raws
 
 
 def git_protections(project, limit=None):
@@ -182,16 +226,20 @@ def git_protections(project, limit=None):
     其中的程序（hooks、config 里的 core.fsmonitor / core.hooksPath / 别名 / filter 等），还能改远程地址和历史。
     - 项目里所有层级、名字不分大小写的 .git（目录、文件或链接；含新建）；
     - 每个 git 入口实际的 gitdir 和 commondir（落在项目里的）；项目里的裸仓库 / 独立 gitdir；
-    - 每个仓库实际生效的 hooks 目录（`git rev-parse --git-path hooks`，用去掉 GIT_* 的环境查询），
-      连同决定它指向的路径入口（落在项目里的）。
-    无法安全保护时拒绝派发（write_guard_unavailable）：项目本身是裸仓库或 git 目录、`.git` 文件解析不了、
-    已发现仓库的 hooks 查询失败、hooks 目录是项目根或包含项目、扫描不完整。
+    - 每个仓库（工作树用 -C、裸仓库 / gitdir 用 --git-dir，都去掉 GIT_* 环境）实际生效的 hooks 目录，以及
+      它读到的所有配置文件（含 include / includeIf 读进来的）——落在项目里的都保护；
+    - 决定这些路径解析结果、落在项目里的中间软链接本身（换掉链接就能把 git 指到别处）。
+    无法安全保护时拒绝派发（write_guard_unavailable）：项目本身在 git 元数据里（.git 里的某个目录、裸仓库、
+    gitdir）、`.git` 文件解析不了、已发现仓库的查询失败、要保护的目录是项目根或包含项目、扫描不完整。
     返回 (正则列表, 目录列表, 给人看的说明, 事后检查要比对的路径)。"""
-    if _looks_bare(project) or _git(["rev-parse", "--is-bare-repository"], project) == "true":
-        raise _unavailable("可写目录本身是一个裸仓库或 git 目录，执行方能直接改它的 config 和 hooks，不派发",
-                           project=project)
+    parts = project.split(os.sep)
+    if any(part.lower() == ".git" for part in parts) or _looks_bare(project) or \
+            _git(["rev-parse", "--is-bare-repository"], project) == "true" or \
+            _git(["rev-parse", "--is-inside-git-dir"], project) == "true":
+        raise _unavailable("可写目录本身在 git 元数据里（.git 里面、裸仓库或 gitdir），执行方能直接改 config 和 hooks，"
+                           "不派发", project=project)
     regexes = [f"^{seatbelt.regex_path(project)}/(.*/)?{GIT_NAME}(/|$)"]
-    entries, metadirs, repos, complete = discover_git(project, limit)
+    entries, metadirs, repos, complete, raws = discover_git(project, limit)
     if not complete:
         raise _unavailable("可写目录太大或有读不了的子目录，确认不了 git 元数据都受保护，不派发")
     subpaths, shown, audit = [], [".git（所有层级，不分大小写）"], list(entries)
@@ -209,23 +257,71 @@ def git_protections(project, limit=None):
         if path not in audit:
             audit.append(path)
 
+    def protect_links_on(path):
+        """path（未解析）从项目根往下经过的每一级：落在项目里、本身是软链接的，保护链接本身。"""
+        if not _inside(path, project) or path == project:
+            return
+        cur = project
+        for part in os.path.relpath(path, project).split(os.sep):
+            cur = os.path.join(cur, part)
+            if os.path.islink(cur):
+                protect(cur, "路径上的软链接")
+                break   # 链接后面的部分已经不在原来的位置了：真实目标另外按解析结果保护
+
     for meta in metadirs:
         if _inside(meta, project):
             protect(meta, "git 目录（gitdir / commondir / 裸仓库）")
-    checks = sorted(repos)
-    inside_tree = project not in repos and _git(["rev-parse", "--is-inside-work-tree"], project) == "true"
-    if inside_tree:
-        checks.append(project)             # 项目是外层仓库的子目录：外层仓库的 hooksPath 可能指进项目
-    for repo in checks:
-        hooks = _git(["rev-parse", "--git-path", "hooks"], repo)
-        if hooks is None:
-            raise _unavailable("查不出仓库实际使用的 hooks 目录，确认不了它不在可写目录里，不派发", repo=repo)
-        entry = os.path.abspath(os.path.join(repo, hooks))      # 配置写的入口（可能经过链接）
-        real = os.path.realpath(entry)
-        for path in dict.fromkeys([entry, real]):
+    for raw in raws:
+        protect_links_on(raw)
+    queries = [("tree", repo) for repo in sorted(repos)]
+    if project not in repos and _git(["rev-parse", "--is-inside-work-tree"], project) == "true":
+        queries.append(("tree", project))   # 项目是外层仓库的子目录：外层仓库的配置可能指进项目
+    queries += [("meta", meta) for meta in metadirs if _inside(meta, project) and _looks_bare(meta)]
+    for kind, where in queries:
+        run = (lambda args: _git(args, where)) if kind == "tree" else (lambda args: _git_meta(args, where))
+        hooks = run(["rev-parse", "--git-path", "hooks"])
+        listing = run(["config", "--list", "--show-origin", "--includes"])
+        if hooks is None or listing is None:
+            raise _unavailable("查不出仓库实际使用的 hooks 目录或配置文件，确认不了它们不在可写目录里，不派发",
+                               repo=where)
+        entry = os.path.abspath(os.path.join(where, hooks))      # 配置写的入口（可能经过链接）
+        for path in dict.fromkeys([entry, os.path.realpath(entry)]):
             if _inside(path, project):
                 protect(path, "hooks 目录")
+        protect_links_on(entry)
+        for cfg_file in _config_files(listing, where):
+            for path in dict.fromkeys([cfg_file, os.path.realpath(cfg_file)]):
+                if _inside(path, project):
+                    protect(path, "git 配置文件")
+            protect_links_on(cfg_file)
     return regexes, subpaths, shown, audit
+
+
+def protected_hardlinks(project, subpaths):
+    """同一个 inode 既有受保护的路径（任何 .git 下面，或受保护目录里）、又有可写的路径：经可写入口就能改到受保护的
+    那份。返回这样的可写路径（最多 20 个）和是否完整扫描。"""
+    import stat as _stat
+    by_inode, errors = {}, []
+    for dirpath, _dirs, filenames in os.walk(project, onerror=errors.append):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                by_inode.setdefault((st.st_dev, st.st_ino), []).append(path)
+    bad = []
+
+    def is_protected(path):
+        rel = os.path.relpath(path, project).split(os.sep)
+        return any(part.lower() == ".git" for part in rel) or any(_inside(path, p) for p in subpaths)
+
+    for paths in by_inode.values():
+        flags = [is_protected(p) for p in paths]
+        if any(flags) and not all(flags):
+            bad += [p for p, f in zip(paths, flags) if not f]
+    return bad[:20], not errors
 
 
 def git_fingerprint(paths):
@@ -246,18 +342,29 @@ def git_fingerprint(paths):
         except OSError:
             fail()
             return
-        kind = "l" if os.path.islink(path) else "d" if os.path.isdir(path) else "f"
-        rec = [kind, st.st_mode & 0o7777, st.st_size, st.st_ino, st.st_mtime_ns]
+        import stat as _stat
+        mode = st.st_mode
+        kind = "l" if _stat.S_ISLNK(mode) else "d" if _stat.S_ISDIR(mode) else "f" if _stat.S_ISREG(mode) else "s"
+        rec = [kind, mode & 0o7777, st.st_size, st.st_ino, st.st_mtime_ns]
         if kind == "l":
             rec.append(os.readlink(path))
+        elif kind == "s":
+            fail()          # FIFO、设备、socket 之类：不打开（会卡住），这次比对算未验证
         elif kind == "f":
             if st.st_size <= AUDIT_HASH_LIMIT and f"{os.sep}objects{os.sep}" not in path:
                 try:
-                    h = hashlib.sha256()
-                    with open(path, "rb") as fh:
-                        for chunk in iter(lambda: fh.read(1 << 20), b""):
-                            h.update(chunk)
-                    rec.append(h.hexdigest())
+                    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                    try:
+                        fst = os.fstat(fd)
+                        if not _stat.S_ISREG(fst.st_mode) or fst.st_ino != st.st_ino:
+                            fail()          # 打开的时候被换掉了
+                        else:
+                            h = hashlib.sha256()
+                            for chunk in iter(lambda: os.read(fd, 1 << 20), b""):
+                                h.update(chunk)
+                            rec.append(h.hexdigest())
+                    finally:
+                        os.close(fd)
                 except OSError:
                     fail()
             else:
@@ -306,6 +413,10 @@ class SeatbeltGuard:
                     raise BridgeError("proxy_config_invalid", str(exc)) from None
                 proxy.start()
             deny_regexes, deny_subpaths, protected, audit = git_protections(scope["project"])
+            linked, scanned = protected_hardlinks(scope["project"], deny_subpaths)
+            if linked or not scanned:
+                raise _unavailable("可写目录里有文件和受保护的 git 元数据共用 inode（硬链接），经可写路径就能改到 git "
+                                   "元数据，不派发；请让用户处理这些文件", hardlinks=linked[:5])
             profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
                                              sysctls=params.get("sysctls", ()),
                                              proxy_port=proxy.port if proxy else None,
@@ -314,12 +425,12 @@ class SeatbeltGuard:
             same_roots()
             if git_protections(scope["project"])[:2] != (deny_regexes, deny_subpaths):   # 生成策略期间 git 布局变了
                 raise _unavailable("生成写入保护策略期间项目里的 git 布局变了，不派发", project=scope["project"])
+            baseline = git_fingerprint(audit)
         except BaseException:
             if proxy is not None:
                 proxy.stop()
             raise
         detail = {"backend": "sandbox-exec", "roots": roots, "protected": protected}
-        baseline = git_fingerprint(audit)
         if proxy is not None:
             detail["egress"] = proxy.describe()
         # 启动前（pre_spawn）只再核对目录身份（不到 1 毫秒），不重扫硬链接：派发前到启动之间新出现的

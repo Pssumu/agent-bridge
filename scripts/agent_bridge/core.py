@@ -524,6 +524,29 @@ def _require_write_guard(adapter, worker):
                           "只读审核不受影响", worker=worker, adapter=adapter.name)
 
 
+def _precheck_state_root(meta, location):
+    """prepare_write 之前（它会建目录、复制文件）：已登记的状态根必须还在原处、是同一个目录（不是链接）；
+    有执行方会话却没登记过状态根的 run 直接请用户确认新开。"""
+    if location is None:
+        return
+    registered = meta["write_scope"].get("state_root")
+    if registered:
+        try:
+            st = os.lstat(registered["path"])
+            same = os.path.isdir(registered["path"]) and not os.path.islink(registered["path"]) and \
+                (st.st_dev, st.st_ino) == (registered.get("dev"), registered.get("ino")) and \
+                os.path.realpath(location) == registered["path"]
+        except OSError:
+            same = False
+        if not same:
+            raise NeedsUser("write_scope_changed", "执行方的专用状态目录变了（不在了、被替换或移动），续接会找不到原来的"
+                            "会话；请和用户确认后新开（send --new）", registered=registered.get("path"))
+    elif meta.get("native_session_id"):
+        raise NeedsUser("session_state_unavailable",
+                        "这个写入 run 的执行方会话不在专用状态目录里（旧版本或别的状态目录建的），续接找不到它；"
+                        "请和用户确认后新开（send --new）", run_id=meta.get("run_id"))
+
+
 def _check_state_root(meta, current):
     """执行方专用状态根：首轮登记（只改内存里的 meta，派发登记时才写盘）；续接时必须是同一个目录。
     已有执行方会话、却没登记过状态根的 run（会话在别的状态目录里），续接会找不到会话 → 改绑定之前请用户确认新开。"""
@@ -546,6 +569,7 @@ def _prepare_guard(data_dir, meta, rnd, rdir, adapter, model):
     再用本轮实际策略做预检。失败原样抛出（accepted 之前，走派发前回滚）。"""
     _require_write_guard(adapter, meta["worker"])
     tspec = adapter.spec.tasks["implement"]
+    _precheck_state_root(meta, adapter.state_root_location(data_dir))   # 在任何有副作用的准备动作之前
     prep = adapter.prepare_write(data_dir, model, rnd["write_scope"])
     rnd["write_scope"]["state"] = list(prep.state)
     if prep.state_root:
@@ -733,6 +757,8 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
     except (StorageError, OSError) as exc:
         _settle_marker(rnd, observed.get("cleanup"), launched=bool(marker.get("pgid")))
         if isinstance(exc, StorageError) or _under(getattr(exc, "filename", None), rdir):
+            if plan is not None and marker.get("pgid"):   # 执行方已经启动过：存储出错的回执里也要有 git 检查
+                rnd["git_metadata"] = _git_audit(plan, observed.get("cleanup"))
             raise   # 写不了本轮的日志文件：是数据目录的问题，不是执行方启动失败
         result = None
         status, error, reply = "failed", {"code": "launch_failed", "message": f"执行方启动或运行出错：{exc}"}, None

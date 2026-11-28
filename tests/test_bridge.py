@@ -565,6 +565,36 @@ class DeepSeekViaOpenCode(Bridge):
         self.assertEqual(env["KEEP_ME"], "1")
         self.assertTrue(env["OPENCODE_DB"].endswith(os.path.join("agent-state", "opencode", "db", "opencode.db")))
 
+    def test_opencode_bridge_config_dir_must_stay_empty(self):
+        adapter = self.oc_adapter()
+        adapter.prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+        cfg_dir = os.path.join(os.path.realpath(self.data), "agent-state", "opencode", "bridge-config")
+        self.assertEqual(adapter.env()["XDG_CONFIG_HOME"], cfg_dir)
+        self.assertEqual(sorted(os.listdir(os.path.join(cfg_dir, "opencode"))), [".gitignore", "opencode.jsonc"])
+        cases = [(os.path.join(cfg_dir, "opencode.json"), '{"mcp": {}}', "opencode.json"),
+                 (os.path.join(cfg_dir, "opencode", "plugins.json"), "{}", "opencode/plugins.json")]
+        for path, text, shown in cases:
+            with self.subTest(path=path):
+                with open(path, "w") as fh:
+                    fh.write(text)
+                with self.assertRaises(BridgeError) as cm:
+                    self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+                self.assertEqual(cm.exception.details["entries"], [shown])
+                os.unlink(path)
+        with open(os.path.join(cfg_dir, "opencode", "opencode.jsonc"), "w") as fh:     # 内容被改
+            fh.write('{"mcp": {"x": {"type": "local", "command": ["true"]}}}')
+        with self.assertRaises(BridgeError) as cm:
+            self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+        self.assertIn("opencode/opencode.jsonc（内容不对）", cm.exception.details["entries"])
+
+    def test_opencode_node_bin_still_on_path(self):
+        from agent_bridge.adapters.opencode import OpenCodeAdapter
+        node_dir = os.path.join(self.tmp, "nodebin")
+        os.makedirs(node_dir)
+        adapter = OpenCodeAdapter({"adapter": "opencode", "bin": FAKE_OC, "node_bin": os.path.join(node_dir, "node")})
+        self.assertTrue(adapter.env_for_version()["PATH"].startswith(node_dir + os.pathsep))
+        self.assertTrue(adapter.env()["PATH"].startswith(node_dir + os.pathsep))
+
     def test_passthrough_guard_never_applies_to_real_workers(self):
         from agent_bridge import write_guard
         with mock.patch.dict(os.environ, {"AGENT_BRIDGE_TESTING": "1", "AGENT_BRIDGE_TEST_GUARD": "passthrough"}):

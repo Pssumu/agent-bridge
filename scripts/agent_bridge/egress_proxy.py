@@ -19,6 +19,7 @@
 """
 
 import base64
+import errno
 import ipaddress
 import os
 import re
@@ -145,14 +146,46 @@ def _is_public(ip):
     return ip.is_global and not ip.is_multicast
 
 
-def _read_head(sock, deadline):
-    data = b""
-    while b"\r\n\r\n" not in data:
+POLL = 0.2   # 读写都用 select 轮询这么久一次：macOS 上从别的线程关闭 socket 唤醒不了阻塞中的 recv / send
+
+
+def _wait(sock, deadline, stopping, write=False):
+    """等 sock 可读（或可写），每 POLL 秒检查一次停止信号和期限。停止 → _Stopping；超时 → TimeoutError。"""
+    while True:
+        if stopping is not None and stopping.is_set():
+            raise _Stopping()
         left = deadline - time.monotonic()
         if left <= 0:
-            raise TimeoutError("请求头超时")
-        sock.settimeout(left)
-        chunk = sock.recv(1024)
+            raise TimeoutError("等待超时")
+        try:
+            r, w, _x = select.select([] if write else [sock], [sock] if write else [], [], min(POLL, left))
+        except (OSError, ValueError):
+            raise ConnectionError("连接已关闭") from None
+        if r or w:
+            return
+
+
+def _recv(sock, deadline, stopping, size=4096):
+    _wait(sock, deadline, stopping)
+    return sock.recv(size)
+
+
+def _send_all(sock, data, deadline, stopping):
+    view = memoryview(data)
+    while view:
+        _wait(sock, deadline, stopping, write=True)
+        sent = sock.send(view)
+        view = view[sent:]
+
+
+def _read_head(sock, deadline, stopping=None):
+    data = b""
+    sock.setblocking(False)
+    while b"\r\n\r\n" not in data:
+        try:
+            chunk = _recv(sock, deadline, stopping, 1024)
+        except BlockingIOError:
+            continue
         if not chunk:
             raise ConnectionError("连接提前关闭")
         data += chunk
@@ -160,6 +193,7 @@ def _read_head(sock, deadline):
             raise ValueError("请求头太大")
     if time.monotonic() > deadline:
         raise TimeoutError("请求头超时")
+    sock.setblocking(True)
     head, _, rest = data.partition(b"\r\n\r\n")
     return head.decode("latin-1"), rest
 
@@ -439,7 +473,7 @@ class EgressProxy:
         upstream = None
         try:
             try:
-                head, rest = _read_head(client, time.monotonic() + HEAD_TIMEOUT)
+                head, rest = _read_head(client, time.monotonic() + HEAD_TIMEOUT, self._stopping)
             except (OSError, ValueError, ConnectionError):
                 return
             first = head.split("\r\n", 1)[0]
@@ -462,7 +496,8 @@ class EgressProxy:
                 self._log("deny", target, f"upstream failed: {type(exc).__name__}")
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
                 return
-            client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            _send_all(client, b"HTTP/1.1 200 Connection Established\r\n\r\n", time.monotonic() + SEND_TIMEOUT,
+                      self._stopping)
             try:
                 hello = self._read_client_hello(client, rest)
             except (OSError, ValueError):
@@ -477,8 +512,7 @@ class EgressProxy:
                 self._log("deny", target, f"TLS SNI {sni!r} does not match")
                 return
             self._log("allow", target)
-            upstream.settimeout(SEND_TIMEOUT)
-            upstream.sendall(hello)
+            _send_all(upstream, hello, time.monotonic() + SEND_TIMEOUT, self._stopping)
             self._relay(client, upstream)
         finally:
             for s in (client, upstream):
@@ -493,10 +527,10 @@ class EgressProxy:
                 if upstream is not None:
                     self._conns.discard(upstream)
 
-    @staticmethod
-    def _read_client_hello(client, data):
-        """读到一个完整的 TLS 记录（ClientHello 所在的那个）为止。"""
+    def _read_client_hello(self, client, data):
+        """读到一个完整的 ClientHello 为止（可轮询、可被停止打断）。"""
         deadline = time.monotonic() + HEAD_TIMEOUT
+        client.setblocking(False)
         while True:
             try:
                 client_hello_sni(data)
@@ -505,11 +539,10 @@ class EgressProxy:
                 pass
             if len(data) > CLIENT_HELLO_LIMIT:
                 raise ValueError("ClientHello 太大")
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError("等 ClientHello 超时")
-            client.settimeout(left)
-            chunk = client.recv(4096)
+            try:
+                chunk = _recv(client, deadline, self._stopping)
+            except BlockingIOError:
+                continue
             if not chunk:
                 raise ConnectionError("连接提前关闭")
             data += chunk
@@ -519,12 +552,24 @@ class EgressProxy:
         self._check_stopping()
         s = self._track(socket.socket(family, socket.SOCK_STREAM))
         try:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                raise TimeoutError("连上游超时")
-            s.settimeout(left)
-            s.connect(sockaddr)
+            # 非阻塞连接，每 0.2 秒看一次停止信号和期限：macOS 上关闭 socket 打断不了阻塞中的 connect
+            s.setblocking(False)
+            err = s.connect_ex(sockaddr)
+            if err not in (0, errno.EINPROGRESS, errno.EALREADY, errno.EWOULDBLOCK):
+                raise OSError(err, os.strerror(err))
+            while err != 0:
+                self._check_stopping()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("连上游超时")
+                _r, writable, _x = select.select([], [s], [], min(0.2, left))
+                if writable:
+                    err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if err:
+                        raise OSError(err, os.strerror(err))
             self._check_stopping()
+            s.setblocking(True)
+            s.settimeout(None)
             return s
         except BaseException:
             self._untrack(s)
@@ -559,8 +604,8 @@ class EgressProxy:
             req = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n"
             if up.auth:
                 req += "Proxy-Authorization: Basic " + base64.b64encode(up.auth.encode()).decode() + "\r\n"
-            s.sendall((req + "\r\n").encode("latin-1"))
-            head, rest = _read_head(s, deadline)
+            _send_all(s, (req + "\r\n").encode("latin-1"), deadline, self._stopping)
+            head, rest = _read_head(s, deadline, self._stopping)
             self._check_stopping()
             status = head.split("\r\n", 1)[0]
             if not STATUS_200_RE.match(status):
@@ -573,15 +618,15 @@ class EgressProxy:
             raise
 
     def _relay(self, a, b):
-        """双向转发。读用 select（每秒看一次停止信号和空闲期限），写有 SEND_TIMEOUT：对端不读也不会永远卡住；
-        stop() 关闭 socket 后 select / recv / sendall 都会出错返回。"""
-        a.settimeout(SEND_TIMEOUT)
-        b.settimeout(SEND_TIMEOUT)
+        """双向转发：读写都用 select 轮询（每 POLL 秒看一次停止信号），写有 SEND_TIMEOUT，空闲超过 IDLE_TIMEOUT 关闭。
+        不依赖从别的线程关闭 socket 来唤醒（macOS 上唤醒不了阻塞中的 recv / send）。"""
+        a.setblocking(False)
+        b.setblocking(False)
         peers = {a: b, b: a}
         last = time.monotonic()
         while not self._stopping.is_set():
             try:
-                ready, _, _ = select.select([a, b], [], [], 1.0)
+                ready, _, _ = select.select([a, b], [], [], POLL)
             except (OSError, ValueError):
                 return
             if not ready:
@@ -591,9 +636,14 @@ class EgressProxy:
             for s in ready:
                 try:
                     data = s.recv(65536)
-                    if not data:
-                        return
-                    last = time.monotonic()
-                    peers[s].sendall(data)
+                except BlockingIOError:
+                    continue
                 except OSError:
+                    return
+                if not data:
+                    return
+                last = time.monotonic()
+                try:
+                    _send_all(peers[s], data, time.monotonic() + SEND_TIMEOUT, self._stopping)
+                except (OSError, ConnectionError, TimeoutError, _Stopping):
                     return

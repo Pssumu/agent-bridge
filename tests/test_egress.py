@@ -373,6 +373,12 @@ class ProxyBehaviour(unittest.TestCase):
         deadline = time.monotonic() + 8
         while p._threads and time.monotonic() < deadline:
             time.sleep(0.05)
+        if p._threads:                                         # 诊断：打印卡住的线程在做什么
+            import traceback
+            frames = sys._current_frames()
+            for t in p._threads:
+                print("STUCK", t.name, "".join(traceback.format_stack(frames.get(t.ident))) if t.ident in frames
+                      else "no frame", file=sys.stderr)
         self.assertEqual(p._threads, set())
         c.close()
 

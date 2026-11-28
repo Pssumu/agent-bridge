@@ -9,6 +9,7 @@
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -423,6 +424,63 @@ class SeatbeltBoundary(unittest.TestCase):
         os.chmod(locked, 0)
         self.addCleanup(os.chmod, locked, 0o755)
         self.assertFalse(plan.git_changes()["complete"])
+
+    def test_project_inside_git_metadata_refuses(self):
+        self.fixture()
+        self.git("init", "-q", self.i("repo"))
+        for inside in (self.i("repo", ".git", "hooks"), self.i("repo", ".git", "refs")):
+            with self.subTest(inside=inside):
+                with self.assertRaises(BridgeError) as cm:
+                    write_guard.SeatbeltGuard().prepare({"project": inside, "state": [], "tmp": self.tmp}, self.real)
+                self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
+    def test_hardlink_between_git_metadata_and_writable_file_refuses(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        os.link(self.i(".git", "config"), self.i("innocent.txt"))
+        with self.assertRaises(BridgeError) as cm:
+            self.guard()
+        self.assertEqual(cm.exception.details["hardlinks"], [self.i("innocent.txt")])
+
+    def test_bare_repo_hooks_path_and_config_include_are_protected(self):
+        self.fixture()
+        bare = self.i("store.git2")
+        self.git("init", "-q", "--bare", bare)
+        os.makedirs(self.i("bare-hooks"))
+        self.git("--git-dir", bare, "config", "core.hooksPath", os.path.join(self.project, "bare-hooks"))
+        self.git("init", "-q", self.i("w"))
+        with open(self.i("extra.gitconfig"), "w") as fh:
+            fh.write("[user]\n\tname = x\n")
+        self.git("config", "include.path", self.i("extra.gitconfig"), cwd=self.i("w"))
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("bare-hooks", "update")))
+        self.assertFalse(self.run_plan(plan, self.i("extra.gitconfig")))
+        self.assertTrue(self.run_plan(plan, self.i("w", "src.txt")))
+
+    def test_intermediate_link_in_hooks_path_is_protected(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        os.makedirs(self.i("real", "hooks"))
+        os.symlink("real", self.i("link"))
+        self.git("config", "core.hooksPath", "link/hooks")
+        plan = self.guard()
+        p = subprocess.run(plan.wrap(["/bin/rm", self.i("link")]), capture_output=True)
+        self.assertNotEqual(p.returncode, 0)                   # 中间链接本身换不掉
+        self.assertFalse(self.run_plan(plan, self.i("real", "hooks", "pre-commit")))
+
+    def test_fingerprint_does_not_open_fifos(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        os.mkfifo(self.i(".git", "weird-fifo"))
+        old = signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError("blocked")))
+        signal.alarm(10)
+        try:
+            out, complete, _ = write_guard.git_fingerprint([self.i(".git")])
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+        self.assertFalse(complete)
+        self.assertEqual(out[self.i(".git", "weird-fifo")][0], "s")
 
     def test_post_run_git_audit(self):
         """事后检查：沙箱拦住了就没有变化；沙箱外有人改了（模拟）就报出来。"""
@@ -848,6 +906,25 @@ class GuardInDispatch(unittest.TestCase):
         rc, out = self.run_impl()
         self.assert_refused_before_accepted(rc, out, "write_guard_unavailable")
         self.assertEqual(out[-1]["hardlinks"], [os.path.join(os.path.realpath(self.project), "linked")])
+
+    @unittest.skipUnless(USABLE, WHY)
+    def test_storage_error_after_launch_still_records_git_audit(self):
+        """执行方已经启动后桥接层写不进数据目录（模拟）：存储失败的回执路径里也做了 git 检查。"""
+        from agent_bridge import core
+        from agent_bridge.adapters import opencode
+        self.env.pop("AGENT_BRIDGE_SANDBOX_EXEC")
+        self.env.pop("FAKE_SCRIPT_LOG")
+        real_round = opencode.OpenCodeAdapter.run_round
+
+        def round_then_disk_full(adapter, req):
+            real_round(adapter, req)
+            raise core.StorageError("data_io_failed", "模拟写回复时磁盘满")
+        with mock.patch.object(opencode.OpenCodeAdapter, "run_round", round_then_disk_full):
+            rc, out = self.run_impl()
+        self.assertEqual(rc, 1, out)
+        rnd = self.meta(out[-1]["run_id"])["rounds"][0]
+        self.assertEqual(rnd["git_metadata"]["verified"], True)
+        self.assertEqual(rnd["git_metadata"]["count"], 0)
 
     @unittest.skipUnless(USABLE, WHY)
     def test_real_seatbelt_dispatch_records_guard(self):

@@ -485,6 +485,7 @@ def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, ar
     schema_path = skill_file(spec["schema"])
     n = len(meta["rounds"]) + 1
     rdir = mailbox.round_dir(run_dir, n)
+    write_scope.check_inside(rdir, run_dir)   # 先确认 rounds/ 和本轮目录没有被链接到 run 目录外面，再创建
     makedirs(rdir)
     rnd = {"n": n, "status": "preparing", "started": now_iso(), "model": model,
            "effort": effort, "attachments": []}
@@ -642,6 +643,7 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         progress["stage"] = "finished"
     except NeedsUser as exc:   # 只来自 pre_spawn 的范围复核：执行方没有启动
         _settle_marker(rnd, observed.get("cleanup"), launched=False)
+        before = None   # 路径已经指向别的目录：不做改动后快照，也不报告 changes
         result = None
         status, error, reply = "failed", {k: v for k, v in exc.to_event().items() if k != "event"}, None
     except (StorageError, OSError) as exc:
@@ -1009,8 +1011,12 @@ def _unverified_run_records(data_dir):
             meta = read_json(os.path.join(run_dir, "meta.json"))   # 缺失或 null → None
         except BridgeError:
             continue   # 读不了 / JSON 损坏：iter_metas 会报，不重复
-        if not isinstance(meta, dict) or not isinstance(meta.get("rounds"), list) or meta.get("run_id") != name:
+        if not isinstance(meta, dict) or not isinstance(meta.get("rounds"), list) or meta.get("run_id") != name \
+                or not all(isinstance(r, dict) for r in meta["rounds"]):
             found.append({"run_id": name, "code": "data_corrupt", "message": "有运行痕迹，但 meta.json 缺失或缺少关键字段"})
+        elif any(r.get("cleanup_pending") for r in meta["rounds"]) and meta.get("task") not in TASKS:
+            # 有待清理标记却认不出任务类型：判断不了是不是写入任务，按确认不了处理
+            found.append({"run_id": name, "code": "data_corrupt", "message": "有待清理标记，但任务类型缺失或无效"})
     return found
 
 

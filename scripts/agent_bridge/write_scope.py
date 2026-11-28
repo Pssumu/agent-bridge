@@ -121,10 +121,10 @@ def check_project(path, data_dir):
         raise BridgeError("project_not_allowed", f"{why}，不能作为写入任务的可写目录：{real}；"
                           "请让用户指定一个具体的项目目录", project_dir=real)
 
-    home = os.path.realpath(os.path.expanduser("~"))
+    home = canonical("~")   # 规范大小写：别名按前缀生成，/system/volumes/data 这种写法也要认出来
     if ident in _chain_identities(home):
         refuse("这是根目录、主目录或主目录的上级目录")
-    data_real = os.path.realpath(os.path.expanduser(data_dir))
+    data_real = canonical(data_dir)
     if ident in _chain_identities(data_real):
         refuse("这是数据目录本身或包含数据目录的目录")
     try:
@@ -165,13 +165,20 @@ def verify_project(registered, data_dir):
     return current
 
 
+def check_inside(path, run_dir):
+    """确认 path（可以还不存在）真的在 run_dir 下面：路径上已存在的各级（如 rounds/）没有被链接到别处。
+    返回真实路径。"""
+    expected = os.path.join(os.path.realpath(run_dir), os.path.relpath(path, run_dir))
+    if os.path.realpath(path) != expected:
+        raise StorageError("data_corrupt", f"本轮目录不在 run 目录里（被换成了指向别处的链接）：{path}",
+                           path=path, real=os.path.realpath(path), operation="round_dir")
+    return expected
+
+
 def make_round_tmp(rdir, run_dir):
     """本轮私有临时目录：以 0700 独占创建。已存在时只接受本用户拥有的真实目录（不跟随符号链接），再收紧权限。
     轮次目录必须真的在这个 run 的目录下面：rounds/ 或 rounds/NN 被换成指向别处的链接时拒绝。"""
-    expected = os.path.join(os.path.realpath(run_dir), os.path.relpath(rdir, run_dir))
-    if os.path.realpath(rdir) != expected:
-        raise StorageError("data_corrupt", f"本轮目录不在 run 目录里（被换成了指向别处的链接）：{rdir}",
-                           path=rdir, real=os.path.realpath(rdir), operation="mkdir_tmp")
+    expected = check_inside(rdir, run_dir)
     path = os.path.join(expected, TMP_NAME)   # 真实路径：系统沙箱按真实路径匹配
     try:
         try:

@@ -150,6 +150,14 @@ class WriteScopeNestedFirmlink(unittest.TestCase):
     def test_same_name_different_dir_is_not_an_alias(self):
         self.assertEqual(write_scope._aliases(self.SYS), [self.SYS])
 
+    def test_lowercase_data_volume_prefix_still_detected(self):
+        data = "/system/volumes/data/System/Library/AssetsV2"
+        if not os.path.isdir(data):
+            self.skipTest("文件系统大小写敏感")
+        with self.assertRaises(BridgeError) as cm:     # /System/Library 经 firmlink 包含这个数据目录
+            write_scope.check_project(self.SYS, data)
+        self.assertEqual(cm.exception.code, "project_not_allowed")
+
     def test_project_inside_data_dir_through_nested_firmlink_refused(self):
         with self.assertRaises(BridgeError) as cm:
             write_scope.check_project(os.path.join(self.SYS, "AssetsV2"), self.DATA_SYS)
@@ -642,9 +650,14 @@ class Phase3(unittest.TestCase):
         real_env = opencode.OpenCodeAdapter.env
         project = self.project
 
+        with open(os.path.join(project, "original.txt"), "w") as fh:
+            fh.write("x")
+
         def swap_env(adapter):
             os.rename(project, project + "-old")
             os.mkdir(project)
+            with open(os.path.join(project, "replacement.txt"), "w") as fh:
+                fh.write("y")
             return real_env(adapter)
 
         rc, out = self._inproc(["send", "--host", "claude", "--worker", "oc", "--task", "implement", "--project",
@@ -654,7 +667,33 @@ class Phase3(unittest.TestCase):
         final = out[-1]
         self.assertEqual((final["status"], final["error"]["code"]), ("failed", "write_scope_changed"), final)
         self.assertEqual(self.calls(), 0)
-        self.assertNotIn("cleanup_pending", self.meta(final["run_id"])["rounds"][0])
+        rnd = self.meta(final["run_id"])["rounds"][0]
+        self.assertNotIn("cleanup_pending", rnd)
+        self.assertNotIn("changes", final)             # 没启动：不拿替代目录做“改动后”快照
+        self.assertNotIn("changes", rnd)
+
+    def test_marker_with_missing_task_blocks_implement(self):
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_a = ev[-1]["run_id"]
+        self._plant_marker(run_a, None)
+        self.edit_meta(run_a, lambda m: m.pop("task"))
+        rc, ev = self.impl("b", project=self.other_project())
+        self.assertEqual((rc, ev[-1]["code"]), (3, "implement_state_unverified"), ev)
+        self.assertEqual([u["run_id"] for u in ev[-1]["unreadable"]], [run_a])
+
+    def test_rounds_dir_symlinked_outside_creates_nothing_there(self):
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+        outside = os.path.join(self.tmp, "outside")
+        rounds = os.path.join(self.data, "runs", run_id, "rounds")
+        shutil.move(rounds, outside)                   # rounds/ 换成指向外面的链接（外面还没有 02）
+        os.symlink(outside, rounds)
+        before_listing = sorted(os.listdir(outside))
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (2, "data_corrupt"), ev)
+        self.assertEqual(sorted(os.listdir(outside)), before_listing)
 
     def test_round_dir_symlink_refuses_resume_before_dispatch(self):
         self.script({"lines": oc_lines(IMPL_REPLY)})

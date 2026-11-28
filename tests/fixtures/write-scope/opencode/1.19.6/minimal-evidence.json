@@ -2,212 +2,929 @@
   "tool": "opencode 1.19.6 (Bun 1.4.4)",
   "date": "2026-11-28",
   "platform": "macOS 27.2.1 arm64",
-  "login": "DeepSeek API key（用户本人在专用状态根里 opencode auth login）",
-  "state_root": "<data_dir>/agent-state/opencode/（0700）",
-  "env": {
-    "XDG_DATA_HOME": "<state-root>/data",
-    "XDG_CONFIG_HOME": "<state-root>/config",
-    "XDG_CACHE_HOME": "<state-root>/cache",
-    "XDG_STATE_HOME": "<state-root>/state",
-    "OPENCODE_DB": "<state-root>/db/opencode.db",
-    "OPENCODE_DISABLE_MODELS_FETCH": "1",
-    "OPENCODE_DISABLE_AUTOUPDATE": "1",
-    "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
-    "OPENCODE_PURE": "1",
-    "OPENCODE_DISABLE_CLAUDE_CODE": "1",
-    "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
-    "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
-    "OPENCODE_CONFIG_CONTENT": "含 snapshot:false",
-    "HTTPS_PROXY 等": "本轮出站代理"
-  },
+  "method": "tests/observe_opencode_trial.py：bridge-implement agent（external_directory allow，bash/webfetch/task 等 deny）、snapshot:false、干净环境、严格 Seatbelt + 出站代理；每次只去掉一项重跑；以功能结果和状态根磁盘差异判定，拒绝日志（按 opencode 进程过滤、先校准）只用来解释",
   "minimal": {
-    "writable_leaves": [
-      "<state-root>/db",
-      "<state-root>/data/opencode/log",
-      "<state-root>/state/opencode",
-      "<state-root>/cache/opencode"
+    "writable": [
+      "--project",
+      "本轮 tmp",
+      "<state-root>/db/（OPENCODE_DB=db/opencode.db）",
+      "<state-root>/data/opencode/log/"
+    ],
+    "pre_provisioned_by_bridge": [
+      "<state-root>/state/opencode/（空目录，0700）",
+      "<state-root>/cache/opencode/bin/rg（从用户的 opencode 缓存复制；没有它 glob/grep 会去 github.com 下载，被出站代理拒绝）",
+      "<state-root>/db/（0700）"
     ],
     "read_only": [
       "<state-root>/data/opencode/auth.json（凭据）",
-      "<state-root>/config",
-      "<state-root>/data 的其余部分"
+      "<state-root>/config/",
+      "<state-root>/state/、cache/ 及 data/ 其余部分"
     ],
     "sysctls_extra": [
-      "hw.pagesize_compat",
-      "hw.optional.arm.FEAT_AES",
-      "hw.optional.arm.AdvSIMD",
-      "hw.optional.arm.FEAT_LSE",
-      "hw.optional.armv8_crc32",
-      "hw.optional.floatingpoint",
-      "kern.osproductversion"
+      "hw.pagesize_compat"
     ],
     "mach_services": [],
     "egress_hosts": [
       "api.deepseek.com"
+    ],
+    "harmless_noise": [
+      "Error starting FSEvents stream（文件监视器起不来：mach 服务被拒，不影响功能）"
     ]
   },
-  "trials": {
-    "broad(整个状态根可写，只有基础 sysctl)": "Bun 启动即崩溃（panic: Trap instruction），拒绝日志里是上面 7 个 sysctl",
-    "broad2(整个状态根可写 + 7 个 sysctl)": {
+  "ablation": {
+    "基线：4 个叶子 + 7 个 sysctl（git 项目，编辑 + 读项目外 + 续接）": {
       "round1": {
         "exit": 0,
-        "reply": [
-          "ok"
-        ]
+        "tools": [
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "edit",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "stderr_tail": "error: Error starting FSEvents stream\n"
       },
       "round2": {
         "exit": 0,
-        "reply": [
-          "ok"
+        "tools": [
+          [
+            "write",
+            "completed"
+          ]
         ],
         "same_session": true
       },
-      "egress_allowed": 3,
-      "egress_other": [],
-      "write_denials": []
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.maxfilesperproc",
+        "net.routetable.0.0.3.0",
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.perflevel0.physicalcpu_max"
+      ]
     },
-    "narrow1(db/state/cache，data 只读)": {
+    "去掉 sysctl hw.optional.arm.AdvSIMD（只跑首轮）": {
       "round1": {
-        "exit": 1,
-        "reply": []
+        "exit": 0,
+        "tools": [],
+        "stderr_tail": ""
       },
       "round2": null,
-      "egress_allowed": 0,
-      "egress_other": [],
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
+      ]
+    },
+    "去掉 sysctl hw.optional.arm.FEAT_AES（只跑首轮）": {
+      "round1": {
+        "exit": 0,
+        "tools": [],
+        "stderr_tail": ""
+      },
+      "round2": null,
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.FEAT_AES",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
+      ]
+    },
+    "去掉 sysctl hw.optional.arm.FEAT_LSE（只跑首轮）": {
+      "round1": {
+        "exit": 0,
+        "tools": [],
+        "stderr_tail": ""
+      },
+      "round2": null,
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_LSE",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs"
+      ]
+    },
+    "去掉 sysctl hw.optional.armv8_crc32（只跑首轮）": {
+      "round1": {
+        "exit": 0,
+        "tools": [],
+        "stderr_tail": ""
+      },
+      "round2": null,
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
+      ]
+    },
+    "去掉 sysctl hw.optional.floatingpoint（只跑首轮）": {
+      "round1": {
+        "exit": 0,
+        "tools": [],
+        "stderr_tail": ""
+      },
+      "round2": null,
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
+      ]
+    },
+    "去掉 sysctl hw.pagesize_compat（只跑首轮）": {
+      "round1": {
+        "exit": -5,
+        "tools": [],
+        "stderr_tail": " link below:\n\n https://bun.report/1.4.4/Ma138afee6AggggCml5KAbCol5k/C\n\ncurl: (22) The requested URL returned error: 403\n"
+      },
+      "round2": null,
+      "egress": [
+        "deny bun.report:443 only CONNECT <registered host>:443 is allowed"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": []
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.pagesize_compat",
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "kern.bootargs",
+        "kern.iossupportversion",
+        "kern.osvariant_status",
+        "security.mac.lockdown_mode_state"
+      ]
+    },
+    "去掉 sysctl kern.osproductversion（只跑首轮）": {
+      "round1": {
+        "exit": 0,
+        "tools": [],
+        "stderr_tail": ""
+      },
+      "round2": null,
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "kern.osproductversion",
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs"
+      ]
+    },
+    "让 cache/opencode 只读（rg 还没放好时）": {
+      "round1": {
+        "exit": 0,
+        "tools": [
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "edit",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "stderr_tail": "error: Error starting FSEvents stream\n"
+      },
+      "round2": {
+        "exit": 0,
+        "tools": [
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "same_session": true
+      },
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.maxfilesperproc",
+        "net.routetable.0.0.3.0",
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.perflevel0.physicalcpu_max"
+      ]
+    },
+    "让 data/opencode/log 只读（rg 还没放好时）": {
+      "round1": {
+        "exit": 1,
+        "tools": [],
+        "stderr_tail": "nknown: FileSystem.open (<state-root>/data/opencode/log/opencode.log)\n"
+      },
+      "round2": null,
+      "egress": [],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": []
+      },
       "write_denials": [
         "file-write-data <state-root>/data/opencode/log/opencode.log"
-      ]
-    },
-    "narrow2(+ data/opencode/log)": {
-      "round1": {
-        "exit": 0,
-        "reply": [
-          "ok"
-        ]
-      },
-      "round2": {
-        "exit": 0,
-        "reply": [
-          "ok"
-        ],
-        "same_session": true
-      },
-      "egress_allowed": 3,
-      "egress_other": [],
-      "write_denials": []
-    },
-    "minimal(db + log，叶子已存在)": {
-      "round1": {
-        "exit": 0,
-        "reply": [
-          "ok"
-        ]
-      },
-      "round2": {
-        "exit": 0,
-        "reply": [
-          "ok"
-        ],
-        "same_session": true
-      },
-      "egress_allowed": 3,
-      "egress_other": [],
-      "write_denials": []
-    },
-    "cold(state/cache/db 清空)": {
-      "round1": {
-        "exit": 1,
-        "reply": []
-      },
-      "round2": null,
-      "egress_allowed": 0,
-      "egress_other": [],
-      "write_denials": [
-        "file-write-create <state-root>/cache/opencode",
-        "file-write-create <state-root>/state/opencode"
-      ]
-    },
-    "cold2(预建空的 state/opencode、cache/opencode)": {
-      "round1": {
-        "exit": 1,
-        "reply": []
-      },
-      "round2": null,
-      "egress_allowed": 0,
-      "egress_other": [],
-      "write_denials": [
-        "file-write-create <state-root>/cache/opencode/bin"
-      ]
-    },
-    "leaves(四个叶子，冷启动)": {
-      "round1": {
-        "exit": 0,
-        "reply": [
-          "ok"
-        ]
-      },
-      "round2": {
-        "exit": 0,
-        "reply": [
-          "ok"
-        ],
-        "same_session": true
-      },
-      "egress_allowed": 3,
-      "egress_other": [],
-      "write_denials": []
-    },
-    "edit(非 git 项目，用编辑工具改文件)": {
-      "round1": {
-        "exit": 0,
-        "reply": [
-          "ok"
-        ]
-      },
-      "round2": null,
-      "egress_allowed": 2,
-      "egress_other": [],
-      "write_denials": [],
-      "files": {
-        "hello.py": "print('hi')\nprint(\"bye\")\n",
-        "notes.txt": "done"
-      }
-    },
-    "edit-git(git 项目)": {
-      "round1": {
-        "exit": 1,
-        "reply": []
-      },
-      "round2": null,
-      "egress_allowed": 0,
-      "egress_other": [
-        "2026-11-28T05:12:10 deny api.deepseek.com:443 TLS SNI None does not match"
       ],
-      "write_denials": [
-        "file-write-create <state-root>/data/opencode/snapshot"
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
       ]
     },
-    "edit-git-nosnap(git 项目 + snapshot:false)": {
+    "让 db 只读（rg 还没放好时）": {
       "round1": {
-        "exit": 0,
-        "reply": [
-          "ok"
-        ]
+        "exit": 1,
+        "tools": [],
+        "stderr_tail": "\u001b[91m\u001b[1mError: \u001b[0mUnexpected error\n\nFailed query: PRAGMA wal_checkpoint(PASSIVE)\nparams: \n"
       },
       "round2": null,
-      "egress_allowed": 2,
-      "egress_other": [],
+      "egress": [],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": []
+      },
+      "write_denials": [
+        "file-write-data <state-root>/db/opencode.db",
+        "file-write-data <state-root>/db/opencode.db-wal"
+      ],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
+      ]
+    },
+    "让 state/opencode 只读（rg 还没放好时）": {
+      "round1": {
+        "exit": 0,
+        "tools": [
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "glob",
+            "error"
+          ],
+          [
+            "edit",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "stderr_tail": "error: Error starting FSEvents stream\n"
+      },
+      "round2": {
+        "exit": 0,
+        "tools": [
+          [
+            "glob",
+            "error"
+          ],
+          [
+            "read",
+            "error"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "same_session": true
+      },
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443",
+        "deny github.com:443 only CONNECT <registered host>:443 is allowed",
+        "allow api.deepseek.com:443",
+        "deny github.com:443 only CONNECT <registered host>:443 is allowed"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
       "write_denials": [],
-      "files": {
-        "hello.py": "print('hi')\nprint(\"bye\")\n",
-        "notes.txt": "done\n"
-      }
+      "sysctl_denials": [
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.maxfilesperproc",
+        "net.routetable.0.0.3.0",
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.perflevel0.physicalcpu_max"
+      ]
+    },
+    "基线 + 强制 glob/grep（rg 没放好）": {
+      "round1": {
+        "exit": 0,
+        "tools": [
+          [
+            "glob",
+            "error"
+          ],
+          [
+            "glob",
+            "error"
+          ],
+          [
+            "grep",
+            "error"
+          ]
+        ],
+        "stderr_tail": ""
+      },
+      "round2": null,
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443",
+        "deny github.com:443 only CONNECT <registered host>:443 is allowed"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
+      ]
+    },
+    "放好 rg 后：基线 + glob/grep": {
+      "round1": {
+        "exit": 0,
+        "tools": [
+          [
+            "glob",
+            "completed"
+          ],
+          [
+            "grep",
+            "completed"
+          ]
+        ],
+        "stderr_tail": ""
+      },
+      "round2": null,
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
+      ]
+    },
+    "放好 rg 后：cache/opencode 只读 + glob/grep": {
+      "round1": {
+        "exit": 0,
+        "tools": [
+          [
+            "glob",
+            "completed"
+          ],
+          [
+            "grep",
+            "completed"
+          ]
+        ],
+        "stderr_tail": ""
+      },
+      "round2": null,
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "hw.ephemeral_storage",
+        "hw.optional.arm.AdvSIMD_HPFPCvt",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.bootargs",
+        "kern.iossupportversion"
+      ]
+    },
+    "只加 hw.pagesize_compat（4 个叶子可写，完整流程）": {
+      "round1": {
+        "exit": 0,
+        "tools": [
+          [
+            "glob",
+            "completed"
+          ],
+          [
+            "grep",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "edit",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "stderr_tail": "error: Error starting FSEvents stream\n"
+      },
+      "round2": {
+        "exit": 0,
+        "tools": [
+          [
+            "grep",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "same_session": true
+      },
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "kern.osproductversion",
+        "hw.ephemeral_storage",
+        "hw.optional.arm.FEAT_AES",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_LSE",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max"
+      ]
+    },
+    "只加 hw.pagesize_compat，只有 db 和 log 可写（完整流程）": {
+      "round1": {
+        "exit": 0,
+        "tools": [
+          [
+            "glob",
+            "completed"
+          ],
+          [
+            "grep",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "edit",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "stderr_tail": "error: Error starting FSEvents stream\n"
+      },
+      "round2": {
+        "exit": 0,
+        "tools": [
+          [
+            "grep",
+            "completed"
+          ],
+          [
+            "glob",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "same_session": true
+      },
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "kern.osproductversion",
+        "hw.optional.arm.FEAT_AES",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_LSE",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max",
+        "kern.maxfilesperproc"
+      ]
+    },
+    "同上，冷启动（桥接层预建目录、放好 rg）": {
+      "round1": {
+        "exit": 0,
+        "tools": [
+          [
+            "glob",
+            "completed"
+          ],
+          [
+            "grep",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "read",
+            "completed"
+          ],
+          [
+            "edit",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "stderr_tail": "error: Error starting FSEvents stream\n"
+      },
+      "round2": {
+        "exit": 0,
+        "tools": [
+          [
+            "grep",
+            "completed"
+          ],
+          [
+            "write",
+            "completed"
+          ]
+        ],
+        "same_session": true
+      },
+      "egress": [
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443",
+        "allow api.deepseek.com:443"
+      ],
+      "state_diff": {
+        "added": [
+          "db/opencode.db",
+          "db/opencode.db-shm",
+          "db/opencode.db-wal"
+        ],
+        "deleted": [],
+        "modified": [
+          "data/opencode/log/opencode.log",
+          "db"
+        ]
+      },
+      "write_denials": [],
+      "sysctl_denials": [
+        "kern.osproductversion",
+        "hw.ephemeral_storage",
+        "hw.optional.arm.FEAT_AES",
+        "hw.optional.arm.FEAT_DotProd",
+        "hw.optional.arm.FEAT_FP16",
+        "hw.optional.arm.FEAT_FRINTTS",
+        "hw.optional.arm.FEAT_JSCVT",
+        "hw.optional.arm.FEAT_LSE",
+        "hw.optional.arm.FEAT_SHA3",
+        "hw.perflevel0.physicalcpu_max",
+        "hw.perflevel1.physicalcpu_max",
+        "hw.perflevel2.physicalcpu_max"
+      ]
     }
-  },
-  "notes": [
-    "所有 mach-lookup（诊断、目录服务、钥匙串、通知中心等）都被拒但不影响功能：Bun 自带证书库，TLS 不需要系统服务",
-    "其余被拒的 sysctl（hw.perflevel*、kern.bootargs、security.mac.lockdown_mode_state 等）不影响功能，不放行",
-    "首轮和续接是两个独立进程（跨进程续接），续接会话 ID 一致",
-    "git 项目里 opencode 默认会写 data/opencode/snapshot；用 snapshot:false 关掉，不放开这个目录"
-  ]
+  }
 }

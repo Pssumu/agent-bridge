@@ -15,17 +15,9 @@ from .runner import run_stream
 from .spec import AdapterSpec, TaskSpec, VersionPolicy
 
 
-SANDBOX_APPLY_FAILED = "sandbox_apply: Operation not permitted"
-SANDBOX_EXEC_EXIT = 71   # sandbox-exec 套不上沙箱时的退出码（EX_OSERR）
-SANDBOX_EXEC = "/usr/bin/sandbox-exec"
-# 只给测试用：AGENT_BRIDGE_TESTING=1 时才允许把 sandbox-exec 换成假的，避免继承来的变量改变生产行为
-TEST_SANDBOX_ENV = "AGENT_BRIDGE_SANDBOX_EXEC"
-
-
-def sandbox_exec_path():
-    if os.environ.get("AGENT_BRIDGE_TESTING") == "1" and os.environ.get(TEST_SANDBOX_ENV):
-        return os.environ[TEST_SANDBOX_ENV]
-    return SANDBOX_EXEC
+# sandbox-exec 的位置、退出码和测试替换规则与写入保护共用（见 seatbelt.py）
+from ..seatbelt import (SANDBOX_APPLY_FAILED, SANDBOX_EXEC, SANDBOX_EXEC_EXIT, TEST_SANDBOX_ENV,  # noqa: E402,F401
+                        sandbox_exec_path)
 
 
 def probe_nested_sandbox():

@@ -136,6 +136,10 @@ def run_stream(req, cmd, env, on_event):
     """启动执行方并跑完一轮，返回 StreamRun。父进程被中断时，停止执行方、记好终止状态后原样抛出
     （终止状态同时写进 req.observed，供调用方在中断路径里记录）。"""
     run = StreamRun(req)
+    guard = getattr(req, "guard", None)
+    if guard is not None:   # 写入保护：命令外面套一层（如 sandbox-exec），TMPDIR 等指向本轮私有 tmp
+        cmd = guard.wrap(cmd)
+        env = guard.env(env)
     limits = dict(DEFAULT_LIMITS, **(getattr(req, "limits", None) or {}))
     events = queue.Queue(maxsize=QUEUE_MAX)
     done = {"stdout": threading.Event(), "stderr": threading.Event()}

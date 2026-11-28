@@ -35,6 +35,8 @@ class RoundRequest:
     tmp_dir: Optional[str] = None
     # 紧挨着 Popen 之前调用（日志已打开、命令和环境已准备好）；抛异常则不启动执行方。写入任务用它最后复核范围
     pre_spawn: Optional[Callable[[], None]] = None
+    # 写入任务本轮的写入保护方案（write_guard.GuardPlan，预检已通过）：运行器用它包装命令、补 TMPDIR 等
+    guard: Optional[object] = None
 
 
 @dataclass

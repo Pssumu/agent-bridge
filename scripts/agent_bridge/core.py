@@ -14,7 +14,7 @@ import os
 import secrets
 import shutil
 
-from . import convert, mailbox, write_scope
+from . import convert, mailbox, write_guard, write_scope
 from .adapters import get_adapter
 from .adapters.base import RoundRequest
 from .adapters.runner import CLEAN_STATES, group_state
@@ -449,6 +449,7 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     try:
         rnd, rdir, n, task, schema_path, prompt, new_entries = _prepare_round(
             cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort)
+        plan = _prepare_guard(meta, rnd, rdir, adapter) if task == "implement" else None
         rnd["status"] = "running"
         meta["status"] = "running"
         timeout_min = _timeout_minutes(cfg, args)
@@ -460,8 +461,10 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
             "event": "accepted", "run_id": meta["run_id"], "round": n, "worker": meta["worker"], "task": task,
             "model": model, "effort": effort, "run_dir": run_dir,
             "timeout_minutes": timeout_min,
-            "warnings": list(warnings) + [w for e in new_entries for w in e.get("warnings", [])][:5],
+            "warnings": (list(warnings) + (plan.warnings if plan else []) +
+                         [w for e in new_entries for w in e.get("warnings", [])])[:8],
             **({"write_scope": rnd["write_scope"]} if rnd.get("write_scope") else {}),
+            **({"write_guard": rnd["write_guard"]} if rnd.get("write_guard") else {}),
         })
     except BaseException as exc:
         del meta["rounds"][saved_rounds:]
@@ -473,9 +476,21 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     progress["accepted"] = True
     try:
         return _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min,
-                         model, effort, progress, data_dir)
+                         model, effort, progress, data_dir, plan)
     except (StorageError, OSError) as exc:
         return _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress)
+
+
+def _prepare_guard(meta, rnd, rdir, adapter):
+    """写入任务的系统级写入保护：本轮 tmp 建好之后、派发登记之前，用本轮实际策略做预检。
+    失败原样抛出（accepted 之前，走派发前回滚）。adapter 还没声明写入保护（第 4 步前）时返回 None。"""
+    tspec = adapter.spec.tasks.get("implement")
+    if not tspec or not tspec.write_guard:
+        return None
+    guard = write_guard.get_guard(tspec.write_guard, meta["worker"])
+    plan = guard.prepare(rnd["write_scope"], rdir, tspec.guard_params, SKIP_DIRS)
+    rnd["write_guard"] = plan.describe()
+    return plan
 
 
 def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort):
@@ -589,7 +604,7 @@ def _settle_marker(rnd, cleanup, launched):
 
 
 def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min, model, effort,
-              progress, data_dir=None):
+              progress, data_dir=None, plan=None):
     expected = meta.get("native_session_id")
     reply_tmp = os.path.join(rdir, "reply.tmp.json")
 
@@ -635,6 +650,7 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         # 写入任务：日志打开、命令准备好之后，紧挨着 Popen 再复核一次可写目录（被换掉就不启动）
         pre_spawn=(lambda: write_scope.verify_project(meta["write_scope"]["project"], data_dir))
         if task == "implement" else None,
+        guard=plan,
     )
     before = _snapshot(meta["project_dir"]) if task == "implement" else None
     progress["stage"] = "launching"

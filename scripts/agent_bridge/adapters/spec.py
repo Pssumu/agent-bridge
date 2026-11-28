@@ -17,10 +17,18 @@ ISOLATION_KINDS = ("sandbox", "tool_permissions")   # 系统沙箱 / 执行方�
 REPLY_PROTOCOLS = ("enforced_schema", "text_json")   # 执行方强制 schema / 桥接层从文本里取 JSON
 
 
+WRITE_GUARDS = ("seatbelt", "native_sandbox")   # 写入任务的系统级写入保护后端（见 write_guard.py）
+
+
 @dataclass(frozen=True)
 class TaskSpec:
     isolation: str        # ISOLATION_KINDS 之一：这个任务的读写边界靠什么保证（静态机制，不代表当前环境已验证）
     launch: str           # 权限启动配置（给人看的说明：参数、权限预设）
+    # 只用于 implement：系统级写入保护后端（WRITE_GUARDS 之一）。第 4 步逐个 adapter 验收后才填；
+    # 在那之前为 None 的 implement 沿用 0.4.0 行为（第 4 步起改为拒绝）。
+    write_guard: str = None
+    # 后端参数（观测得出、按执行方 + 版本登记）：{"mach_services": (...), "sysctls": (...), "outbound": (...)}
+    guard_params: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -84,6 +92,8 @@ def build_registry(classes):
                 raise RegistryError(f"adapter {spec.id} 声明了未知任务 {task}")
             if not isinstance(tspec, TaskSpec) or tspec.isolation not in ISOLATION_KINDS or not tspec.launch:
                 raise RegistryError(f"adapter {spec.id} 的任务 {task} 缺隔离机制或权限启动配置")
+            if tspec.write_guard is not None and (task != "implement" or tspec.write_guard not in WRITE_GUARDS):
+                raise RegistryError(f"adapter {spec.id} 的任务 {task} 声明了不支持的写入保护 {tspec.write_guard}")
         if spec.reply_protocol not in REPLY_PROTOCOLS:
             raise RegistryError(f"adapter {spec.id} 的回复协议不对：{spec.reply_protocol}")
         policy = spec.version_policy

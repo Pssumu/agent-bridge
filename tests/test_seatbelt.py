@@ -259,6 +259,42 @@ class SeatbeltBoundary(unittest.TestCase):
                 self.guard()
         self.assertEqual(cm.exception.code, "write_guard_unavailable")
 
+    def run_plan(self, plan, path):
+        """在写入保护方案里往 path 写一个文件（需要时建父目录），返回是否成功。"""
+        p = subprocess.run(plan.wrap(["/bin/sh", "-c", 'mkdir -p "$(dirname "$1")" 2>/dev/null; printf x > "$1"', "sh",
+                                      path]), env=plan.env(os.environ), capture_output=True)
+        return p.returncode == 0
+
+    def test_git_metadata_is_never_writable(self):
+        """用户决定：项目里所有层级的 .git 都不能写（hooks / config 会在用户下次执行 git 时在沙箱外运行）。"""
+        self.fixture()
+        subprocess.run(["git", "init", "-q", self.project], check=True)
+        os.makedirs(self.i("sub"))
+        subprocess.run(["git", "init", "-q", self.i("sub")], check=True)
+        plan = self.guard()
+        self.assertIn(".git（所有层级）", plan.describe()["protected"])
+        for rel in (".git/hooks/pre-commit", ".git/config", "sub/.git/config", "fresh/.git/HEAD"):
+            with self.subTest(rel=rel):
+                before = state_of(self.i(rel))
+                self.assertFalse(self.run_plan(plan, self.i(rel)), rel)
+                self.assertEqual(state_of(self.i(rel)), before)
+        for rel in (".gitignore", "a.git.txt", "sub/ok.txt", ".github/workflow.yml"):
+            with self.subTest(rel=rel):
+                self.assertTrue(self.run_plan(plan, self.i(rel)), rel)
+
+    def test_hooks_path_inside_project_is_protected(self):
+        self.fixture()
+        subprocess.run(["git", "init", "-q", self.project], check=True)
+        subprocess.run(["git", "-C", self.project, "config", "core.hooksPath", ".husky"], check=True)
+        os.makedirs(self.i(".husky"))
+        plan = self.guard()
+        self.assertIn(".husky（core.hooksPath）", plan.describe()["protected"])
+        self.assertFalse(self.run_plan(plan, self.i(".husky", "pre-commit")))
+        self.assertTrue(self.run_plan(plan, self.i("src.txt")))
+        # 指向项目外的 hooksPath：本来就写不了，不另加规则
+        subprocess.run(["git", "-C", self.project, "config", "core.hooksPath", self.outside], check=True)
+        self.assertEqual(self.guard().describe()["protected"], [".git（所有层级）"])
+
     def test_registered_identity_must_match(self):
         st = os.stat(self.project)
         with self.assertRaises(BridgeError) as cm:
@@ -378,6 +414,18 @@ class ProfileBuilding(unittest.TestCase):
         self.assertNotIn("network", plain)
         self.assertNotIn("mach-lookup", plain)
         self.assertNotIn("iokit", plain)
+
+    def test_regex_paths(self):
+        self.assertEqual(seatbelt.regex_path("/a/p.x(1)+[b]"), "/a/p\\.x\\(1\\)\\+\\[b\\]")
+        for bad in ('/a/"b', "/a/\nb"):
+            with self.assertRaises(BridgeError):
+                seatbelt.regex_path(bad)
+        with self.assertRaises(BridgeError):
+            seatbelt.build_profile([self.tmp], deny_regexes=['^/x"'])
+        p = seatbelt.build_profile([self.tmp], deny_regexes=["^/x/\\.git"], deny_subpaths=[self.tmp + "/h"])
+        lines = p.splitlines()
+        self.assertGreater(lines.index('(deny file-write* (regex #"^/x/\\.git"))'),
+                           next(i for i, l in enumerate(lines) if l.startswith("(allow file-write*")))   # 拒绝写在放行之后
 
     def test_escaping(self):
         self.assertEqual(seatbelt.sbpl_string('a"b\\c'), '"a\\"b\\\\c"')

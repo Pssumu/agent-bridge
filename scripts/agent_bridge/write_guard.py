@@ -15,6 +15,7 @@
 """
 
 import os
+import subprocess
 from dataclasses import dataclass, field
 
 from . import egress_proxy, seatbelt
@@ -71,6 +72,28 @@ def _unavailable(message, **details):
     return BridgeError("write_guard_unavailable", message, **details)
 
 
+def git_protections(project):
+    """项目里不能让执行方写的 git 位置（用户决定，2026-11-28）：git 会在用户下次执行 git 命令时、在沙箱外自动运行
+    其中的程序（hooks、config 里的 core.fsmonitor / core.hooksPath / 别名 / filter 等），还能改远程地址和历史。
+    - 项目里所有层级的 .git（目录或文件；含新建）；
+    - core.hooksPath 指向项目里的目录时（如 husky 的 .husky/），那个目录。
+    返回 (正则列表, 目录列表, 给人看的说明)。"""
+    regexes = [f"^{seatbelt.regex_path(project)}/(.*/)?\\.git(/|$)"]
+    subpaths, shown = [], [".git（所有层级）"]
+    try:
+        p = subprocess.run(["git", "-C", project, "config", "--get", "core.hooksPath"], capture_output=True,
+                           text=True, timeout=5, stdin=subprocess.DEVNULL)
+        hooks = p.stdout.strip() if p.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        hooks = ""
+    if hooks:
+        path = os.path.realpath(os.path.join(project, os.path.expanduser(hooks)))
+        if path != project and os.path.commonpath([path, project]) == project:
+            subpaths.append(path)
+            shown.append(os.path.relpath(path, project) + "（core.hooksPath）")
+    return regexes, subpaths, shown
+
+
 class SeatbeltGuard:
     kind = "seatbelt"
 
@@ -103,16 +126,18 @@ class SeatbeltGuard:
                 except egress_proxy.ProxyConfigError as exc:
                     raise BridgeError("proxy_config_invalid", str(exc)) from None
                 proxy.start()
+            deny_regexes, deny_subpaths, protected = git_protections(scope["project"])
             profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
                                              sysctls=params.get("sysctls", ()),
-                                             proxy_port=proxy.port if proxy else None)
+                                             proxy_port=proxy.port if proxy else None,
+                                             deny_regexes=deny_regexes, deny_subpaths=deny_subpaths)
             seatbelt.preflight(profile, roots, probe_dir, proxy_port=proxy.port if proxy else None)
             same_roots()
         except BaseException:
             if proxy is not None:
                 proxy.stop()
             raise
-        detail = {"backend": "sandbox-exec", "roots": roots}
+        detail = {"backend": "sandbox-exec", "roots": roots, "protected": protected}
         if proxy is not None:
             detail["egress"] = proxy.describe()
         # 启动前（pre_spawn）只再核对目录身份（不到 1 毫秒），不重扫硬链接：派发前到启动之间新出现的

@@ -20,6 +20,7 @@ Seatbelt 按路径判断：可写根里**事先存在**的、和根外文件共�
 import errno
 import json
 import os
+import re
 import secrets
 import socket
 import stat
@@ -78,12 +79,24 @@ def _real_dir(path):
     return path
 
 
-def build_profile(write_roots, mach_services=(), sysctls=(), proxy_port=None):
+_REGEX_META = re.compile(r"([.\[\]()*+?{}^$|\\])")
+
+
+def regex_path(path):
+    """把路径放进 SBPL 正则（#"..."）：转义正则元字符；含双引号或控制字符的路径直接拒绝（不尝试转义）。"""
+    if not isinstance(path, str) or '"' in path or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path):
+        raise ProfileError("要保护的路径里有双引号或控制字符，无法安全写进沙箱策略", value=repr(path)[:200])
+    return _REGEX_META.sub(r"\\\1", path)
+
+
+def build_profile(write_roots, mach_services=(), sysctls=(), proxy_port=None, deny_regexes=(), deny_subpaths=()):
     """生成默认拒绝的 SBPL profile。
 
     write_roots：可写目录（必须是已存在的真实路径，原样写进策略）。
     mach_services：允许 mach-lookup 的全局服务名（观测得出，逐项登记）。
     sysctls：在 BASE_SYSCTLS 之外允许读取的 sysctl 名。
+    deny_regexes / deny_subpaths：写在放行规则之后、优先生效的拒绝写入规则（例如项目里所有层级的 .git
+    和 hooks 目录）。实测（macOS 27.2）后写的 deny 会盖过前面对整个项目的 allow。
     proxy_port：桥接层出站代理（egress_proxy.py）在 127.0.0.1 上的端口。给了就只放行连这一个本机端口；
     其余网络（外网、其他本机端口、Unix socket、DNS）一律拒绝——Seatbelt 只能按端口、不能按目标主机限制，
     所以“只能到达模型 API”由出站代理按主机名把关。"""
@@ -109,6 +122,12 @@ def build_profile(write_roots, mach_services=(), sysctls=(), proxy_port=None):
     ]
     if mach_services:
         lines.append("(allow mach-lookup (global-name " + " ".join(sbpl_string(s) for s in mach_services) + "))")
+    for pattern in deny_regexes:
+        if '"' in pattern or any(ord(c) < 0x20 or ord(c) == 0x7f for c in pattern):
+            raise ProfileError("拒绝规则里有双引号或控制字符", value=repr(pattern)[:200])
+        lines.append(f'(deny file-write* (regex #"{pattern}"))')
+    for path in deny_subpaths:
+        lines.append(f"(deny file-write* (subpath {sbpl_string(path)}))")
     if proxy_port is not None:
         if isinstance(proxy_port, bool) or not isinstance(proxy_port, int) or not 0 < proxy_port < 65536:
             raise ProfileError("出站代理端口不对", port=proxy_port)

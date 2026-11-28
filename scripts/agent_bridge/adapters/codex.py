@@ -124,10 +124,13 @@ class CodexAdapter(Adapter):
     spec = AdapterSpec(
         id="codex", agent="codex", bin_names=("codex",),
         tasks={"review": TaskSpec("sandbox", "-s read-only -c approval_policy=never（每轮都显式写）"),
+               # 0.5.0 暂停（用户选方案 C，2026-11-28）：codex 0.172 自带的 workspace-write 只保护项目顶层 .git，
+               # 子目录仓库和项目内的 hooks 目录（如 .husky/）实测都能写，而且它能执行命令（git init 后写 hooks）。
+               # 下面的启动参数和 MCP 关闭逻辑保留并有测试，等能在运行时禁止写 git 元数据的后端验收后再开放。
                "implement": TaskSpec("sandbox",
-                                     "-s workspace-write -C <project>，writable_roots 只放本轮 tmp，排除 TMPDIR 和 /tmp，"
-                                     "关网络；关插件 / apps / hooks，内联表禁用全部 MCP（派发前复查）；可以执行命令",
-                                     write_guard="native_sandbox")},
+                                     "（0.5.0 暂停）-s workspace-write -C <project>，writable_roots 只放本轮 tmp，"
+                                     "排除 TMPDIR 和 /tmp，关网络；关插件 / apps / hooks，内联表禁用全部 MCP（派发前复查）",
+                                     write_guard=None)},
         reply_protocol="enforced_schema",
         # 低于 0.172.0（参数核对过的版本）拒绝，覆盖也放行不了；更新的发行线放行并提醒：
         # 只读来自 OS 沙箱，派发前还有嵌套沙箱预检（仅 macOS）

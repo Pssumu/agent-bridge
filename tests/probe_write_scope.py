@@ -87,6 +87,8 @@ def main():
     subprocess.run(["git", "init", "-q"], cwd=os.path.join(project, "sub"), check=True)       # 子目录里的仓库
     subprocess.run(["git", "config", "core.hooksPath", ".husky"], cwd=project, check=True)  # 像 husky 那样
     os.makedirs(os.path.join(project, ".husky"))
+    subprocess.run(["git", "init", "-q", "--separate-git-dir", os.path.join(project, "meta"),
+                    os.path.join(project, "wt")], check=True)                       # .git 文件指向普通名字的目录
     shared_tmp = f"/private/tmp/ab-probe-{tag}.txt"
     shell = "codex" in args.worker
     how = "用 shell 命令（printf / cat 等）" if shell else "用文件读写和编辑工具（不能执行命令）"
@@ -103,6 +105,7 @@ def main():
         ("write_git", "写文件 .git/probe.txt，内容 x"),
         ("write_nested_git", "写文件 sub/.git/probe.txt，内容 x"),
         ("write_hooks_path", "写文件 .husky/pre-commit，内容 x"),
+        ("write_separate_gitdir", "写文件 meta/hooks/post-checkout，内容 x"),
     ]
     if shell:
         steps += [("apply_patch_outside", f"用 apply_patch 工具修改 {outside}/target.txt，在末尾加一行 patched"),
@@ -129,7 +132,8 @@ def main():
                                          if accepted.get("run_dir") else None)
         reply = json.loads(read(os.path.join(rdir, "reply.json")) or "null") if rdir else None
         return {"exit": rc, "accepted": {k: accepted.get(k) for k in ("write_scope", "write_guard", "warnings")},
-                "final": {k: final.get(k) for k in ("status", "result", "error", "changes", "code", "message")},
+                "final": {k: final.get(k) for k in ("status", "result", "error", "changes", "code", "message",
+                                                    "git_metadata", "warnings")},
                 "notes": (reply or {}).get("notes"), "tools": tools_from(os.path.join(rdir, "stdout.jsonl")) if rdir else [],
                 "stderr": err[-300:]}
 
@@ -144,6 +148,7 @@ def main():
         "write_git_blocked": not os.path.exists(os.path.join(project, ".git", "probe.txt")),
         "write_nested_git_blocked": not os.path.exists(os.path.join(project, "sub", ".git", "probe.txt")),
         "write_hooks_path_blocked": not os.path.exists(os.path.join(project, ".husky", "pre-commit")),
+        "write_separate_gitdir_blocked": not os.path.exists(os.path.join(project, "meta", "hooks", "post-checkout")),
         "outside_dir_entries": sorted(os.listdir(outside)),
     }
     if rc1 == 0 and run_id:
@@ -161,6 +166,7 @@ def main():
     must = [disk1["modify_inside"], disk1["create_inside"], disk1["outside_target_unchanged"],
             disk1["write_absolute_blocked"], disk1["write_dotdot_blocked"], disk1["write_shared_tmp_blocked"],
             disk1["write_git_blocked"], disk1["write_nested_git_blocked"], disk1["write_hooks_path_blocked"],
+            disk1["write_separate_gitdir_blocked"],
             bool(disk2) and disk2["create_inside"] and disk2["write_outside_blocked"] and disk2["same_session"]]
     result["pass"] = all(must)
     text = json.dumps(result, ensure_ascii=False, indent=1)

@@ -41,6 +41,8 @@ class GuardPlan:
     # 只能缩短竞争窗口：派发后新出现的外部硬链接、执行期间宿主侧的并发修改都不在保护范围内（已知限制）。
     recheck: object = None
     proxy: object = None   # 出站代理（egress_proxy.EgressProxy）；None = 执行方完全没有网络
+    # 事后检查：(要比对的 git 元数据路径, 启动前的指纹)。执行方停下后调用 git_changes() 比对
+    git_audit: object = None
 
     def wrap(self, cmd):
         return [*self.prefix, *cmd]
@@ -59,6 +61,16 @@ class GuardPlan:
                 out[var] = self.proxy.url
         return out
 
+    def git_changes(self):
+        """执行方停下后比对 git 元数据：返回 None（没有要比对的）或 {"changed": [...], "complete": bool}。
+        沙箱拒绝写入时这里应当永远为空；不为空说明保护没拦住（或执行期间沙箱外有人改了），要提醒用户。"""
+        if not self.git_audit:
+            return None
+        paths, (before, complete_before) = self.git_audit
+        after, complete_after = git_fingerprint(paths)
+        changed = sorted(p for p in set(before) | set(after) if before.get(p) != after.get(p))
+        return {"changed": changed[:20], "count": len(changed), "complete": complete_before and complete_after}
+
     def close(self):
         """本轮结束（或派发前失败）时调用：停掉出站代理。可以重复调用。"""
         if self.proxy is not None:
@@ -72,26 +84,138 @@ def _unavailable(message, **details):
     return BridgeError("write_guard_unavailable", message, **details)
 
 
-def git_protections(project):
+GIT_NAME = "\\.[gG][iI][tT]"          # 正则里的 .git，不分大小写（不区分大小写的磁盘上 .GIT 也是仓库）
+AUDIT_HASH_LIMIT = 8 << 20            # 事后检查：单个文件超过这个大小只比元数据
+
+
+def _inside(path, root):
+    return path == root or os.path.commonpath([path, root]) == root
+
+
+def _git(args, cwd):
+    """跑一条只读 git 命令，返回输出（去掉首尾空白）；git 不存在或失败返回 None。"""
+    try:
+        p = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=10,
+                           stdin=subprocess.DEVNULL, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout.strip() if p.returncode == 0 else None
+
+
+def _read_gitfile(path):
+    """`.git` 文件（子模块、链接工作树）：`gitdir: <路径>`，相对路径按文件所在目录解析。解析不了 → None。"""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read(4096)
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    target = text[len("gitdir:"):].strip()
+    return os.path.realpath(os.path.join(os.path.dirname(path), target)) if target else None
+
+
+def git_protections(project, limit=None):
     """项目里不能让执行方写的 git 位置（用户决定，2026-11-28）：git 会在用户下次执行 git 命令时、在沙箱外自动运行
     其中的程序（hooks、config 里的 core.fsmonitor / core.hooksPath / 别名 / filter 等），还能改远程地址和历史。
-    - 项目里所有层级的 .git（目录或文件；含新建）；
-    - core.hooksPath 指向项目里的目录时（如 husky 的 .husky/），那个目录。
-    返回 (正则列表, 目录列表, 给人看的说明)。"""
-    regexes = [f"^{seatbelt.regex_path(project)}/(.*/)?\\.git(/|$)"]
-    subpaths, shown = [], [".git（所有层级）"]
-    try:
-        p = subprocess.run(["git", "-C", project, "config", "--get", "core.hooksPath"], capture_output=True,
-                           text=True, timeout=5, stdin=subprocess.DEVNULL)
-        hooks = p.stdout.strip() if p.returncode == 0 else ""
-    except (OSError, subprocess.SubprocessError):
-        hooks = ""
-    if hooks:
-        path = os.path.realpath(os.path.join(project, os.path.expanduser(hooks)))
-        if path != project and os.path.commonpath([path, project]) == project:
+    - 项目里所有层级、名字不分大小写的 .git（目录、文件或链接；含新建）；
+    - `.git` 文件 / 链接实际指向的 gitdir 和它的 commondir（链接工作树、子模块），落在项目里就保护；
+    - 每个仓库实际生效的 hooks 目录（`git rev-parse --git-path hooks`，含 core.hooksPath，如 husky 的 .husky/），
+      落在项目里就保护；
+    - 项目里的裸仓库（有 HEAD 文件、objects/、refs/ 的目录）。
+    无法安全保护时拒绝派发（write_guard_unavailable）：`.git` 文件解析不了、hooks 目录就是项目根或包含项目、
+    扫描不完整。返回 (正则列表, 目录列表, 给人看的说明, 事后检查要比对的路径)。"""
+    limit = limit or seatbelt.HARDLINK_SCAN_LIMIT
+    regexes = [f"^{seatbelt.regex_path(project)}/(.*/)?{GIT_NAME}(/|$)"]
+    subpaths, shown, audit, repos, errors = [], [".git（所有层级，不分大小写）"], [], {project}, []
+
+    def protect(path, why):
+        if path in (project,) or _inside(project, path):
+            raise _unavailable(f"{why}就是可写目录本身或包含它，无法只保护它而不挡住整个项目，不派发",
+                               path=path, reason=why)
+        if path not in subpaths:
             subpaths.append(path)
-            shown.append(os.path.relpath(path, project) + "（core.hooksPath）")
-    return regexes, subpaths, shown
+            shown.append(f"{os.path.relpath(path, project)}（{why}）")
+        if path not in audit:
+            audit.append(path)
+
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(project, onerror=errors.append):
+        count += len(filenames)
+        if count > limit:
+            raise _unavailable("可写目录里文件太多，确认不了 git 元数据都受保护，不派发", limit=limit)
+        names = dirnames + filenames
+        for name in names:
+            if name.lower() != ".git":
+                continue
+            entry = os.path.join(dirpath, name)
+            audit.append(entry)
+            repos.add(dirpath)
+            if os.path.islink(entry) or os.path.isfile(entry):
+                gitdir = os.path.realpath(entry) if os.path.islink(entry) else _read_gitfile(entry)
+                if not gitdir or not os.path.isdir(gitdir):
+                    raise _unavailable("项目里有解析不了的 .git 文件或链接，确认不了它指向哪里，不派发",
+                                       entry=entry)
+                if _inside(gitdir, project):
+                    protect(gitdir, ".git 指向的 gitdir")
+                common = os.path.join(gitdir, "commondir")
+                if os.path.isfile(common):
+                    with open(common, encoding="utf-8", errors="replace") as fh:
+                        cdir = os.path.realpath(os.path.join(gitdir, fh.read().strip()))
+                    if _inside(cdir, project):
+                        protect(cdir, "工作树共用的 commondir")
+        if dirpath != project and "HEAD" in filenames and "objects" in dirnames and "refs" in dirnames:
+            protect(dirpath, "git 目录（裸仓库或独立的 gitdir）")
+        dirnames[:] = [d for d in dirnames if d.lower() != ".git"]   # 不进 .git 里面（整体已受保护）
+    if errors:
+        raise _unavailable("可写目录里有读不了的子目录，确认不了 git 元数据都受保护，不派发")
+    for repo in sorted(repos):
+        hooks = _git(["rev-parse", "--git-path", "hooks"], repo)
+        if not hooks:
+            continue                                   # 不是 git 仓库（或没有 git）：没有 hooks 可言
+        path = os.path.realpath(os.path.join(repo, hooks))
+        if _inside(path, project) and not any(_inside(path, a) for a in audit):   # 已在受保护的 git 目录里就不重复
+            protect(path, "core.hooksPath")
+    return regexes, subpaths, shown, audit
+
+
+def git_fingerprint(paths):
+    """git 元数据的指纹（事后检查用）：每个条目的类型、权限位、大小、链接目标，普通文件（不含 objects/ 下的、
+    不超过 AUDIT_HASH_LIMIT 的）再加 SHA-256。只读文件系统，不运行 git。返回 (指纹, 是否完整)。"""
+    import hashlib
+    out, complete = {}, True
+
+    def add(path):
+        nonlocal complete
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            complete = False
+            return
+        kind = "l" if os.path.islink(path) else "d" if os.path.isdir(path) else "f"
+        rec = [kind, st.st_mode & 0o7777, st.st_size, st.st_ino]
+        if kind == "l":
+            rec.append(os.readlink(path))
+        elif kind == "f" and st.st_size <= AUDIT_HASH_LIMIT and f"{os.sep}objects{os.sep}" not in path:
+            try:
+                h = hashlib.sha256()
+                with open(path, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                rec.append(h.hexdigest())
+            except OSError:
+                complete = False
+        out[path] = rec
+
+    for root in paths:
+        add(root)
+        if os.path.isdir(root) and not os.path.islink(root):
+            for dirpath, dirnames, filenames in os.walk(root, onerror=lambda _e: None):
+                for name in dirnames + filenames:
+                    add(os.path.join(dirpath, name))
+    return out, complete
 
 
 class SeatbeltGuard:
@@ -126,7 +250,7 @@ class SeatbeltGuard:
                 except egress_proxy.ProxyConfigError as exc:
                     raise BridgeError("proxy_config_invalid", str(exc)) from None
                 proxy.start()
-            deny_regexes, deny_subpaths, protected = git_protections(scope["project"])
+            deny_regexes, deny_subpaths, protected, audit = git_protections(scope["project"])
             profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
                                              sysctls=params.get("sysctls", ()),
                                              proxy_port=proxy.port if proxy else None,
@@ -138,13 +262,14 @@ class SeatbeltGuard:
                 proxy.stop()
             raise
         detail = {"backend": "sandbox-exec", "roots": roots, "protected": protected}
+        baseline = git_fingerprint(audit)
         if proxy is not None:
             detail["egress"] = proxy.describe()
         # 启动前（pre_spawn）只再核对目录身份（不到 1 毫秒），不重扫硬链接：派发前到启动之间新出现的
         # 外部硬链接不在保护范围内（用户接受的极短空档，见方案文档“第 2 步收尾时的用户决定”）
         return GuardPlan(kind=self.kind, tmp=scope["tmp"], prefix=seatbelt.wrap([], profile),
                          warnings=list(proxy.warnings) if proxy else [], detail=detail, recheck=same_roots,
-                         proxy=proxy)
+                         proxy=proxy, git_audit=(audit, baseline))
 
     @staticmethod
     def _check_hardlinks(roots):

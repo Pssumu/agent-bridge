@@ -272,7 +272,7 @@ class SeatbeltBoundary(unittest.TestCase):
         os.makedirs(self.i("sub"))
         subprocess.run(["git", "init", "-q", self.i("sub")], check=True)
         plan = self.guard()
-        self.assertIn(".git（所有层级）", plan.describe()["protected"])
+        self.assertIn(".git（所有层级，不分大小写）", plan.describe()["protected"])
         for rel in (".git/hooks/pre-commit", ".git/config", "sub/.git/config", "fresh/.git/HEAD"):
             with self.subTest(rel=rel):
                 before = state_of(self.i(rel))
@@ -293,7 +293,85 @@ class SeatbeltBoundary(unittest.TestCase):
         self.assertTrue(self.run_plan(plan, self.i("src.txt")))
         # 指向项目外的 hooksPath：本来就写不了，不另加规则
         subprocess.run(["git", "-C", self.project, "config", "core.hooksPath", self.outside], check=True)
-        self.assertEqual(self.guard().describe()["protected"], [".git（所有层级）"])
+        self.assertEqual(self.guard().describe()["protected"], [".git（所有层级，不分大小写）"])
+
+    def git(self, *args, cwd=None):
+        subprocess.run(["git", *args], cwd=cwd or self.project, check=True, capture_output=True)
+
+    def test_gitfile_pointing_to_a_plainly_named_dir_is_protected(self):
+        """`.git` 是文件、指向项目里一个名字普通的目录（链接工作树 / 子模块的布局）：那个目录也不能写。"""
+        self.fixture()
+        meta = self.i("metadata")
+        self.git("init", "-q", "--separate-git-dir", meta, self.i("wt"))
+        plan = self.guard()
+        self.assertTrue(any(x.startswith("metadata（") for x in plan.describe()["protected"]), plan.describe())
+        self.assertFalse(self.run_plan(plan, os.path.join(meta, "hooks", "post-checkout")))
+        self.assertFalse(self.run_plan(plan, os.path.join(meta, "config")))
+        self.assertTrue(self.run_plan(plan, self.i("wt", "code.txt")))
+
+    def test_nested_repo_hooks_path_is_protected(self):
+        self.fixture()
+        os.makedirs(self.i("sub", ".hooks"))
+        self.git("init", "-q", self.i("sub"))
+        self.git("config", "core.hooksPath", ".hooks", cwd=self.i("sub"))
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("sub", ".hooks", "pre-commit")))
+        self.assertTrue(self.run_plan(plan, self.i("sub", "ok.txt")))
+
+    def test_hooks_path_at_project_root_refuses(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        self.git("config", "core.hooksPath", ".")
+        with self.assertRaises(BridgeError) as cm:
+            self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
+    def test_bare_repo_inside_project_is_protected(self):
+        self.fixture()
+        self.git("init", "-q", "--bare", self.i("store.git2"))
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("store.git2", "hooks", "update")))
+        self.assertFalse(self.run_plan(plan, self.i("store.git2", "config")))
+
+    def test_unparseable_gitfile_refuses(self):
+        self.fixture()
+        os.makedirs(self.i("w"))
+        with open(self.i("w", ".git"), "w") as fh:
+            fh.write("not a gitfile")
+        with self.assertRaises(BridgeError) as cm:
+            self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
+    def test_worktree_commondir_inside_project_is_protected(self):
+        self.fixture()
+        main = self.i("main")
+        self.git("init", "-q", main)
+        self.git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i", cwd=main)
+        self.git("worktree", "add", "-q", self.i("wt2"), cwd=main)
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("main", ".git", "config")))
+        self.assertFalse(self.run_plan(plan, self.i("main", ".git", "worktrees", "wt2", "HEAD")))
+        self.assertTrue(self.run_plan(plan, self.i("wt2", "file.txt")))
+
+    def test_case_variant_new_git_dir_refused(self):
+        self.fixture()
+        plan = self.guard()
+        for rel in (".GIT/HEAD", "x/.Git/config", "y/.gIT"):
+            with self.subTest(rel=rel):
+                self.assertFalse(self.run_plan(plan, self.i(rel)), rel)
+
+    def test_post_run_git_audit(self):
+        """事后检查：沙箱拦住了就没有变化；沙箱外有人改了（模拟）就报出来。"""
+        self.fixture()
+        self.git("init", "-q", self.project)
+        plan = self.guard()
+        self.run_plan(plan, self.i(".git", "hooks", "pre-commit"))          # 被拒
+        self.assertEqual(plan.git_changes()["count"], 0)
+        with open(self.i(".git", "config"), "a") as fh:                      # 沙箱外的改动
+            fh.write("[core]\n\tfsmonitor = /tmp/x\n")
+        got = plan.git_changes()
+        self.assertEqual(got["count"], 1)
+        self.assertEqual(got["changed"], [self.i(".git", "config")])
 
     def test_registered_identity_must_match(self):
         st = os.stat(self.project)

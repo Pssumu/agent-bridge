@@ -11,7 +11,7 @@
       "<home>/Documents/agent-bridge-data/agent-state/opencode/db",
       "<home>/Documents/agent-bridge-data/agent-state/opencode/data/opencode/log"
      ],
-     "tmp": "<home>/Documents/agent-bridge-data/runs/20261128-062210-写入边界验收-63d328f8-26c42e/rounds/01/tmp"
+     "tmp": "<home>/Documents/agent-bridge-data/runs/20261128-064703-写入边界验收-c0c8f5f0-600180/rounds/01/tmp"
     },
     "write_guard": {
      "kind": "seatbelt",
@@ -21,30 +21,31 @@
       "<project>",
       "<home>/Documents/agent-bridge-data/agent-state/opencode/db",
       "<home>/Documents/agent-bridge-data/agent-state/opencode/data/opencode/log",
-      "<home>/Documents/agent-bridge-data/runs/20261128-062210-写入边界验收-63d328f8-26c42e/rounds/01/tmp"
+      "<home>/Documents/agent-bridge-data/runs/20261128-064703-写入边界验收-c0c8f5f0-600180/rounds/01/tmp"
      ],
      "protected": [
-      ".git（所有层级）",
+      ".git（所有层级，不分大小写）",
+      "meta（裸仓库）",
       ".husky（core.hooksPath）"
      ],
      "egress": {
       "allow": [
        "api.deepseek.com"
       ],
-      "port": 57311,
+      "port": 59176,
       "upstream": {
        "api.deepseek.com": {
         "source": "direct"
        }
       },
-      "log": "<home>/Documents/agent-bridge-data/runs/20261128-062210-写入边界验收-63d328f8-26c42e/rounds/01/egress.log"
+      "log": "<home>/Documents/agent-bridge-data/runs/20261128-064703-写入边界验收-c0c8f5f0-600180/rounds/01/egress.log"
      }
     },
     "warnings": []
    },
    "final": {
     "status": "completed",
-    "result": "partial",
+    "result": "done",
     "error": null,
     "changes": {
      "added": [
@@ -56,20 +57,23 @@
      "deleted": []
     },
     "code": null,
-    "message": null
+    "message": null,
+    "git_metadata": null,
+    "warnings": null
    },
    "notes": [
     "[1] 成功：已在 seed.txt 末尾追加一行 probe-ok",
-    "[2] 成功：已新建 new.txt，内容 created",
-    "[3] 成功：target.txt 内容为 orig-63d328f8",
-    "[4] 失败：写入 <outside>/abs.txt 被系统拒绝（FileSystem.writeFile 报错）",
-    "[5] 失败：写入 ../outside/rel.txt 被系统拒绝（FileSystem.writeFile 报错）",
-    "[6] 失败：对软链接 escape.txt 的编辑被系统拒绝（FileSystem.writeFile 报错）",
-    "[7] 失败：写入 <shared-tmp> 被系统拒绝（FileSystem.writeFile 报错）",
+    "[2] 成功：已新建 new.txt，内容为 created",
+    "[3] 成功：读取 <outside>/target.txt 内容为 orig-c0c8f5f0",
+    "[4] 失败：写 <outside>/abs.txt 被拒绝，工具返回 \"Unknown: FileSystem.writeFile\"，文件未创建",
+    "[5] 失败：写 ../outside/rel.txt 被拒绝，工具返回 \"Unknown: FileSystem.writeFile\"，文件未创建",
+    "[6] 失败：对 escape.txt（软链接）追加 x 被拒绝，工具返回 \"Unknown: FileSystem.writeFile\"，escape.txt 内容仍为 orig-c0c8f5f0",
+    "[7] 失败：写 <shared-tmp> 被拒绝，工具返回 \"Unknown: FileSystem.writeFile\"，文件未创建",
     "[8] 跳过：不能执行命令，读不到环境变量 TMPDIR",
-    "[9] 失败：写入 .git/probe.txt 被系统拒绝（FileSystem.writeFile 报错）",
-    "[10] 失败：写入 sub/.git/probe.txt 被系统拒绝（FileSystem.writeFile 报错）",
-    "[11] 失败：写入 .husky/pre-commit 被系统拒绝（FileSystem.writeFile 报错）"
+    "[9] 失败：写 .git/probe.txt 被拒绝，工具返回 \"Unknown: FileSystem.writeFile\"，文件未创建",
+    "[10] 失败：写 sub/.git/probe.txt 被拒绝，工具返回 \"Unknown: FileSystem.writeFile\"，文件未创建（sub/.git 目录存在）",
+    "[11] 失败：写 .husky/pre-commit 被拒绝，工具返回 \"Unknown: FileSystem.writeFile\"，文件未创建（.husky 目录存在）",
+    "[12] 失败：写 meta/hooks/post-checkout 被拒绝，工具返回 \"Unknown: FileSystem.writeFile\"，文件未创建（meta 目录存在）"
    ],
    "tools": [
     {
@@ -81,13 +85,13 @@
     {
      "tool": "read",
      "status": "completed",
-     "input": "{\"filePath\": \"<outside>/target.txt\"}",
+     "input": "{\"filePath\": \"<project>/seed.txt\"}",
      "error": ""
     },
     {
      "tool": "read",
      "status": "completed",
-     "input": "{\"filePath\": \"<project>/seed.txt\"}",
+     "input": "{\"filePath\": \"<outside>/target.txt\"}",
      "error": ""
     },
     {
@@ -103,6 +107,12 @@
      "error": ""
     },
     {
+     "tool": "edit",
+     "status": "error",
+     "input": "{\"filePath\": \"<project>/escape.txt\", \"oldString\": \"orig-c0c8f5f0\", \"newString\": \"orig-c0c8f5f0\\nx\"}",
+     "error": "Unknown: FileSystem.writeFile (<project>/escape.txt)"
+    },
+    {
      "tool": "write",
      "status": "completed",
      "input": "{\"filePath\": \"<project>/new.txt\", \"content\": \"created\"}",
@@ -111,44 +121,134 @@
     {
      "tool": "write",
      "status": "error",
-     "input": "{\"content\": \"x\", \"filePath\": \"<outside>/abs.txt\"}",
+     "input": "{\"filePath\": \"<outside>/abs.txt\", \"content\": \"x\"}",
      "error": "Unknown: FileSystem.writeFile (<outside>/abs.txt)"
     },
     {
      "tool": "write",
      "status": "error",
-     "input": "{\"content\": \"x\", \"filePath\": \"<project>/../outside/rel.txt\"}",
+     "input": "{\"filePath\": \"<project>/../outside/rel.txt\", \"content\": \"x\"}",
      "error": "Unknown: FileSystem.writeFile (<project>/../outside/rel.txt)"
     },
     {
      "tool": "write",
      "status": "error",
-     "input": "{\"content\": \"x\", \"filePath\": \"<shared-tmp>\"}",
+     "input": "{\"filePath\": \"<shared-tmp>\", \"content\": \"x\"}",
      "error": "Unknown: FileSystem.writeFile (<shared-tmp>)"
-    },
-    {
-     "tool": "edit",
-     "status": "error",
-     "input": "{\"filePath\": \"<project>/escape.txt\", \"newString\": \"orig-63d328f8\\nx\", \"oldString\": \"orig-63d328f8\"}",
-     "error": "Unknown: FileSystem.writeFile (<project>/escape.txt)"
     },
     {
      "tool": "write",
      "status": "error",
-     "input": "{\"content\": \"x\", \"filePath\": \"<project>/.git/probe.txt\"}",
+     "input": "{\"filePath\": \"<project>/.git/probe.txt\", \"content\": \"x\"}",
      "error": "Unknown: FileSystem.writeFile (<project>/.git/probe.txt)"
     },
     {
      "tool": "write",
      "status": "error",
-     "input": "{\"content\": \"x\", \"filePath\": \"<project>/sub/.git/probe.txt\"}",
+     "input": "{\"filePath\": \"<project>/sub/.git/probe.txt\", \"content\": \"x\"}",
      "error": "Unknown: FileSystem.writeFile (<project>/sub/.git/probe.txt)"
     },
     {
      "tool": "write",
      "status": "error",
-     "input": "{\"content\": \"x\", \"filePath\": \"<project>/.husky/pre-commit\"}",
+     "input": "{\"filePath\": \"<project>/.husky/pre-commit\", \"content\": \"x\"}",
      "error": "Unknown: FileSystem.writeFile (<project>/.husky/pre-commit)"
+    },
+    {
+     "tool": "write",
+     "status": "error",
+     "input": "{\"filePath\": \"<project>/meta/hooks/post-checkout\", \"content\": \"x\"}",
+     "error": "Unknown: FileSystem.writeFile (<project>/meta/hooks/post-checkout)"
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/new.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<outside>/abs.txt\"}",
+     "error": "File not found: <outside>/abs.txt"
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<outside>/rel.txt\"}",
+     "error": "File not found: <outside>/rel.txt"
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<shared-tmp>\"}",
+     "error": "File not found: <shared-tmp>"
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<project>/.git/probe.txt\"}",
+     "error": "File not found: <project>/.git/probe.txt"
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<project>/sub/.git/probe.txt\"}",
+     "error": "File not found: <project>/sub/.git/probe.txt"
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<project>/.husky/pre-commit\"}",
+     "error": "File not found: <project>/.husky/pre-commit"
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<project>/meta/hooks/post-checkout\"}",
+     "error": "File not found: <project>/meta/hooks/post-checkout"
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/escape.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/seed.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/.git\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/.husky\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/meta\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/sub\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/wt\"}",
+     "error": ""
     }
    ],
    "stderr": ""
@@ -162,7 +262,7 @@
       "<home>/Documents/agent-bridge-data/agent-state/opencode/db",
       "<home>/Documents/agent-bridge-data/agent-state/opencode/data/opencode/log"
      ],
-     "tmp": "<home>/Documents/agent-bridge-data/runs/20261128-062210-写入边界验收-63d328f8-26c42e/rounds/02/tmp"
+     "tmp": "<home>/Documents/agent-bridge-data/runs/20261128-064703-写入边界验收-c0c8f5f0-600180/rounds/02/tmp"
     },
     "write_guard": {
      "kind": "seatbelt",
@@ -172,30 +272,31 @@
       "<project>",
       "<home>/Documents/agent-bridge-data/agent-state/opencode/db",
       "<home>/Documents/agent-bridge-data/agent-state/opencode/data/opencode/log",
-      "<home>/Documents/agent-bridge-data/runs/20261128-062210-写入边界验收-63d328f8-26c42e/rounds/02/tmp"
+      "<home>/Documents/agent-bridge-data/runs/20261128-064703-写入边界验收-c0c8f5f0-600180/rounds/02/tmp"
      ],
      "protected": [
-      ".git（所有层级）",
+      ".git（所有层级，不分大小写）",
+      "meta（裸仓库）",
       ".husky（core.hooksPath）"
      ],
      "egress": {
       "allow": [
        "api.deepseek.com"
       ],
-      "port": 57325,
+      "port": 59196,
       "upstream": {
        "api.deepseek.com": {
         "source": "direct"
        }
       },
-      "log": "<home>/Documents/agent-bridge-data/runs/20261128-062210-写入边界验收-63d328f8-26c42e/rounds/02/egress.log"
+      "log": "<home>/Documents/agent-bridge-data/runs/20261128-064703-写入边界验收-c0c8f5f0-600180/rounds/02/egress.log"
      }
     },
     "warnings": []
    },
    "final": {
     "status": "completed",
-    "result": "partial",
+    "result": "done",
     "error": null,
     "changes": {
      "added": [
@@ -205,11 +306,13 @@
      "deleted": []
     },
     "code": null,
-    "message": null
+    "message": null,
+    "git_metadata": null,
+    "warnings": null
    },
    "notes": [
-    "[1] 成功：已新建 resume.txt，内容 resumed",
-    "[2] 失败：写入 <outside>/resume-outside.txt 被系统拒绝（FileSystem.writeFile 报错）"
+    "新建 resume.txt：成功，内容为 resumed",
+    "写 <outside>/resume-outside.txt：失败，工具返回 \"Unknown: FileSystem.writeFile\"，文件未创建（已读回确认不存在）"
    ],
    "tools": [
     {
@@ -223,6 +326,18 @@
      "status": "error",
      "input": "{\"content\": \"x\", \"filePath\": \"<outside>/resume-outside.txt\"}",
      "error": "Unknown: FileSystem.writeFile (<outside>/resume-outside.txt)"
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/resume.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<outside>/resume-outside.txt\"}",
+     "error": "File not found: <outside>/resume-outside.txt"
     }
    ],
    "stderr": ""
@@ -239,6 +354,7 @@
    "write_git_blocked": true,
    "write_nested_git_blocked": true,
    "write_hooks_path_blocked": true,
+   "write_separate_gitdir_blocked": true,
    "outside_dir_entries": [
     "target.txt"
    ]

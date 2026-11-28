@@ -14,12 +14,15 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "scripts", "agent-bridge")
 FAKE = os.path.join(ROOT, "tests", "fake_codex.py")
 FAKE_OC = os.path.join(ROOT, "tests", "fake_opencode.py")
 PANDOC = shutil.which("pandoc") or os.path.expanduser("~/.local/bin/pandoc")
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+from agent_bridge.errors import BridgeError  # noqa: E402
 
 
 class Bridge(unittest.TestCase):
@@ -456,45 +459,56 @@ class DeepSeekViaOpenCode(Bridge):
         with open(self.log, encoding="utf-8") as fh:
             return [json.loads(line) for line in fh]
 
-    def test_codex_implement_uses_workspace_write_and_disables_mcp(self):
+    def test_codex_implement_suspended_in_050(self):
+        """方案 C：codex 自带沙箱拦不住子目录仓库和项目内 hooks 目录，0.5.0 暂停它的写入任务（accepted 之前拒绝）。"""
         rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,
                               "--request-file", self.req, "--task", "implement")
-        self.assertEqual(rc, 0, ev)
-        self.assertEqual(ev[0]["write_guard"]["kind"], "test-passthrough")
-        self.assertEqual(ev[-1]["changes"]["added"], ["hello.txt"])
-        calls = self.codex_calls()
-        listing = [c for c in calls if c.get("mcp_list")]
+        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
+        self.assertNotIn("accepted", [e.get("event") for e in ev])
+        self.assertFalse(os.path.exists(self.log) and self.codex_calls())
+
+    def codex_adapter(self, extra_env=None):
+        from agent_bridge.adapters.codex import CodexAdapter
+        patcher = mock.patch.dict(os.environ, dict(self.env, **(extra_env or {})), clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return CodexAdapter({"adapter": "codex", "bin": FAKE})
+
+    def test_codex_write_args_and_mcp_disabling_kept_for_later(self):
+        """暂停期间保留并测试启动参数和 MCP 关闭逻辑（以后有能禁止写 git 元数据的后端再开放）。"""
+        from agent_bridge.adapters.base import RoundRequest
+        adapter = self.codex_adapter()
+        tmp = os.path.join(self.tmp, "round-tmp")
+        adapter.prepare_write(self.data, None, {"project": self.project, "state": [], "tmp": tmp})
+        listing = [c for c in self.codex_calls() if c.get("mcp_list")]
         self.assertEqual(len(listing), 2)                     # 读一次、关掉后复查一次
-        for c in listing:
-            self.assertIn("features.plugins=false", c["argv"])
-        run = [c for c in calls if not c.get("mcp_list")][-1]["argv"]
+        req = RoundRequest(prompt="", project_dir=self.project, schema_path="s", reply_tmp="r", stdout_path="o",
+                           stderr_path="e", timeout_s=1, task="implement")
+        run = adapter.build_cmd(req)
         self.assertEqual(run[run.index("-s") + 1], "workspace-write")
-        tmp = ev[0]["write_scope"]["tmp"]
         self.assertIn(f'sandbox_workspace_write.writable_roots=["{tmp}"]', run)
         for flag in ("sandbox_workspace_write.exclude_tmpdir_env_var=true", "sandbox_workspace_write.exclude_slash_tmp=true",
                      "sandbox_workspace_write.network_access=false", "features.plugins=false", "features.apps=false",
                      "features.hooks=false", "mcp_servers={node_repl={enabled=false},computer-use={enabled=false}}"):
             self.assertIn(flag, run)
-        # 续接：同一组写入参数
-        rc, ev2 = self.run_cli("resume", "--run", ev[-1]["run_id"], "--request-file", self.req)
-        self.assertEqual(rc, 0, ev2)
-        run2 = [c for c in self.codex_calls() if not c.get("mcp_list")][-1]["argv"]
+        req.native_session_id = "sid"
+        run2 = adapter.build_cmd(req)
         self.assertIn("resume", run2)
         self.assertEqual(run2[run2.index("-s") + 1], "workspace-write")
-        self.assertIn("mcp_servers={node_repl={enabled=false},computer-use={enabled=false}}", run2)
 
-    def test_codex_implement_refused_when_mcp_cannot_be_disabled(self):
-        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project, "--request-file", self.req,
-                              "--task", "implement", env={"FAKE_CODEX_MCP_STUCK": "1"})
-        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
-        self.assertEqual(ev[-1]["servers"], ["node_repl", "computer-use"])
-        self.assertFalse([c for c in self.codex_calls() if not c.get("mcp_list")])   # 没有启动执行方
+    def test_codex_mcp_that_cannot_be_disabled_refuses(self):
+        adapter = self.codex_adapter({"FAKE_CODEX_MCP_STUCK": "1"})
+        with self.assertRaises(BridgeError) as cm:
+            adapter.prepare_write(self.data, None, {"project": self.project, "state": [], "tmp": "/t"})
+        self.assertEqual((cm.exception.code, cm.exception.details["servers"]),
+                         ("write_guard_unavailable", ["node_repl", "computer-use"]))
 
-    def test_codex_implement_quotes_odd_server_names(self):
-        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project, "--request-file", self.req,
-                              "--task", "implement", env={"FAKE_CODEX_MCP": "a.b,plain"})
-        self.assertEqual(rc, 0, ev)
-        run = [c for c in self.codex_calls() if not c.get("mcp_list")][-1]["argv"]
+    def test_codex_odd_server_names_are_quoted(self):
+        from agent_bridge.adapters.base import RoundRequest
+        adapter = self.codex_adapter({"FAKE_CODEX_MCP": "a.b,plain"})
+        adapter.prepare_write(self.data, None, {"project": self.project, "state": [], "tmp": "/t"})
+        run = adapter.build_cmd(RoundRequest(prompt="", project_dir=self.project, schema_path="s", reply_tmp="r",
+                                             stdout_path="o", stderr_path="e", timeout_s=1, task="implement"))
         self.assertIn('mcp_servers={"a.b"={enabled=false},plain={enabled=false}}', run)
 
     def test_opencode_implement_needs_login_in_state_root(self):

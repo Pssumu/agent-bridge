@@ -745,6 +745,8 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
     if before is not None:
         changes = _changes_after(before, meta["project_dir"], cleanup, launched=result is not None)
         rnd["changes"] = changes   # 桥接层实测的改动，以此为准
+    if plan is not None and result is not None:
+        rnd["git_metadata"] = _git_audit(plan, cleanup)
     if save_errors:
         raise save_errors[0]
     if result is not None:
@@ -774,7 +776,24 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         final["cleanup_pending"] = rnd["cleanup_pending"]
     if rnd.get("warnings"):
         final["warnings"] = rnd["warnings"]
+    audit = rnd.get("git_metadata")
+    if audit and (audit.get("count") or not audit.get("verified")):
+        final["git_metadata"] = audit
+        final["warnings"] = list(final.get("warnings") or []) + [
+            "[git_metadata_changed] 项目里的 git 元数据（.git、hooks 目录等）有变化或确认不了：在检查之前不要在这些目录"
+            "里执行 git 命令（git 可能会运行其中的程序）" if audit.get("count") else
+            "[git_metadata_unverified] 确认不了项目里的 git 元数据有没有被改动：在检查之前先别在这个项目里执行 git 命令"]
     return _finalize(meta, rnd, run_dir, rdir, task, status, error, reply, reply_tmp, changes, final)
+
+
+def _git_audit(plan, cleanup):
+    """执行方确认停下后比对 git 元数据的前后指纹（写入保护本该拦住所有写入，这里是兜底检查）。"""
+    if not _cleanup_clean(cleanup):
+        return {"verified": False, "note": "确认不了执行方已经停止，没有比对 git 元数据"}
+    result = plan.git_changes()
+    if result is None:
+        return None
+    return {"verified": result["complete"], "count": result["count"], "changed": result["changed"]}
 
 
 def _changes_after(before, project, cleanup, launched):

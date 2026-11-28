@@ -164,3 +164,11 @@ accepted 回执和 meta 记录本轮实际放行的 `write_scope`；`doctor` 显
   - 启动：bridge-implement（`external_directory: allow`，bash / webfetch / task 等 deny）、`snapshot:false`、关模型目录下载 / 自动更新 / LSP 下载 / 外部插件 / 项目配置 / Claude Code 配置 / 外部 skills。
 - **codex 0.172.0**：`-s workspace-write` + 清空 writable_roots + 排除 TMPDIR 和 /tmp + 关网络 + `approval_policy="never"` + 关插件 / apps / hooks + 用 TOML 内联表禁用 config.toml 里的全部 MCP（派发前用同一组参数 `codex mcp list --json` 复查全部 enabled=false，否则不派发）。首轮 + 续接实测：项目内可写，/tmp、项目外、.git 被拒，不能联网。关闭插件和 MCP 后每轮输入 token 少约 28%（实测 25,526 → 18,322）。
 - 第 4 步还要补的验收（Codex 第 11 轮意见第 6、7 条）：codex 的 MCP 枚举、复查、启动用同一份有效配置，带标记验证插件 / hooks / apps 未触发；经最终桥接入口做完整越界验收（绝对路径、`../`、软链接、/tmp、$TMPDIR、codex 的 apply_patch 和 .git、受控网络探针），保存工具事件、错误和磁盘差异。
+
+## git 元数据保护与 codex 写入暂停（用户决定，2026-11-28）
+
+- 写入任务里执行方不能写 git 元数据（git 会在用户下次执行 git 命令时、在沙箱外运行其中的程序；改动快照跳过 .git，回执里看不到）。
+- **codex 写入任务在 0.5.0 暂停（方案 C，Codex 推荐、用户确认）**：codex 0.172 自带的 workspace-write 只保护项目顶层 .git，子目录仓库和项目内 hooks 目录（如 .husky/）实测都能写，而且它能执行命令。send / resume 在 accepted 前返回 write_guard_unavailable，只读审核照常。启动参数和 MCP 关闭逻辑保留并有测试；以后有能在运行时禁止写 git 元数据、经过真实验收的后端（例如 codex 提供只读子目录配置，或改由桥接层 Seatbelt + 出站代理管 codex——与开放“可执行命令”级别要解决的问题相同）再开放。
+- **opencode（Seatbelt）**：拒绝写入项目里所有层级、名字不分大小写的 .git（含新建）；.git 文件 / 链接实际指向的 gitdir 和 commondir（在项目里时）；每个仓库实际生效的 hooks 目录（`git rev-parse --git-path hooks`）；项目里的裸仓库 / 独立 gitdir。无法安全保护时拒绝派发：.git 文件解析不了、hooks 目录是项目根或包含项目、扫描不完整。
+- **事后检查**：执行方确认停下后，比对受保护位置的指纹（类型、权限、大小、inode、链接目标、非 objects 文件的 SHA-256）；有变化或确认不了就在回执里警告（git_metadata_changed / git_metadata_unverified）。
+- 0.5.0 的写入任务因此只有 opencode（DeepSeek）可用；原定完成标准“codex、opencode 都启用”调整为 opencode。

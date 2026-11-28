@@ -14,7 +14,7 @@ import os
 import secrets
 import shutil
 
-from . import convert, mailbox
+from . import convert, mailbox, write_scope
 from .adapters import get_adapter
 from .adapters.base import RoundRequest
 from .adapters.runner import CLEAN_STATES, group_state
@@ -151,13 +151,12 @@ def send(cfg, data_dir, args):
     adapter = get_adapter(wcfg)
     probe_writable(data_dir)   # 先确认数据目录可写：失败时什么状态都不留下
     preflight_warnings = _check_adapter(adapter)
-    project = _project_dir(args.project)
     task = args.task or "review"
     _task_spec(task)
     if task not in adapter.tasks:
         raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {task} 任务", supported=list(adapter.tasks))
-    if task == "implement" and project in (os.path.realpath(os.path.expanduser("~")), "/"):
-        raise BridgeError("bad_argument", "写入任务不能把整个主目录或根目录作为可写目录")
+    scope = write_scope.check_project(args.project, data_dir) if task == "implement" else None
+    project = scope["path"] if scope else _project_dir(args.project)
     _timeout_minutes(cfg, args)
     body = _read_request(args.request_file)
     attachments = convert.check_readable(args.attach or [], cfg.get("pandoc_bin"))
@@ -206,9 +205,9 @@ def send(cfg, data_dir, args):
     conflicts(store.snapshot())
     stack = contextlib.ExitStack()
     if task == "implement":
-        stack.enter_context(_dir_lock(data_dir, project))   # 目录锁 → run 锁 → 会话锁
+        stack.enter_context(_implement_locks(data_dir, project))   # 全局写入锁 → 目录锁 → run 锁 → 会话锁
         try:
-            _check_dir_markers(data_dir, project)
+            _check_implement_markers(data_dir)
         except BaseException:
             stack.close()
             raise
@@ -233,6 +232,8 @@ def send(cfg, data_dir, args):
         "attachments": [],
         "rounds": [],
     }
+    if scope:
+        meta["write_scope"] = {"project": scope}   # 用户批准的范围；续接时复核，变了要新开 run
     try:
         run_id, run_dir, meta = mailbox.create_run(data_dir, title, meta)
     except BaseException:
@@ -245,9 +246,13 @@ def send(cfg, data_dir, args):
         stack.close()
         raise
 
+    def final_check(sessions):
+        conflicts(sessions, own_run=run_id)
+        if scope:
+            write_scope.verify_project(scope, data_dir)   # 登记后、启动前：目录没被换掉
+
     def commit(progress):
-        return _commit_dispatch(data_dir, run_dir, meta, bkey, worker, task, progress,
-                                check=lambda sessions: conflicts(sessions, own_run=run_id))
+        return _commit_dispatch(data_dir, run_dir, meta, bkey, worker, task, progress, check=final_check)
 
     progress = {"accepted": False}
     with stack:
@@ -353,11 +358,14 @@ def resume(cfg, data_dir, args):
     adapter = get_adapter(wcfg)
     if meta.get("task", "review") not in adapter.tasks:
         raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {meta.get('task')} 任务")
+    implement = meta.get("task", "review") == "implement"
     if not os.path.isdir(meta["project_dir"]):
         raise BridgeError("project_missing", f"这个 run 的项目目录不存在了：{meta['project_dir']}")
-    if args.project and _project_dir(args.project) != meta["project_dir"]:
-        raise NeedsUser("project_mismatch", "指定的项目目录和这个 run 不一致；请和用户确认",
-                        run_project=meta["project_dir"])
+    if args.project:
+        given = _project_dir(args.project)
+        if given != meta["project_dir"] and not (implement and write_scope.same_dir(given, meta["project_dir"])):
+            raise NeedsUser("project_mismatch", "指定的项目目录和这个 run 不一致；请和用户确认",
+                            run_project=meta["project_dir"])
     if not meta.get("native_session_id"):
         raise NeedsUser("no_native_session",
                         "这个 run 没有拿到执行方会话 ID（可能在启动阶段失败），无法续接；请问用户是否新开",
@@ -369,8 +377,7 @@ def resume(cfg, data_dir, args):
     probe_writable(data_dir)
     warnings = [w for w in (default_host_warning(host_source),) if w] + _check_adapter(adapter)
 
-    implement = meta.get("task", "review") == "implement"
-    dir_ctx = _dir_lock(data_dir, meta["project_dir"]) if implement else contextlib.nullcontext()
+    dir_ctx = _implement_locks(data_dir, meta["project_dir"]) if implement else contextlib.nullcontext()
     with dir_ctx, file_lock(mailbox.run_lock(run_dir), blocking=False):
         meta = mailbox.load_meta(run_dir)
         # 持锁后复核归属：不属于当前主窗口就什么都不写（连本轮目录都不建）
@@ -379,11 +386,15 @@ def resume(cfg, data_dir, args):
         _check_markers(run_dir, meta)
         _check_same_worker(meta, wcfg, worker)   # 持锁重读后复核：加锁前看到的 meta 可能已过时
         if implement:
-            _check_dir_markers(data_dir, meta["project_dir"], exclude_run=meta["run_id"])
+            _check_implement_markers(data_dir, exclude_run=meta["run_id"])
+            scope = _resume_scope(meta, data_dir)
         original = copy.deepcopy(meta)   # 归属证据和派发前失败时的恢复点，都以磁盘上的原记录为准
         # 下面只改内存里的 meta；派发登记（_commit_dispatch）时才写盘
         if not meta.get("host"):
             meta["host"] = host   # 旧记录缺 host：归属已经确认，补上
+        if implement and "write_scope" not in meta:
+            # 0.4.0 的写入 run 没有登记范围：按新规则校验通过后，以这次续接时的目录身份登记
+            meta["write_scope"] = {"project": scope, "registered_at": "resume"}
         if key:
             meta["host_session"] = key
         if meta.get("status") in mailbox.ACTIVE_STATES:
@@ -394,11 +405,15 @@ def resume(cfg, data_dir, args):
         meta["status"] = "accepted"
         task = meta.get("task", "review")
 
+        def final_check(sessions):
+            _check_owner(original, sessions, host)
+            if implement:
+                write_scope.verify_project(scope, data_dir)
+
         def commit(progress):
             # 最终复核用原记录（没被补写 host 的那份）+ 最新的会话数据；没有会话 ID 也照样复核
             return _commit_dispatch(data_dir, run_dir, meta, binding_key(key, meta["worker"], task) if key else None,
-                                    meta["worker"], task, progress,
-                                    check=lambda sessions: _check_owner(original, sessions, host), drop_key=key,
+                                    meta["worker"], task, progress, check=final_check, drop_key=key,
                                     meta_first=True)
 
         # 默认沿用首轮（meta 顶层）的模型；单次覆盖只作用于这一轮，不改默认。
@@ -442,6 +457,7 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
             "model": model, "effort": effort, "run_dir": run_dir,
             "timeout_minutes": timeout_min,
             "warnings": list(warnings) + [w for e in new_entries for w in e.get("warnings", [])][:5],
+            **({"write_scope": rnd["write_scope"]} if rnd.get("write_scope") else {}),
         })
     except BaseException as exc:
         del meta["rounds"][saved_rounds:]
@@ -468,6 +484,8 @@ def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, ar
     makedirs(rdir)
     rnd = {"n": n, "status": "preparing", "started": now_iso(), "model": model,
            "effort": effort, "attachments": []}
+    if task == "implement":
+        rnd["write_scope"] = write_scope.round_scope(meta["write_scope"]["project"], write_scope.make_round_tmp(rdir))
     meta["rounds"].append(rnd)
     new_entries = convert.prepare(
         run_dir, attachment_paths, cfg.get("pandoc_bin"),
@@ -607,6 +625,7 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         model=model, effort=effort,
         native_session_id=expected, on_session_id=on_session_id, on_spawn=on_spawn,
         limits=_test_limits(), observed=observed,
+        tmp_dir=(rnd.get("write_scope") or {}).get("tmp"),
     )
     before = _snapshot(meta["project_dir"]) if task == "implement" else None
     progress["stage"] = "launching"
@@ -889,24 +908,31 @@ def _dir_lock_path(data_dir, project):
     return os.path.join(data_dir, "locks", f"dir-{digest}.lock")
 
 
+def _implement_lock_path(data_dir):
+    return os.path.join(data_dir, "locks", "implement.lock")
+
+
 @contextlib.contextmanager
-def _dir_lock(data_dir, project):
-    """写入任务的目录锁：同一个数据目录下，同一可写目录同时只有一个写入任务。
-    锁顺序固定为 目录锁 → run 锁 → 会话锁。"""
-    path = _dir_lock_path(data_dir, project)
+def _implement_locks(data_dir, project):
+    """写入任务的锁：同一个数据目录下的写入任务全局串行（send / resume / release 都取）。
+    锁顺序固定为 全局写入锁 → 目录锁 → run 锁 → 会话锁。目录锁只为和 0.4.0 的进程互斥而保留。"""
+    glock = _implement_lock_path(data_dir)
+    dlock = _dir_lock_path(data_dir, project)
     try:
-        with file_lock(path, blocking=False):
+        with file_lock(glock, blocking=False), file_lock(dlock, blocking=False):
             yield
-    except LockBusy:
-        raise BridgeError("busy", f"这个目录正在被另一个写入任务使用：{project}", project_dir=project,
-                          lock=path) from None
+    except LockBusy as exc:
+        if exc.details.get("lock") not in (glock, dlock):
+            raise   # 里面更深的锁（run 锁等）忙：原样报出
+        raise BridgeError("busy", "同一个数据目录下已经有一个写入任务在运行（写入任务全局串行），请等它结束后再试",
+                          project_dir=project, lock=exc.details.get("lock")) from None
 
 
 def _dir_markers(data_dir, project, exclude_run=None):
-    """同一可写目录上、别的写入 run 留下的未解除清理记录（先尽力自动复核）。"""
+    """别的写入 run 留下的未解除清理记录（先尽力自动复核）。project 为 None 时不分项目。"""
     found = []
     for meta in mailbox.iter_metas(data_dir):
-        if meta.get("task") != "implement" or meta.get("project_dir") != project \
+        if meta.get("task") != "implement" or (project is not None and meta.get("project_dir") != project) \
                 or meta.get("run_id") == exclude_run or not _pending(meta):
             continue
         run_dir = mailbox.run_path(data_dir, meta["run_id"])
@@ -921,20 +947,35 @@ def _dir_markers(data_dir, project, exclude_run=None):
     return found
 
 
-def _check_dir_markers(data_dir, project, exclude_run=None):
-    left = _dir_markers(data_dir, project, exclude_run)
+def _check_implement_markers(data_dir, exclude_run=None):
+    """持全局写入锁时调用：检查所有写入 run（不分项目）留下的未解除清理记录，复核不了就拒绝。"""
+    left = _dir_markers(data_dir, None, exclude_run)
     if left:
         raise NeedsUser("cleanup_unconfirmed",
-                        "这个目录上有别的写入任务的执行方进程没能确认已经退出，可能还在改文件；不能开始新的写入。"
+                        "有别的写入任务的执行方进程没能确认已经退出，可能还在改文件；不能开始新的写入。"
                         "请让用户核实，确认已停止后对那个 run 运行 agent-bridge release --run <run_id> --marker <标记>",
-                        project_dir=project, markers=left)
+                        markers=left)
+
+
+def _resume_scope(meta, data_dir):
+    """续接写入 run 时的范围：新 run 复核登记的目录身份；0.4.0 的旧 run 按新规则校验当前目录。"""
+    registered = (meta.get("write_scope") or {}).get("project")
+    if registered:
+        return write_scope.verify_project(registered, data_dir)
+    try:
+        return write_scope.check_project(meta["project_dir"], data_dir)
+    except BridgeError as exc:
+        raise NeedsUser("write_scope_changed", "这个旧版写入任务的可写目录不符合新的写入规则，不能续接；"
+                        "请和用户确认后新开（send --new）", run_project=meta["project_dir"], reason=exc.code,
+                        detail=exc.message) from None
 
 
 def release(data_dir, run_id, marker_id):
     """用户核实后人工解除清理记录。标记 ID 必须匹配（迟到的 release 不会清掉之后新生成的标记）。"""
     run_dir = mailbox.run_path(data_dir, run_id)
     meta = mailbox.load_meta(run_dir)
-    ctx = _dir_lock(data_dir, meta["project_dir"]) if meta.get("task") == "implement" else contextlib.nullcontext()
+    ctx = _implement_locks(data_dir, meta["project_dir"]) if meta.get("task") == "implement" \
+        else contextlib.nullcontext()
     with ctx, file_lock(mailbox.run_lock(run_dir), blocking=False):
         meta = mailbox.load_meta(run_dir)
         for rnd in meta.get("rounds", []):

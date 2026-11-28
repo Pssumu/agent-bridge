@@ -5,7 +5,8 @@
   旧配置没有这个字段：在内存里按 adapter 推断，不回写。
 - 主窗口名用于归属和绑定；已知主窗口（hosts.HOSTS）另有 agent 字段参与身份比较。
 - “自己”= 同一个 agent 程序（实际启动的程序），不是同一个模型：OpenCode 里选 Kimi 模型，程序仍是 opencode。
-- 未知主窗口沿用旧规则：主窗口名 == adapter 名（保住 --host dsh 派 dsh 被拒的行为）。
+- 未知主窗口（不在 hosts.HOSTS 里）没有可靠的 agent 字段：主窗口名和执行方的 adapter 名、执行方名、
+  规范 agent 名任一相同，都按“派给自己”拒绝（--host dsh / --host deepseek 派 dsh 都会被拦）。
 """
 
 from .adapters import spec_of
@@ -36,7 +37,8 @@ def is_self(host, wcfg, worker=None):
     agent = host_agent(host)
     if agent:
         return worker_agent(wcfg, worker) == agent
-    return wcfg.get("adapter") == host
+    names = {wcfg.get("adapter"), worker, worker_agent(wcfg, worker)} - {None, ""}
+    return host in names
 
 
 def check_not_self(host, worker, wcfg):

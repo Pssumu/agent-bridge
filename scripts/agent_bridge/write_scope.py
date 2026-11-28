@@ -1,0 +1,150 @@
+"""写入任务的写入范围（write scope）：用户批准的唯一可写目录 + 执行方状态目录 + 本轮私有临时目录。
+
+- project：`--project`，0.5.0 只支持一个。登记规范路径（realpath；macOS 上再用 F_GETPATH 取得
+  文件系统里的真实大小写）和目录身份（设备号 + inode）。续接时复核：路径或身份变了 → 范围已变，要新开 run。
+- 不允许当 project 的目录：根目录、主目录及其祖先、数据目录本身、包含数据目录的目录、数据目录里的目录。
+  比较一律按目录身份做，不按字符串：大小写别名（/users/x）、/var 与 /private/var 之类的别名都绕不过。
+- state：执行方自身必需的状态叶子目录（按执行方 + 版本登记，第 3、4 步才有内容）。
+- tmp：本轮私有临时目录 <run>/rounds/NN/tmp（0700）。
+"""
+
+import os
+import sys
+
+from .errors import BridgeError, NeedsUser
+from .fsutil import makedirs, storage_error
+
+TMP_NAME = "tmp"
+
+
+def canonical(path):
+    """规范路径：realpath；macOS 上再取文件系统记录的真实路径（修正大小写）。取不到就退回 realpath。"""
+    real = os.path.realpath(os.path.expanduser(path))
+    if sys.platform == "darwin":
+        try:
+            import fcntl
+            fd = os.open(real, os.O_RDONLY)
+        except (ImportError, OSError):
+            return real
+        try:
+            buf = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            got = buf.split(b"\0", 1)[0].decode("utf-8", "surrogateescape")
+            if got and os.path.isabs(got):
+                return got
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(fd)
+    return real
+
+
+def dir_identity(path):
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
+
+
+def _ancestors(path):
+    """path 及其所有祖先目录（含 /）。"""
+    out = []
+    cur = path
+    while True:
+        out.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return out
+        cur = parent
+
+
+def _identities(paths):
+    found = set()
+    for p in paths:
+        try:
+            found.add(dir_identity(p))
+        except OSError:
+            continue
+    return found
+
+
+def _has_control_chars(text):
+    return any(ord(c) < 0x20 or ord(c) == 0x7f for c in text)
+
+
+def check_project(path, data_dir):
+    """校验写入任务的 project，返回 {"path", "dev", "ino"}。不合格抛 BridgeError（未派发）。"""
+    raw = os.path.expanduser(path)
+    if _has_control_chars(raw):
+        raise BridgeError("project_not_allowed", "可写目录的路径里有控制字符，不能作为写入任务的 --project",
+                          project_dir=raw)
+    real = canonical(raw)
+    if not os.path.isdir(real):
+        raise BridgeError("project_missing", f"项目目录不存在：{real}")
+    if _has_control_chars(real):
+        raise BridgeError("project_not_allowed", "可写目录的真实路径里有控制字符，不能作为写入任务的 --project",
+                          project_dir=real)
+    try:
+        ident = dir_identity(real)
+    except OSError as exc:
+        raise BridgeError("project_missing", f"读不到项目目录：{real}（{exc.strerror}）") from None
+
+    def refuse(why):
+        raise BridgeError("project_not_allowed", f"{why}，不能作为写入任务的可写目录：{real}；"
+                          "请让用户指定一个具体的项目目录", project_dir=real)
+
+    home = os.path.realpath(os.path.expanduser("~"))
+    if ident in _identities(_ancestors(home)):
+        refuse("这是根目录、主目录或主目录的上级目录")
+    data_real = os.path.realpath(os.path.expanduser(data_dir))
+    data_chain = _ancestors(data_real)
+    if ident in _identities(data_chain):
+        refuse("这是数据目录本身或包含数据目录的目录")
+    try:
+        data_ident = dir_identity(data_real)
+    except OSError:
+        data_ident = None
+    if data_ident and data_ident in _identities(_ancestors(real)[1:]):
+        refuse("这个目录在数据目录里面")
+    return {"path": real, "dev": ident[0], "ino": ident[1]}
+
+
+def same_dir(a, b):
+    """两个路径是不是同一个目录（按目录身份）。任何一个读不到 → False。"""
+    try:
+        return dir_identity(os.path.realpath(os.path.expanduser(a))) == dir_identity(os.path.realpath(b))
+    except OSError:
+        return False
+
+
+def verify_project(registered, data_dir):
+    """续接或派发登记前复核：目录规则仍然满足，规范路径和目录身份都没变。变了 → write_scope_changed。"""
+    path = registered.get("path")
+    try:
+        current = check_project(path, data_dir)
+    except BridgeError as exc:
+        raise NeedsUser("write_scope_changed",
+                        "这个写入任务登记的可写目录已经不可用或不再允许写入；不能沿用原来的批准范围。"
+                        "请和用户确认后新开（send --new）", run_project=path, reason=exc.code,
+                        detail=exc.message) from None
+    if (current["path"], current["dev"], current["ino"]) != (path, registered.get("dev"), registered.get("ino")):
+        raise NeedsUser("write_scope_changed",
+                        "这个写入任务登记的可写目录已经变了（被改名、移动或替换成另一个目录）；"
+                        "不能沿用原来的批准范围。请和用户确认后新开（send --new）",
+                        run_project=path, current_project=current["path"],
+                        registered={"dev": registered.get("dev"), "ino": registered.get("ino")},
+                        current={"dev": current["dev"], "ino": current["ino"]})
+    return current
+
+
+def make_round_tmp(rdir):
+    """本轮私有临时目录（0700）。已存在（不该发生）时也收紧权限。"""
+    path = os.path.join(os.path.realpath(rdir), TMP_NAME)   # 真实路径：系统沙箱按真实路径匹配
+    makedirs(path)
+    try:
+        os.chmod(path, 0o700)
+    except OSError as exc:
+        raise storage_error(exc, path, "chmod") from None
+    return path
+
+
+def round_scope(registered, tmp, state=()):
+    """本轮实际放行的写入范围（记进 meta 的这一轮和 accepted 回执）。"""
+    return {"project": registered["path"], "state": list(state), "tmp": tmp}

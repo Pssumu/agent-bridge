@@ -31,6 +31,8 @@ class RoundRequest:
     limits: Optional[dict] = None
     # 运行器在收尾时写入 {"cleanup", "stop_reason"}：中断路径（异常抛出）也能拿到终止状态
     observed: Optional[dict] = None
+    # 写入任务本轮的私有临时目录（0700）；接入系统级写入保护的 adapter 把它设成 TMPDIR 等
+    tmp_dir: Optional[str] = None
 
 
 @dataclass

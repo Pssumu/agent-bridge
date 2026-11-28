@@ -113,24 +113,39 @@ def _canon_path(path):
     return cur
 
 
+def _name_key(name):
+    """APFS / HFS+ 的名字等价：Unicode 组合与分解写法相同，（不区分大小写的卷上）大小写相同。"""
+    import unicodedata
+    return unicodedata.normalize("NFD", name).casefold()
+
+
 def _entry_name(parent, name):
-    """parent 里 name 这一项在磁盘上的真实拼写（大小写不敏感的磁盘上 git 可能用别的大小写引用它）：
-    按 lstat 身份在目录项里找；不存在或找不到就原样返回。"""
+    """parent 里 name 这一项在磁盘上的真实拼写（git 可能用大小写或 Unicode 写法不同的别名引用它）：
+    在目录项里找名字等价、lstat 身份相同的那一项。不存在就原样返回；存在却找不到唯一的一项 → 拒绝派发。"""
     try:
         st = os.lstat(os.path.join(parent, name))
-    except OSError:
+    except FileNotFoundError:
         return name
-    if name in _listdir(parent):
+    except OSError as exc:
+        raise _unavailable(f"读不到 git 相关路径 {os.path.join(parent, name)}（{exc.strerror}），确认不了它是哪个文件，"
+                           "不派发") from None
+    entries = _listdir(parent)
+    if name in entries:
         return name
-    for entry in _listdir(parent):
-        if entry.lower() == name.lower():
-            try:
-                other = os.lstat(os.path.join(parent, entry))
-            except OSError:
-                continue
-            if (other.st_dev, other.st_ino) == (st.st_dev, st.st_ino):
-                return entry
-    return name
+    found = []
+    for entry in entries:
+        if _name_key(entry) != _name_key(name):
+            continue
+        try:
+            other = os.lstat(os.path.join(parent, entry))
+        except OSError:
+            continue
+        if (other.st_dev, other.st_ino) == (st.st_dev, st.st_ino):
+            found.append(entry)
+    if len(found) != 1:
+        raise _unavailable("git 用到的路径在磁盘上对不上唯一的目录项（文件名别名），确认不了要保护哪个文件，不派发",
+                           path=os.path.join(parent, name))
+    return found[0]
 
 
 def _listdir(path):
@@ -291,6 +306,8 @@ def discover_git(project, limit=None, strict=True):
 
     def commondir_of(gitdir):
         common = os.path.join(gitdir, "commondir")
+        if os.path.lexists(common):
+            raws.append(common)     # 指针文件本身（可能是链接）：git 每次都读它，换掉它就能指到另一套元数据
         if os.path.isfile(common):
             with open(common, encoding="utf-8", errors="replace") as fh:
                 raw = os.path.join(gitdir, fh.read().strip("\n").strip())   # 保留原始组件，交给 walk_links

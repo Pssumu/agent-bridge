@@ -407,7 +407,7 @@ class OpenCodeAdapter(Adapter):
                             f"{sorted(IMPLEMENT_VERIFIED)}）")
         if _managed_config():
             blockers.append("有 opencode 的系统托管配置（或检查不了）")
-        if not out["logged_in"]:
+        if not out["logged_in"] and not bad:   # 目录结构不对时不给登录命令：照做可能把凭据写到链接指向的地方
             blockers.append("专用状态目录还没登录 DeepSeek")
             out["login_command"] = login_command(root, self.bin, self.cfg.get("node_bin"))
         out["blockers"] = blockers

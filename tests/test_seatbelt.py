@@ -617,6 +617,56 @@ class SeatbeltBoundary(unittest.TestCase):
         self.assertEqual(cm.exception.code, "write_guard_unavailable")
         self.assertIn(self.i("innocent.txt"), cm.exception.details.get("hardlinks", []))
 
+    def test_unicode_alias_of_include_file_still_catches_shared_inode(self):
+        """git 用 Unicode 分解写法引用组合写法的配置文件（APFS 视为同一个名字），它又和普通文件共用 inode：拒绝。"""
+        import unicodedata
+        self.fixture()
+        self.git("init", "-q", self.project)
+        nfc = unicodedata.normalize("NFC", "caf\u00e9.gitconfig")
+        nfd = unicodedata.normalize("NFD", nfc)
+        with open(self.i(nfc), "w") as fh:
+            fh.write("[core]\n")
+        if not os.path.exists(self.i(nfd)) or nfd in os.listdir(self.project):
+            self.skipTest("文件系统不把两种 Unicode 写法当成同一个名字")
+        self.git("config", "core.precomposeunicode", "false")    # 让 git 原样给出分解写法
+        self.git("config", "include.path", self.i(nfd))
+        os.link(self.i(nfc), self.i("innocent.txt"))
+        self.assertEqual(write_guard._canon_path(self.i(nfd)), self.i(nfc))
+        with self.assertRaises(BridgeError) as cm:
+            self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+        self.assertIn(self.i("innocent.txt"), cm.exception.details.get("hardlinks", []))
+
+    def test_commondir_pointer_file_linked_elsewhere_is_protected(self):
+        """`<gitdir>/commondir` 本身是链接、指向项目里的普通文件：git 每次读那个文件，它也不能写；
+        指向状态叶子时没法保护，拒绝派发。"""
+        self.fixture()
+        self.git("init", "-q", "--bare", self.i("common"))
+        gitdir = self.i("wtmeta")
+        os.makedirs(gitdir)
+        with open(os.path.join(gitdir, "HEAD"), "w") as fh:
+            fh.write("ref: refs/heads/main\n")
+        with open(self.i("ptr.txt"), "w") as fh:
+            fh.write("../common\n")
+        os.symlink(os.path.join("..", "ptr.txt"), os.path.join(gitdir, "commondir"))
+        os.makedirs(self.i("wt"))
+        with open(self.i("wt", ".git"), "w") as fh:
+            fh.write(f"gitdir: {gitdir}\n")
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("ptr.txt")))
+        self.assertTrue(self.run_plan(plan, self.i("wt", "code.txt")))
+        plan.close()
+        state = os.path.join(self.real, "state-leaf")
+        os.makedirs(state)
+        with open(os.path.join(state, "ptr.txt"), "w") as fh:
+            fh.write(self.i("common") + "\n")
+        os.unlink(os.path.join(gitdir, "commondir"))
+        os.symlink(os.path.join(state, "ptr.txt"), os.path.join(gitdir, "commondir"))
+        with self.assertRaises(BridgeError) as cm:
+            write_guard.SeatbeltGuard().prepare({"project": self.project, "state": [state], "tmp": self.tmp},
+                                                self.real)
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
     def test_git_paths_into_other_writable_roots_refuse(self):
         """hooks 目录或 include 目标落在执行方的状态叶子里：没法只保护它，派发前拒绝。"""
         self.fixture()

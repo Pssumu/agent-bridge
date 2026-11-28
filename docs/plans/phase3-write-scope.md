@@ -204,3 +204,11 @@ accepted 回执和 meta 记录本轮实际放行的 `write_scope`；`doctor` 显
 - git 会用到的路径（hooks、配置、include 目标、gitdir、沿途链接）落在其他可写根（状态叶子、本轮 tmp）里或包含它们 → 拒绝派发。
 - `doctor` 用只读结构检查（`_state_dirs_ok`，和派发时 `_safe_dirs` 同样的规则）确认状态目录各级是本用户的真实目录，链接 → `blocked`、不报已登录。
 - 回归测试补上稳定列表的内容断言；README / errors.md 错误码表述修正。
+
+## 收尾复审第 3 轮（Codex）后的修改
+
+3 条全部核实（新测试在旧代码上失败）并修复：
+
+- `_entry_name` 按 APFS 的名字等价（Unicode NFD + casefold）找候选目录项，再核对 lstat 身份；路径存在却对不上唯一一项 → 拒绝派发。（macOS 上 git 默认 `core.precomposeunicode=true` 会把名字转回组合写法，用户关掉它时才会出现分解写法。）
+- `<gitdir>/commondir` 指针文件本身（可能是链接）也交给 `walk_links` 保护：落在项目里拒写并审计，落在状态叶子 / 本轮 tmp 里拒绝派发。
+- `doctor`：状态目录结构不合规时不给登录命令，只报阻塞原因。

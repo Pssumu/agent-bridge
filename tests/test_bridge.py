@@ -652,6 +652,8 @@ class DeepSeekViaOpenCode(Bridge):
         self.assertEqual(w["implement"], "blocked")
         self.assertFalse(w["write_state"]["logged_in"])
         self.assertTrue(any("链接" in b for b in w["write_state"]["blockers"]), w)
+        self.assertNotIn("login_command", w["write_state"])          # 照做可能把凭据写到链接指向的地方
+        self.assertFalse(any("auth login" in n for n in ev[-1]["notes"]), ev[-1]["notes"])
 
     def test_login_command_quotes_paths_and_uses_configured_binary(self):
         import shlex

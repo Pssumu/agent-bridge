@@ -218,6 +218,8 @@ def _doctor(cfg, data_dir):
             adapter = get_adapter(wcfg)
             entry.update(agent=adapter.agent,
                          isolation={t: s.isolation for t, s in adapter.spec.tasks.items()})
+            if "implement" in adapter.tasks:   # 写入任务的系统级写入保护（和 send / resume 用同一套准入判断）
+                entry["write_guard"] = adapter.spec.tasks["implement"].write_guard or "unavailable"
             found = adapter.check()
             problems += [f"{name}: {p}" for p in found]
             if found:
@@ -239,7 +241,8 @@ def _doctor(cfg, data_dir):
             elif pre:
                 notes.append(f"{name}: [{pre.get('code')}] {pre.get('message')}")
             usable = version["status"] != "blocked" and not (pre and pre.get("blocking"))
-            entry["available_tasks"] = list(adapter.tasks) if usable else []
+            entry["available_tasks"] = [t for t in adapter.tasks
+                                        if t != "implement" or core.implement_admissible(adapter)] if usable else []
         except BridgeError as exc:
             problems.append(f"{name}: {exc.message}")
     pandoc = cfg.get("pandoc_bin")

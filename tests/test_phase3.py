@@ -458,8 +458,8 @@ class Phase3(unittest.TestCase):
         rc, ev = self.impl("a")
         run_id = ev[-1]["run_id"]
 
-        def strip(meta):
-            meta.pop("write_scope")
+        def strip(meta):                   # 去掉项目范围；专用状态目录的登记保留（会话在那里）
+            meta["write_scope"] = {"state_root": meta["write_scope"]["state_root"]}
             for r in meta["rounds"]:
                 r.pop("write_scope", None)
         self.edit_meta(run_id, strip)
@@ -469,6 +469,27 @@ class Phase3(unittest.TestCase):
         self.assertEqual(meta["write_scope"]["registered_at"], "resume")
         self.assertEqual(meta["write_scope"]["project"]["ino"], os.stat(self.project).st_ino)
         self.assertIn("write_scope", meta["rounds"][1])
+
+    def test_run_without_registered_state_root_needs_new_run(self):
+        """会话不在专用状态目录里的旧写入 run（0.4.0 时 opencode 用的是用户自己的数据库）：改绑定之前请用户确认新开。"""
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+        self.edit_meta(run_id, lambda m: m.pop("write_scope"))
+        before = self.calls()
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "session_state_unavailable"), ev)
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.meta(run_id)["rounds"]), 1)
+        self.assertNotIn("write_scope", self.meta(run_id))
+
+    def test_state_root_replaced_between_rounds_refuses(self):
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+        self.edit_meta(run_id, lambda m: m["write_scope"]["state_root"].update(ino=1))
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "write_scope_changed"), ev)
 
     def test_legacy_run_with_now_forbidden_project_cannot_resume(self):
         self.script({"lines": oc_lines(IMPL_REPLY)})
@@ -503,7 +524,7 @@ class Phase3(unittest.TestCase):
         run_id = ev[-1]["run_id"]
 
         def legacy(meta):
-            meta.pop("write_scope")
+            meta["write_scope"] = {"state_root": meta["write_scope"]["state_root"]}
             meta["project_dir"] = link
         self.edit_meta(run_id, legacy)
         rc, ev = self.impl_resume(run_id)
@@ -620,7 +641,7 @@ class Phase3(unittest.TestCase):
         run_id = ev[-1]["run_id"]
 
         def legacy(meta):
-            meta.pop("write_scope")
+            meta["write_scope"] = {"state_root": meta["write_scope"]["state_root"]}
             meta["project_dir"] = link
         self.edit_meta(run_id, legacy)
         os.unlink(link)
@@ -629,7 +650,7 @@ class Phase3(unittest.TestCase):
         rc, ev = self.impl_resume(run_id, "--project", b)
         self.assertEqual((rc, ev[-1]["code"]), (3, "project_mismatch"), ev)
         self.assertEqual(self.calls(), before)
-        self.assertNotIn("write_scope", self.meta(run_id))   # 被拒时什么都没登记
+        self.assertNotIn("project", self.meta(run_id)["write_scope"])   # 被拒时没有登记项目范围
 
     def test_explicit_original_project_after_move_reports_scope_changed(self):
         self.script({"lines": oc_lines(IMPL_REPLY)})

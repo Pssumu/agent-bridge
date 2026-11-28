@@ -288,7 +288,7 @@ class SeatbeltBoundary(unittest.TestCase):
         subprocess.run(["git", "-C", self.project, "config", "core.hooksPath", ".husky"], check=True)
         os.makedirs(self.i(".husky"))
         plan = self.guard()
-        self.assertIn(".husky（core.hooksPath）", plan.describe()["protected"])
+        self.assertIn(".husky（hooks 目录）", plan.describe()["protected"])
         self.assertFalse(self.run_plan(plan, self.i(".husky", "pre-commit")))
         self.assertTrue(self.run_plan(plan, self.i("src.txt")))
         # 指向项目外的 hooksPath：本来就写不了，不另加规则
@@ -359,6 +359,70 @@ class SeatbeltBoundary(unittest.TestCase):
         for rel in (".GIT/HEAD", "x/.Git/config", "y/.gIT"):
             with self.subTest(rel=rel):
                 self.assertFalse(self.run_plan(plan, self.i(rel)), rel)
+
+    def test_project_that_is_a_bare_repo_refuses(self):
+        self.fixture()
+        shutil.rmtree(self.project)
+        self.git("init", "-q", "--bare", self.project, cwd=self.real)
+        with self.assertRaises(BridgeError) as cm:
+            self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
+    def test_commondir_of_plain_git_dir_is_protected(self):
+        """普通 .git 目录里的 commondir 指向项目里另一个名字普通的目录：那里也不能写。"""
+        self.fixture()
+        shared = self.i("shared-meta")
+        self.git("init", "-q", "--bare", shared)
+        self.git("init", "-q", self.i("w"))
+        with open(self.i("w", ".git", "commondir"), "w") as fh:
+            fh.write("../../shared-meta\n")
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, os.path.join(shared, "config")))
+
+    def test_hooks_query_ignores_git_env_and_keeps_trailing_spaces(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        os.makedirs(self.i("hk "))                            # 带尾随空格的目录名
+        os.makedirs(self.i("hk"))
+        self.git("config", "core.hooksPath", "hk ")
+        with mock.patch.dict(os.environ, {"GIT_DIR": "/nonexistent", "GIT_CONFIG_GLOBAL": "/dev/null"}):
+            plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("hk ", "pre-commit")))
+        self.assertTrue(self.run_plan(plan, self.i("hk", "unrelated")))
+
+    def test_hooks_path_through_symlink_protects_entry_and_target(self):
+        self.fixture()
+        self.git("init", "-q", self.project)
+        os.makedirs(self.i("real-hooks"))
+        os.symlink("real-hooks", self.i("hooks-link"))
+        self.git("config", "core.hooksPath", "hooks-link")
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("real-hooks", "pre-commit")))
+        p = subprocess.run(plan.wrap(["/bin/rm", self.i("hooks-link")]), capture_output=True)
+        self.assertNotEqual(p.returncode, 0)                   # 入口（链接本身）也不能被换掉
+        self.assertTrue(os.path.islink(self.i("hooks-link")))
+
+    def test_failed_hooks_query_refuses(self):
+        self.fixture()
+        self.git("init", "-q", self.i("broken"))
+        with open(self.i("broken", ".git", "config"), "a") as fh:
+            fh.write("[[[ not valid\n")
+        with self.assertRaises(BridgeError) as cm:
+            self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
+    def test_post_run_audit_sees_new_repos_and_scan_errors(self):
+        self.fixture()
+        plan = self.guard()
+        self.assertEqual(plan.git_changes()["count"], 0)
+        self.git("init", "-q", self.i("later"))               # 沙箱外新建的仓库（模拟）
+        got = plan.git_changes()
+        self.assertGreater(got["count"], 0)
+        self.assertTrue(any("later" in c for c in got["changed"]))
+        locked = self.i("later", ".git", "refs")
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o755)
+        self.assertFalse(plan.git_changes()["complete"])
 
     def test_post_run_git_audit(self):
         """事后检查：沙箱拦住了就没有变化；沙箱外有人改了（模拟）就报出来。"""

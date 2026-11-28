@@ -380,7 +380,7 @@ class DeepSeekViaOpenCode(Bridge):
         auth_dir = os.path.join(self.data, "agent-state", "opencode", "data", "opencode")
         os.makedirs(auth_dir, exist_ok=True)
         with open(os.path.join(auth_dir, "auth.json"), "w") as fh:
-            fh.write("{}")
+            fh.write('{"deepseek": {"type": "api", "key": "test-not-a-real-key"}}')
 
     def oc_calls(self):
         with open(self.oc_log, encoding="utf-8") as fh:
@@ -510,6 +510,77 @@ class DeepSeekViaOpenCode(Bridge):
         run = adapter.build_cmd(RoundRequest(prompt="", project_dir=self.project, schema_path="s", reply_tmp="r",
                                              stdout_path="o", stderr_path="e", timeout_s=1, task="implement"))
         self.assertIn('mcp_servers={"a.b"={enabled=false},plain={enabled=false}}', run)
+
+    def oc_adapter(self, version="1.19.6"):
+        from types import SimpleNamespace
+        from agent_bridge.adapters.opencode import OpenCodeAdapter
+        adapter = OpenCodeAdapter({"adapter": "opencode", "bin": FAKE_OC})
+        adapter.probe = SimpleNamespace(version=version)
+        return adapter
+
+    def test_opencode_state_dirs_linked_outside_are_refused_untouched(self):
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(outside)
+        data = os.path.join(self.tmp, "data2")
+        os.makedirs(data)
+        os.symlink(outside, os.path.join(data, "agent-state"))
+        with self.assertRaises(BridgeError) as cm:
+            self.oc_adapter().prepare_write(data, "deepseek/x", {"tmp": "/t"})
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+        self.assertEqual(os.listdir(outside), [])               # 什么都没在外面建
+
+    def test_opencode_auth_file_must_hold_a_deepseek_key(self):
+        auth = os.path.join(self.data, "agent-state", "opencode", "data", "opencode", "auth.json")
+        for text in ("", "not json", "{}", '{"deepseek": {"type": "oauth", "key": "k"}}',
+                     '{"deepseek": {"type": "api", "key": "  "}}', '{"moonshot": {"type": "api", "key": "k"}}'):
+            with self.subTest(text=text):
+                with open(auth, "w") as fh:
+                    fh.write(text)
+                with self.assertRaises(BridgeError) as cm:
+                    self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+                self.assertEqual(cm.exception.code, "opencode_login_required")
+                self.assertNotIn("command", json.dumps(cm.exception.details.get("state_root", "")))
+
+    def test_opencode_write_needs_verified_version_and_no_managed_config(self):
+        from agent_bridge.adapters import opencode
+        with self.assertRaises(BridgeError) as cm:
+            self.oc_adapter("1.19.7").prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+        managed = os.path.join(self.tmp, "managed")
+        os.makedirs(managed)
+        with mock.patch.object(opencode, "MANAGED_CONFIG", (managed,)):
+            with self.assertRaises(BridgeError) as cm:
+                self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+        self.assertEqual(cm.exception.details["managed"], [managed])
+
+    def test_opencode_write_env_drops_inherited_keys_and_config(self):
+        adapter = self.oc_adapter()
+        adapter.prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
+        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "x", "OPENCODE_CONFIG": "/evil.json",
+                                          "SOME_API_TOKEN": "y", "KEEP_ME": "1"}):
+            env = adapter.env()
+        self.assertNotIn("DEEPSEEK_API_KEY", env)
+        self.assertNotIn("SOME_API_TOKEN", env)
+        self.assertNotIn("OPENCODE_CONFIG", env)
+        self.assertEqual(env["KEEP_ME"], "1")
+        self.assertTrue(env["OPENCODE_DB"].endswith(os.path.join("agent-state", "opencode", "db", "opencode.db")))
+
+    def test_passthrough_guard_never_applies_to_real_workers(self):
+        from agent_bridge import write_guard
+        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_TESTING": "1", "AGENT_BRIDGE_TEST_GUARD": "passthrough"}):
+            self.assertIsInstance(write_guard.get_guard("seatbelt", "w", "/usr/local/bin/opencode"),
+                                  write_guard.SeatbeltGuard)
+            self.assertIsInstance(write_guard.get_guard("seatbelt", "w", FAKE_OC), write_guard.PassthroughGuard)
+
+    def test_suspended_worker_refused_before_version_probe_and_doctor_agrees(self):
+        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project, "--request-file", self.req,
+                              "--task", "implement", env={"FAKE_CODEX_VERSION": "garbage"})
+        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
+        rc, ev = self.run_cli("doctor")
+        workers = ev[-1]["workers"]
+        self.assertEqual(workers["codex"]["write_guard"], "unavailable")
+        self.assertNotIn("implement", workers["codex"]["available_tasks"])
+        self.assertEqual(workers["deepseek"]["write_guard"], "seatbelt")
 
     def test_opencode_implement_needs_login_in_state_root(self):
         os.unlink(os.path.join(self.data, "agent-state", "opencode", "data", "opencode", "auth.json"))

@@ -45,6 +45,8 @@ class WritePrep:
     state: list = field(default_factory=list)          # 执行方状态叶子（真实路径，会加进写入范围）
     guard_params: dict = field(default_factory=dict)   # 覆盖 TaskSpec.guard_params（如按模型决定的 egress_hosts）
     warnings: list = field(default_factory=list)
+    # 执行方专用状态根的身份 {"path", "dev", "ino"}（有的话）：首轮登记进 meta，续接时复核
+    state_root: Optional[dict] = None
 
 
 @dataclass

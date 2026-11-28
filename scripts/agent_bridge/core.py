@@ -150,14 +150,14 @@ def send(cfg, data_dir, args):
     worker, wcfg = worker_config(cfg, args.worker, host)
     check_not_self(host, worker, wcfg)
     adapter = get_adapter(wcfg)
-    probe_writable(data_dir)   # 先确认数据目录可写：失败时什么状态都不留下
-    preflight_warnings = _check_adapter(adapter)
     task = args.task or "review"
     _task_spec(task)
     if task not in adapter.tasks:
         raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {task} 任务", supported=list(adapter.tasks))
     if task == "implement":
-        _require_write_guard(adapter, worker)   # 没通过系统级验收：建 run 之前就拒绝
+        _require_write_guard(adapter, worker)   # 静态准入：在版本探测、建 run 之前就拒绝
+    probe_writable(data_dir)   # 先确认数据目录可写：失败时什么状态都不留下
+    preflight_warnings = _check_adapter(adapter)
     scope = write_scope.check_project(args.project, data_dir) if task == "implement" else None
     project = scope["path"] if scope else _project_dir(args.project)
     _timeout_minutes(cfg, args)
@@ -399,9 +399,9 @@ def resume(cfg, data_dir, args):
         # 下面只改内存里的 meta；派发登记（_commit_dispatch）时才写盘
         if not meta.get("host"):
             meta["host"] = host   # 旧记录缺 host：归属已经确认，补上
-        if implement and "write_scope" not in meta:
+        if implement and not (meta.get("write_scope") or {}).get("project"):
             # 0.4.0 的写入 run 没有登记范围：按新规则校验通过后，以这次续接时的目录身份登记
-            meta["write_scope"] = {"project": scope, "registered_at": "resume"}
+            meta["write_scope"] = dict(meta.get("write_scope") or {}, project=scope, registered_at="resume")
             meta["project_dir"] = scope["path"]   # 之后的工作目录、快照、回执都用这个已校验的路径
         if key:
             meta["host_session"] = key
@@ -509,14 +509,36 @@ def _pre_spawn_check(meta, data_dir, plan):
         raise _NotStarted(exc) from None
 
 
-def _require_write_guard(adapter, worker):
-    """写入任务必须由通过系统级验收的写入保护后端承担（TaskSpec.write_guard）；没有就在 accepted 之前拒绝：
-    不建新轮、不改绑定、不启动执行方。只读审核不受影响。"""
+def implement_admissible(adapter):
+    """写入任务的静态准入（send / resume / doctor 共用）：adapter 声明了通过系统级验收的写入保护后端。"""
     tspec = adapter.spec.tasks.get("implement")
-    if not tspec or not tspec.write_guard:
+    return bool(tspec and tspec.write_guard)
+
+
+def _require_write_guard(adapter, worker):
+    """写入任务必须由通过系统级验收的写入保护后端承担（TaskSpec.write_guard）；没有就在版本探测和 accepted 之前
+    拒绝：不建新轮、不改绑定、不启动执行方。只读审核不受影响。"""
+    if not implement_admissible(adapter):
         raise BridgeError("write_guard_unavailable",
-                          f"执行方 {worker} 的写入任务还没有通过系统级写入保护验收（0.5.0 只启用 codex 和 opencode），"
-                          "不派发；只读审核不受影响", worker=worker, adapter=adapter.name)
+                          f"执行方 {worker} 的写入任务在这个版本不可用（没有通过系统级写入保护验收，或已暂停）；"
+                          "只读审核不受影响", worker=worker, adapter=adapter.name)
+
+
+def _check_state_root(meta, current):
+    """执行方专用状态根：首轮登记（只改内存里的 meta，派发登记时才写盘）；续接时必须是同一个目录。
+    已有执行方会话、却没登记过状态根的 run（会话在别的状态目录里），续接会找不到会话 → 改绑定之前请用户确认新开。"""
+    registered = meta["write_scope"].get("state_root")
+    if registered:
+        if (registered.get("path"), registered.get("dev"), registered.get("ino")) != \
+                (current["path"], current["dev"], current["ino"]):
+            raise NeedsUser("write_scope_changed", "执行方的专用状态目录变了（被替换或移动），续接会找不到原来的会话；"
+                            "请和用户确认后新开（send --new）", registered=registered.get("path"), current=current["path"])
+    elif meta.get("native_session_id"):
+        raise NeedsUser("session_state_unavailable",
+                        "这个写入 run 的执行方会话不在专用状态目录里（旧版本或别的状态目录建的），续接找不到它；"
+                        "请和用户确认后新开（send --new）", run_id=meta.get("run_id"), state_root=current["path"])
+    else:
+        meta["write_scope"]["state_root"] = dict(current)
 
 
 def _prepare_guard(data_dir, meta, rnd, rdir, adapter, model):
@@ -526,8 +548,10 @@ def _prepare_guard(data_dir, meta, rnd, rdir, adapter, model):
     tspec = adapter.spec.tasks["implement"]
     prep = adapter.prepare_write(data_dir, model, rnd["write_scope"])
     rnd["write_scope"]["state"] = list(prep.state)
+    if prep.state_root:
+        _check_state_root(meta, prep.state_root)
     params = dict(tspec.guard_params, **prep.guard_params)
-    guard = write_guard.get_guard(tspec.write_guard, meta["worker"])
+    guard = write_guard.get_guard(tspec.write_guard, meta["worker"], getattr(adapter, "bin", None))
     plan = guard.prepare(rnd["write_scope"], rdir, params, registered=meta["write_scope"]["project"])
     plan.warnings = list(prep.warnings) + list(plan.warnings)
     rnd["write_guard"] = plan.describe()
@@ -614,6 +638,7 @@ def _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress):
         final["worker_status"] = worker_status   # 执行方本身的结果（已确定时才有）
     if rnd.get("changes") is not None:
         final["changes"] = rnd["changes"]
+    _add_git_audit(final, rnd)
     _emit_final(final)
     return EXIT_FAILED
 
@@ -723,6 +748,8 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
             rnd["cleanup"] = cleanup
         if before is not None:
             rnd["changes"] = _changes_after(before, meta["project_dir"], cleanup, launched=bool(marker.get("pgid")))
+        if plan is not None and marker.get("pgid"):
+            rnd["git_metadata"] = _git_audit(plan, cleanup)
         meta["status"] = "interrupted"
         with contextlib.suppress(BridgeError):
             mailbox.save_meta(run_dir, meta)
@@ -734,6 +761,7 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
             final["cleanup_pending"] = rnd["cleanup_pending"]
         if rnd.get("changes") is not None:
             final["changes"] = rnd["changes"]
+        _add_git_audit(final, rnd)
         with contextlib.suppress(OSError):
             emit(final)
         code = exc.code if isinstance(exc, SystemExit) else EXIT_INTERRUPTED
@@ -745,7 +773,7 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
     if before is not None:
         changes = _changes_after(before, meta["project_dir"], cleanup, launched=result is not None)
         rnd["changes"] = changes   # 桥接层实测的改动，以此为准
-    if plan is not None and result is not None:
+    if plan is not None and (result is not None or marker.get("pgid")):   # 实际启动过的轮次都要检查
         rnd["git_metadata"] = _git_audit(plan, cleanup)
     if save_errors:
         raise save_errors[0]
@@ -776,14 +804,20 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         final["cleanup_pending"] = rnd["cleanup_pending"]
     if rnd.get("warnings"):
         final["warnings"] = rnd["warnings"]
-    audit = rnd.get("git_metadata")
-    if audit and (audit.get("count") or not audit.get("verified")):
-        final["git_metadata"] = audit
-        final["warnings"] = list(final.get("warnings") or []) + [
-            "[git_metadata_changed] 项目里的 git 元数据（.git、hooks 目录等）有变化或确认不了：在检查之前不要在这些目录"
-            "里执行 git 命令（git 可能会运行其中的程序）" if audit.get("count") else
-            "[git_metadata_unverified] 确认不了项目里的 git 元数据有没有被改动：在检查之前先别在这个项目里执行 git 命令"]
+    _add_git_audit(final, rnd)
     return _finalize(meta, rnd, run_dir, rdir, task, status, error, reply, reply_tmp, changes, final)
+
+
+def _add_git_audit(final, rnd):
+    """git 元数据事后检查有变化或没能完整比对：回执里带上结果和警告（检查完之前别运行 git）。"""
+    audit = rnd.get("git_metadata")
+    if not audit or (not audit.get("count") and audit.get("verified")):
+        return
+    final["git_metadata"] = audit
+    final["warnings"] = list(final.get("warnings") or []) + [
+        "[git_metadata_changed] 项目里的 git 元数据（.git、hooks 目录等）有变化：在检查之前不要在这些目录里执行 git 命令"
+        "（git 可能会运行其中的程序），请直接查看列出的文件" if audit.get("count") else
+        "[git_metadata_unverified] 确认不了项目里的 git 元数据有没有被改动：在检查之前先别在这个项目里执行 git 命令"]
 
 
 def _git_audit(plan, cleanup):
@@ -793,17 +827,21 @@ def _git_audit(plan, cleanup):
     result = plan.git_changes()
     if result is None:
         return None
-    return {"verified": result["complete"], "count": result["count"], "changed": result["changed"]}
+    out = {"verified": result["complete"], "count": result["count"], "changed": result["changed"]}
+    if result.get("unhashed"):
+        out["metadata_only"] = result["unhashed"]   # 这些文件（objects/、大文件）只比了元数据，没比内容
+    return out
 
 
 def _changes_after(before, project, cleanup, launched):
     """写入任务的实测改动。执行方没确认停干净时不取“改动后”快照：它可能还在改，列表会误导人。"""
     if launched and not _cleanup_clean(cleanup):
-        return {"final": False, "note": "确认不了执行方已经停止，改动可能还在发生；请直接查看目录差异（如 git diff）"}
+        return {"final": False, "note": "确认不了执行方已经停止，改动可能还在发生；请直接查看文件"
+                "（检查完 git 元数据之前先别运行 git 命令）"}
     try:
         return _diff_snapshots(before, _snapshot(project))
     except OSError:
-        return {"final": False, "note": "读取目录快照失败；请直接查看目录差异"}
+        return {"final": False, "note": "读取目录快照失败；请直接查看文件（检查完 git 元数据之前先别运行 git 命令）"}
 
 
 def _under(path, root):

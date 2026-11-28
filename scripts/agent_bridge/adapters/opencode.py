@@ -81,6 +81,91 @@ WRITE_ENV_FLAGS = {
 }
 
 
+# 写入任务实测验收过的 (opencode 版本, CPU 架构)：最小权限清单只在这些组合上测过；别的组合（含更新的版本）写入一律拒绝，
+# allow_unverified_version 也放行不了（它只管只读任务的版本门槛）
+IMPLEMENT_VERIFIED = {("1.19.6", "arm64")}
+# opencode 1.19.6 会读的系统托管配置（桥接层隔离不了）：存在就拒绝写入任务
+MANAGED_CONFIG = ("/Library/Application Support/opencode",
+                  "/Library/Managed Preferences/{user}/ai.opencode.managed.plist",
+                  "/Library/Managed Preferences/ai.opencode.managed.plist")
+
+
+def _unavailable(message, **details):
+    return BridgeError("write_guard_unavailable", message, **details)
+
+
+def _safe_dirs(base, rel_parts):
+    """在 base（已校验的真实目录）下逐级确认 / 创建目录：已存在的必须是本用户拥有的真实目录（不是链接），
+    不存在的以 0700 创建。任何一级不对都拒绝，什么都不在外面写。返回最终路径。"""
+    path = base
+    for part in rel_parts:
+        path = os.path.join(path, part)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            try:
+                os.mkdir(path, 0o700)
+            except OSError as exc:
+                raise _unavailable(f"建不了 opencode 的专用状态目录：{path}（{exc.strerror}）", path=path) from None
+            continue
+        except OSError as exc:
+            raise _unavailable(f"读不到 opencode 的专用状态目录：{path}（{exc.strerror}）", path=path) from None
+        import stat as _stat
+        if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise _unavailable(f"opencode 专用状态目录的这一级不是本用户的真实目录（可能被换成了链接）：{path}",
+                               path=path)
+    return path
+
+
+def _auth_ok(path):
+    """专用状态根里的登录文件：本用户的普通文件，JSON 里有 deepseek 的 API key（只看类型和是否为空，不读内容）。"""
+    import stat as _stat
+    try:
+        st = os.lstat(path)
+        if not _stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    entry = data.get("deepseek") if isinstance(data, dict) else None
+    return isinstance(entry, dict) and entry.get("type") == "api" and isinstance(entry.get("key"), str) \
+        and bool(entry["key"].strip())
+
+
+def _install_ripgrep(dest):
+    """把用户 opencode 缓存里的 ripgrep 装进专用状态根：源必须是可执行的普通文件；先写临时文件再原子替换。
+    返回是否可用。dest 已存在时必须是本用户的普通可执行文件（不是链接），否则拒绝。"""
+    import stat as _stat
+    import tempfile
+    try:
+        st = os.lstat(dest)
+        if _stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and os.access(dest, os.X_OK):
+            return True
+        raise _unavailable(f"专用状态目录里的 ripgrep 不是本用户的普通可执行文件：{dest}", path=dest)
+    except FileNotFoundError:
+        pass
+    src = _ripgrep_source()
+    if not src:
+        return False
+    real = os.path.realpath(src)
+    if not os.path.isfile(real) or not os.access(real, os.X_OK):
+        return False
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest), prefix=".rg-")
+    try:
+        with os.fdopen(fd, "wb") as out, open(real, "rb") as inp:
+            shutil.copyfileobj(inp, out)
+        os.chmod(tmp, 0o755)
+        os.replace(tmp, dest)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
 def implement_config():
     """写入任务的 opencode 配置：bridge-implement 读不限（写入由 Seatbelt 管），关闭快照（git 项目里默认会写
     data/opencode/snapshot）。"""
@@ -195,63 +280,57 @@ class OpenCodeAdapter(Adapter):
         write_env = getattr(self, "_write_env", None)
         if write_env:                       # 写入任务：专用状态根 + 写入配置（prepare_write 准备）
             # 继承来的 OPENCODE_*（如 OPENCODE_CONFIG、OPENCODE_CONFIG_DIR）可能把配置指到别处：一律清掉再设
-            env = {k: v for k, v in env.items() if not k.startswith("OPENCODE_")}
+            # 认证只来自专用状态根的 auth.json：继承来的 *_API_KEY / *_API_TOKEN 也清掉
+            env = {k: v for k, v in env.items() if not k.startswith("OPENCODE_")
+                   and not k.endswith(("_API_KEY", "_API_TOKEN"))}
             env.update(write_env)
         else:
             env["OPENCODE_CONFIG_CONTENT"] = json.dumps(REVIEW_AGENT_CONFIG)
         return env
 
     def prepare_write(self, data_dir, model, scope):
-        """写入任务：确认 provider 已验收、用户已在专用状态根登录，预建状态目录、放好 ripgrep，
-        返回可写的状态叶子和出站代理要放行的主机。"""
+        """写入任务：确认版本 / 架构 / provider 已验收、没有托管配置、用户已在专用状态根登录，安全地预建状态目录、
+        装好 ripgrep，返回可写的状态叶子、出站代理要放行的主机和状态根身份。任何一步不对都在 accepted 之前拒绝。"""
+        import platform
+        version = getattr(self.probe, "version", None)
+        if (version, platform.machine()) not in IMPLEMENT_VERIFIED:
+            raise _unavailable(f"opencode 的写入任务只在实测验收过的版本和平台上启用（{sorted(IMPLEMENT_VERIFIED)}），"
+                               f"当前是 {version} / {platform.machine()}；只读审核不受影响", version=version,
+                               machine=platform.machine())
         provider = model.split("/", 1)[0] if isinstance(model, str) and "/" in model else None
         hosts = PROVIDER_HOSTS.get(provider)
         if not hosts:
-            raise BridgeError("write_guard_unavailable",
-                              f"opencode 的写入任务目前只验收了 DeepSeek（模型写成 deepseek/…），当前模型是 {model!r}；"
-                              "请换用 deepseek/ 开头的模型，或改用只读审核", model=model,
-                              verified=sorted(PROVIDER_HOSTS))
-        root = state_root(data_dir)
-        try:
-            for rel in ("",) + STATE_PRECREATE:
-                path = os.path.join(root, rel) if rel else root
-                os.makedirs(path, mode=0o700, exist_ok=True)
-            for parent in (os.path.dirname(root), root):
-                os.chmod(parent, 0o700)
-        except OSError as exc:
-            raise BridgeError("write_guard_unavailable", f"建不了 opencode 的专用状态目录：{exc.filename}（{exc.strerror}）",
-                              path=exc.filename) from None
-        if not os.path.isfile(os.path.join(root, "data", "opencode", "auth.json")):
+            raise _unavailable(f"opencode 的写入任务目前只验收了 DeepSeek（模型写成 deepseek/…），当前模型是 {model!r}；"
+                               "请换用 deepseek/ 开头的模型，或改用只读审核", model=model,
+                               verified=sorted(PROVIDER_HOSTS))
+        user = os.environ.get("USER") or ""
+        managed = [m.format(user=user) for m in MANAGED_CONFIG if os.path.exists(m.format(user=user))]
+        if managed:
+            raise _unavailable("这台电脑上有 opencode 的系统托管配置，桥接层隔离不了它，不派发写入任务", managed=managed)
+        base = os.path.realpath(data_dir)
+        root = _safe_dirs(base, ["agent-state", "opencode"])
+        for rel in STATE_PRECREATE:
+            _safe_dirs(root, rel.split("/"))
+        for path in (os.path.dirname(root), root):
+            os.chmod(path, 0o700)
+        if not _auth_ok(os.path.join(root, "data", "opencode", "auth.json")):
             raise BridgeError("opencode_login_required",
-                              "opencode 的写入任务在专用状态目录里运行，那里还没有登录 DeepSeek。请让用户本人在终端运行下面的"
-                              "命令并按提示粘贴 DeepSeek API key（不要代填密钥）", command=login_command(root),
+                              "opencode 的写入任务在专用状态目录里运行，那里还没有登录 DeepSeek（或登录文件不对）。请让用户本人"
+                              "在终端运行下面的命令并按提示粘贴 DeepSeek API key（不要代填密钥）", command=login_command(root),
                               state_root=root)
         warnings = []
-        rg = os.path.join(root, "cache", "opencode", "bin", "rg")
-        if not os.path.isfile(rg):
-            src = _ripgrep_source()
-            if src:
-                try:
-                    shutil.copy2(src, rg)
-                except OSError:
-                    src = None
-            if not src:
-                warnings.append("[ripgrep_missing] 专用状态目录里没有 ripgrep，opencode 的 glob / grep 工具用不了"
-                                "（它会尝试从 github.com 下载，被出站代理拒绝）；读写文件不受影响")
+        if not _install_ripgrep(os.path.join(root, "cache", "opencode", "bin", "rg")):
+            warnings.append("[ripgrep_missing] 专用状态目录里没有 ripgrep，opencode 的 glob / grep 工具用不了"
+                            "（它会尝试从 github.com 下载，被出站代理拒绝）；读写文件不受影响")
         self._write_env = dict(WRITE_ENV_FLAGS,
                                XDG_DATA_HOME=os.path.join(root, "data"), XDG_CONFIG_HOME=os.path.join(root, "config"),
                                XDG_CACHE_HOME=os.path.join(root, "cache"), XDG_STATE_HOME=os.path.join(root, "state"),
                                OPENCODE_DB=os.path.join(root, "db", "opencode.db"),
                                OPENCODE_CONFIG_CONTENT=json.dumps(implement_config()))
+        st = os.stat(root)
         return WritePrep(state=[os.path.join(root, rel) for rel in STATE_WRITABLE],
-                         guard_params={"egress_hosts": hosts}, warnings=warnings)
-
-    def env_for_version(self):
-        env = self.base_env()
-        node = self.cfg.get("node_bin")   # opencode 1.19 是原生程序，一般为空；脚本版启动器才需要
-        if node:
-            env["PATH"] = os.pathsep.join([os.path.dirname(node), env.get("PATH", "")])
-        return env
+                         guard_params={"egress_hosts": hosts}, warnings=warnings,
+                         state_root={"path": root, "dev": st.st_dev, "ino": st.st_ino})
 
     def run_round(self, req: RoundRequest) -> RoundResult:
         state = {"last_reason": None, "texts": [], "step_texts": []}

@@ -61,7 +61,7 @@ class Phase2(unittest.TestCase):
         auth_dir = os.path.join(self.data, "agent-state", "opencode", "data", "opencode")
         os.makedirs(auth_dir, exist_ok=True)
         with open(os.path.join(auth_dir, "auth.json"), "w") as fh:
-            fh.write("{}")
+            fh.write('{"deepseek": {"type": "api", "key": "test-not-a-real-key"}}')
         self.req = os.path.join(self.tmp, "req.md")
         with open(self.req, "w", encoding="utf-8") as fh:
             fh.write("# 测试\n\n内容")

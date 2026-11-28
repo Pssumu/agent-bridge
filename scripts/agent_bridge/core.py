@@ -22,7 +22,8 @@ from .config import skill_file, worker_config
 from .identity import check_not_self, worker_agent
 from .errors import (EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, BridgeError, LockBusy, NeedsUser, StorageError,
                      storage_error)
-from .fsutil import atomic_write_json, atomic_write_text, file_lock, makedirs, now, now_iso, parse_iso, probe_writable
+from .fsutil import (atomic_write_json, atomic_write_text, file_lock, makedirs, now, now_iso, parse_iso,
+                     probe_writable, read_json)
 from .hosts import binding_hosts, default_host_warning, resolve_host, run_owner
 from .receipt import emit, render_reply_md
 from .sessions import SessionStore, binding_key, bindings_for, host_key
@@ -361,9 +362,8 @@ def resume(cfg, data_dir, args):
     implement = meta.get("task", "review") == "implement"
     if not implement and not os.path.isdir(meta["project_dir"]):   # 写入任务在持锁后按范围复核（write_scope_changed）
         raise BridgeError("project_missing", f"这个 run 的项目目录不存在了：{meta['project_dir']}")
-    if args.project:
-        given = _project_dir(args.project)
-        if given != meta["project_dir"] and not (implement and write_scope.same_dir(given, meta["project_dir"])):
+    if args.project and not implement:   # 写入任务在持锁、取得最终范围之后再比较
+        if _project_dir(args.project) != meta["project_dir"]:
             raise NeedsUser("project_mismatch", "指定的项目目录和这个 run 不一致；请和用户确认",
                             run_project=meta["project_dir"])
     if not meta.get("native_session_id"):
@@ -388,6 +388,9 @@ def resume(cfg, data_dir, args):
         if implement:
             _check_implement_markers(data_dir, exclude_run=meta["run_id"])
             scope = _resume_scope(meta, data_dir)
+            if args.project and not write_scope.same_dir(args.project, scope["path"]):
+                raise NeedsUser("project_mismatch", "指定的项目目录和这个 run 登记的可写目录不是同一个目录；请和用户确认",
+                                run_project=scope["path"])
         original = copy.deepcopy(meta)   # 归属证据和派发前失败时的恢复点，都以磁盘上的原记录为准
         # 下面只改内存里的 meta；派发登记（_commit_dispatch）时才写盘
         if not meta.get("host"):
@@ -486,7 +489,8 @@ def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, ar
     rnd = {"n": n, "status": "preparing", "started": now_iso(), "model": model,
            "effort": effort, "attachments": []}
     if task == "implement":
-        rnd["write_scope"] = write_scope.round_scope(meta["write_scope"]["project"], write_scope.make_round_tmp(rdir))
+        rnd["write_scope"] = write_scope.round_scope(meta["write_scope"]["project"],
+                                                     write_scope.make_round_tmp(rdir, run_dir))
     meta["rounds"].append(rnd)
     new_entries = convert.prepare(
         run_dir, attachment_paths, cfg.get("pandoc_bin"),
@@ -627,24 +631,19 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         native_session_id=expected, on_session_id=on_session_id, on_spawn=on_spawn,
         limits=_test_limits(), observed=observed,
         tmp_dir=(rnd.get("write_scope") or {}).get("tmp"),
+        # 写入任务：日志打开、命令准备好之后，紧挨着 Popen 再复核一次可写目录（被换掉就不启动）
+        pre_spawn=(lambda: write_scope.verify_project(meta["write_scope"]["project"], data_dir))
+        if task == "implement" else None,
     )
     before = _snapshot(meta["project_dir"]) if task == "implement" else None
-    if task == "implement":
-        # 登记、回执、快照都做完了，紧挨着启动再复核一次：这段时间里目录被换掉就不启动
-        try:
-            write_scope.verify_project(meta["write_scope"]["project"], data_dir)
-        except BridgeError as exc:
-            _settle_marker(rnd, None, launched=False)
-            rnd.update(status="failed", ended=now_iso())
-            final = {"event": "final", "run_id": meta["run_id"], "round": n, "status": "failed",
-                     "native_session_id": meta.get("native_session_id"), "worker_stage": None}
-            error = exc.to_event()
-            error.pop("event", None)
-            return _finalize(meta, rnd, run_dir, rdir, task, "failed", error, None, reply_tmp, None, final)
     progress["stage"] = "launching"
     try:
         result = adapter.run_round(request)
         progress["stage"] = "finished"
+    except NeedsUser as exc:   # 只来自 pre_spawn 的范围复核：执行方没有启动
+        _settle_marker(rnd, observed.get("cleanup"), launched=False)
+        result = None
+        status, error, reply = "failed", {k: v for k, v in exc.to_event().items() if k != "event"}, None
     except (StorageError, OSError) as exc:
         _settle_marker(rnd, observed.get("cleanup"), launched=bool(marker.get("pgid")))
         if isinstance(exc, StorageError) or _under(getattr(exc, "filename", None), rdir):
@@ -973,7 +972,7 @@ def _dir_markers(data_dir, project, exclude_run=None, errors=None):
 def _check_implement_markers(data_dir, exclude_run=None):
     """持全局写入锁时调用：检查所有写入 run（不分项目）留下的未解除清理记录，复核不了就拒绝。
     有读不了的 run 记录时也拒绝：确认不了它是不是一个还没停下的写入任务。"""
-    unreadable = []
+    unreadable = _unverified_run_records(data_dir)
     left = _dir_markers(data_dir, None, exclude_run, errors=unreadable)
     if unreadable:
         raise NeedsUser("implement_state_unverified",
@@ -984,6 +983,35 @@ def _check_implement_markers(data_dir, exclude_run=None):
                         "有别的写入任务的执行方进程没能确认已经退出，可能还在改文件；不能开始新的写入。"
                         "请让用户核实，确认已停止后对那个 run 运行 agent-bridge release --run <run_id> --marker <标记>",
                         markers=left)
+
+
+def _unverified_run_records(data_dir):
+    """有运行痕迹（rounds/ 里有东西）却缺少可用记录的 run：meta.json 缺失、为 null，或不是带 rounds 列表、
+    run_id 对得上的对象。iter_metas 会悄悄跳过这些；刚建好、还没有轮次的 run 目录不算（避免误拦并发派发）。"""
+    root = mailbox.runs_root(data_dir)
+    try:
+        names = os.listdir(root)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise storage_error(exc, root, "list") from None
+    found = []
+    for name in names:
+        run_dir = os.path.join(root, name)
+        rounds = os.path.join(run_dir, "rounds")
+        try:
+            traces = os.path.isdir(rounds) and bool(os.listdir(rounds))
+        except OSError:
+            traces = True
+        if not traces:
+            continue
+        try:
+            meta = read_json(os.path.join(run_dir, "meta.json"))   # 缺失或 null → None
+        except BridgeError:
+            continue   # 读不了 / JSON 损坏：iter_metas 会报，不重复
+        if not isinstance(meta, dict) or not isinstance(meta.get("rounds"), list) or meta.get("run_id") != name:
+            found.append({"run_id": name, "code": "data_corrupt", "message": "有运行痕迹，但 meta.json 缺失或缺少关键字段"})
+    return found
 
 
 def _resume_scope(meta, data_dir):

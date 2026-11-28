@@ -61,14 +61,21 @@ def _ancestors(path):
 
 
 def _aliases(path):
-    """path 的等价写法：macOS 上加上（或去掉）系统数据卷前缀，只取实际存在的。"""
+    """path 的等价写法：macOS 上加上（或去掉）系统数据卷前缀。只有两种写法确实是同一个目录
+    （设备号 + inode 相同）才算别名：/System/Library 这类两边各有一份的同名目录不算。"""
     out = [path]
-    if sys.platform == "darwin":
-        if path == DATA_VOLUME or path.startswith(DATA_VOLUME + "/"):
-            out.append(path[len(DATA_VOLUME):] or "/")
-        else:
-            out.append(DATA_VOLUME + path)
-    return [p for p in out if os.path.exists(p)] or [path]
+    if sys.platform != "darwin":
+        return out
+    if path == DATA_VOLUME or path.startswith(DATA_VOLUME + "/"):
+        alt = path[len(DATA_VOLUME):] or "/"
+    else:
+        alt = DATA_VOLUME + path
+    try:
+        if dir_identity(alt) == dir_identity(path):
+            out.append(alt)
+    except OSError:
+        pass
+    return out
 
 
 def _chain_identities(path):
@@ -124,7 +131,8 @@ def check_project(path, data_dir):
         data_ident = dir_identity(data_real)
     except OSError:
         data_ident = None
-    if data_ident and data_ident in _identities(_ancestors(real)[1:]):
+    # 项目在数据目录里：项目的每种等价写法的上级目录里有数据目录（嵌套 firmlink 也算）
+    if data_ident and any(data_ident in _identities(_ancestors(alias)[1:]) for alias in _aliases(real)):
         refuse("这个目录在数据目录里面")
     return {"path": real, "dev": ident[0], "ino": ident[1]}
 
@@ -157,9 +165,14 @@ def verify_project(registered, data_dir):
     return current
 
 
-def make_round_tmp(rdir):
-    """本轮私有临时目录：以 0700 独占创建。已存在时只接受本用户拥有的真实目录（不跟随符号链接），再收紧权限。"""
-    path = os.path.join(os.path.realpath(rdir), TMP_NAME)   # 真实路径：系统沙箱按真实路径匹配
+def make_round_tmp(rdir, run_dir):
+    """本轮私有临时目录：以 0700 独占创建。已存在时只接受本用户拥有的真实目录（不跟随符号链接），再收紧权限。
+    轮次目录必须真的在这个 run 的目录下面：rounds/ 或 rounds/NN 被换成指向别处的链接时拒绝。"""
+    expected = os.path.join(os.path.realpath(run_dir), os.path.relpath(rdir, run_dir))
+    if os.path.realpath(rdir) != expected:
+        raise StorageError("data_corrupt", f"本轮目录不在 run 目录里（被换成了指向别处的链接）：{rdir}",
+                           path=rdir, real=os.path.realpath(rdir), operation="mkdir_tmp")
+    path = os.path.join(expected, TMP_NAME)   # 真实路径：系统沙箱按真实路径匹配
     try:
         try:
             os.mkdir(path, 0o700)

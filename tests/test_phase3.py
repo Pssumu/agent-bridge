@@ -108,10 +108,12 @@ class WriteScopeUnit(unittest.TestCase):
                          ("write_scope_changed", "project_missing"))
 
     def test_round_tmp_is_private(self):
-        path = write_scope.make_round_tmp(self.tmp)
+        rdir = os.path.join(self.tmp, "rounds", "01")
+        os.makedirs(rdir)
+        path = write_scope.make_round_tmp(rdir, self.tmp)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
         os.chmod(path, 0o777)
-        write_scope.make_round_tmp(self.tmp)
+        write_scope.make_round_tmp(rdir, self.tmp)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o700)
 
 
@@ -128,6 +130,30 @@ class WriteScopeMacTopology(unittest.TestCase):
             with self.assertRaises(BridgeError, msg=path) as cm:
                 write_scope.check_project(path, data)
             self.assertEqual(cm.exception.code, "project_not_allowed", path)
+
+
+class WriteScopeNestedFirmlink(unittest.TestCase):
+    """嵌套 firmlink：/System/Library/AssetsV2 与数据卷下的同名目录是同一目录，但两边的 /System/Library 不是。"""
+    SYS = "/System/Library"
+    DATA_SYS = "/System/Volumes/Data/System/Library"
+
+    def setUp(self):
+        sub = os.path.join(self.SYS, "AssetsV2")
+        try:
+            same_sub = write_scope.dir_identity(sub) == write_scope.dir_identity(os.path.join(self.DATA_SYS, "AssetsV2"))
+            diff_parent = write_scope.dir_identity(self.SYS) != write_scope.dir_identity(self.DATA_SYS)
+        except OSError:
+            self.skipTest("没有这个 macOS 路径拓扑")
+        if not (same_sub and diff_parent):
+            self.skipTest("没有嵌套 firmlink")
+
+    def test_same_name_different_dir_is_not_an_alias(self):
+        self.assertEqual(write_scope._aliases(self.SYS), [self.SYS])
+
+    def test_project_inside_data_dir_through_nested_firmlink_refused(self):
+        with self.assertRaises(BridgeError) as cm:
+            write_scope.check_project(os.path.join(self.SYS, "AssetsV2"), self.DATA_SYS)
+        self.assertEqual(cm.exception.code, "project_not_allowed")
 
 
 class WriteScopeEdges(unittest.TestCase):
@@ -156,9 +182,20 @@ class WriteScopeEdges(unittest.TestCase):
         os.mkdir(rdir)
         os.symlink(target, os.path.join(rdir, "tmp"))
         with self.assertRaises(BridgeError) as cm:
-            write_scope.make_round_tmp(rdir)
+            write_scope.make_round_tmp(rdir, self.tmp)
         self.assertEqual(cm.exception.code, "data_corrupt")
         self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o755)
+
+    def test_round_dir_symlinked_outside_run_refused(self):
+        run = os.path.join(self.tmp, "run")
+        outside = os.path.join(self.tmp, "outside")
+        os.makedirs(os.path.join(run, "rounds"))
+        os.mkdir(outside)
+        os.symlink(outside, os.path.join(run, "rounds", "02"))
+        with self.assertRaises(BridgeError) as cm:
+            write_scope.make_round_tmp(os.path.join(run, "rounds", "02"), run)
+        self.assertEqual(cm.exception.code, "data_corrupt")
+        self.assertEqual(os.listdir(outside), [])
 
 
 class IdentityUnit(unittest.TestCase):
@@ -524,6 +561,164 @@ class Phase3(unittest.TestCase):
         self.assertNotEqual(self.meta(run_id)["project_dir"], os.path.realpath(alias))   # 记录的是真实大小写
         rc, ev = self.cli("list", "--project", alias)
         self.assertEqual([r["run_id"] for r in ev[-1]["runs"]], [run_id], ev)
+
+    # --- 第 2 轮审查补充 ---
+
+    def _plant_run_dir(self, meta_text):
+        d = os.path.join(self.data, "runs", "20260101-000000-x-%06d" % len(os.listdir(os.path.join(self.data, "runs"))))
+        os.makedirs(os.path.join(d, "rounds", "01"))
+        if meta_text is not None:
+            with open(os.path.join(d, "meta.json"), "w") as fh:
+                fh.write(meta_text)
+        return d
+
+    def test_run_with_traces_but_missing_or_empty_meta_blocks_implement(self):
+        self.script(CODEX_OK)
+        rc, ev = self.send()                       # 先让 runs/ 存在
+        self.assertEqual(rc, 0, ev)
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        for text in (None, "null", "{}"):
+            d = self._plant_run_dir(text)
+            rc, ev = self.impl("a")
+            self.assertEqual((rc, ev[-1]["code"]), (3, "implement_state_unverified"), (text, ev))
+            self.assertIn(os.path.basename(d), [u["run_id"] for u in ev[-1]["unreadable"]])
+            shutil.rmtree(d)
+        # 刚建好、还没有轮次的 run 目录不拦
+        os.makedirs(os.path.join(self.data, "runs", "20260101-000000-fresh-000000"))
+        rc, ev = self.impl("a")
+        self.assertEqual(rc, 0, ev)
+
+    def test_explicit_project_compared_with_final_scope(self):
+        """旧 run 的链接在派发前改指别处：显式 --project 指原目录时，按持锁后取得的最终范围比较 → 拒绝。"""
+        b = os.path.realpath(self.project)
+        c = os.path.realpath(self.other_project())
+        link = os.path.join(self.tmp, "link")
+        os.symlink(b, link)
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+
+        def legacy(meta):
+            meta.pop("write_scope")
+            meta["project_dir"] = link
+        self.edit_meta(run_id, legacy)
+        os.unlink(link)
+        os.symlink(c, link)
+        before = self.calls()
+        rc, ev = self.impl_resume(run_id, "--project", b)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "project_mismatch"), ev)
+        self.assertEqual(self.calls(), before)
+        self.assertNotIn("write_scope", self.meta(run_id))   # 被拒时什么都没登记
+
+    def test_explicit_original_project_after_move_reports_scope_changed(self):
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+        os.rename(self.project, os.path.join(self.tmp, "moved"))
+        rc, ev = self.impl_resume(run_id, "--project", self.project)
+        self.assertEqual((rc, ev[-1]["code"]), (3, "write_scope_changed"), ev)
+
+    def _inproc(self, argv, patches):
+        from agent_bridge import cli
+        out = []
+        env_backup = dict(os.environ)
+        os.environ.clear()
+        os.environ.update(self.env)
+        try:
+            with contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                stack.enter_context(mock.patch("agent_bridge.core.emit", side_effect=out.append))
+                rc = cli.main(argv)
+        finally:
+            os.environ.clear()
+            os.environ.update(env_backup)
+        return rc, out
+
+    def test_project_replaced_during_adapter_preparation_does_not_start_worker(self):
+        """在 adapter 准备启动环境时替换目录（复核之后、Popen 之前的最后一段）：仍然不启动。"""
+        from agent_bridge.adapters import opencode
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        real_env = opencode.OpenCodeAdapter.env
+        project = self.project
+
+        def swap_env(adapter):
+            os.rename(project, project + "-old")
+            os.mkdir(project)
+            return real_env(adapter)
+
+        rc, out = self._inproc(["send", "--host", "claude", "--worker", "oc", "--task", "implement", "--project",
+                                project, "--request-file", self.req, "--host-session", "a"],
+                               [mock.patch.object(opencode.OpenCodeAdapter, "env", swap_env)])
+        self.assertEqual(rc, 1, out)
+        final = out[-1]
+        self.assertEqual((final["status"], final["error"]["code"]), ("failed", "write_scope_changed"), final)
+        self.assertEqual(self.calls(), 0)
+        self.assertNotIn("cleanup_pending", self.meta(final["run_id"])["rounds"][0])
+
+    def test_round_dir_symlink_refuses_resume_before_dispatch(self):
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_id = ev[-1]["run_id"]
+        outside = os.path.join(self.tmp, "outside")
+        os.mkdir(outside)
+        rounds = os.path.join(self.data, "runs", run_id, "rounds")
+        nxt = sorted(os.listdir(rounds))[-1]
+        os.symlink(outside, os.path.join(rounds, "%02d" % (int(nxt) + 1)))
+        before = self.calls()
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual((rc, ev[-1]["code"]), (2, "data_corrupt"), ev)
+        self.assertEqual(os.listdir(outside), [])
+        self.assertEqual(self.calls(), before)
+
+    def test_real_terminal_write_failure_leaves_blocking_marker(self):
+        """实际派发：执行方跑完后终态写不进去 → 磁盘上留着清理标记，跨项目写入被拦，直到 release。"""
+        from agent_bridge import core
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        real_save = core.mailbox.save_meta
+
+        def save(run_dir, meta):
+            rnd = (meta.get("rounds") or [{}])[-1]
+            if rnd.get("status") not in (None, "preparing", "running"):
+                raise core.StorageError("data_io_failed", "模拟磁盘满")
+            return real_save(run_dir, meta)
+
+        rc, out = self._inproc(["send", "--host", "claude", "--worker", "oc", "--task", "implement", "--project",
+                                self.project, "--request-file", self.req, "--host-session", "a"],
+                               [mock.patch.object(core.mailbox, "save_meta", side_effect=save)])
+        self.assertEqual(rc, 1, out)
+        run_a = out[-1]["run_id"]
+        marker = self.meta(run_a)["rounds"][0]["cleanup_pending"]
+        self.assertTrue(marker["pgid"])
+        rc, ev = self.impl("b", project=self.other_project())
+        self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
+        self.assertFalse(ev[-1]["markers"][0]["auto_release"])
+        rc, ev = self.cli("release", "--run", run_a, "--marker", marker["id"])
+        self.assertEqual(rc, 0, ev)
+        rc, ev = self.impl("b", project=self.other_project())
+        self.assertEqual(rc, 0, ev)
+
+    def test_real_bridge_crash_leaves_blocking_marker(self):
+        """实际派发中桥接进程被 SIGKILL：执行方进程组随后也停了，标记仍拦住跨项目写入，直到 release。"""
+        first, accepted = self.hold_implement(self.project)
+        run_a = accepted["run_id"]
+        deadline = time.monotonic() + 10
+        while not (self.meta(run_a)["rounds"][0].get("cleanup_pending") or {}).get("pgid"):
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+        marker = self.meta(run_a)["rounds"][0]["cleanup_pending"]
+        first.kill()
+        first.wait(timeout=30)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(marker["pgid"], signal.SIGKILL)
+        time.sleep(0.3)
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("b", project=self.other_project())
+        self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
+        rc, ev = self.cli("release", "--run", run_a, "--marker", marker["id"])
+        self.assertEqual(rc, 0, ev)
+        rc, ev = self.impl("b", project=self.other_project())
+        self.assertEqual(rc, 0, ev)
 
     # ------------------------------------------------------------------ identity
 

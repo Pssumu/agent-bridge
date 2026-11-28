@@ -33,6 +33,8 @@ class RoundRequest:
     observed: Optional[dict] = None
     # 写入任务本轮的私有临时目录（0700）；接入系统级写入保护的 adapter 把它设成 TMPDIR 等
     tmp_dir: Optional[str] = None
+    # 紧挨着 Popen 之前调用（日志已打开、命令和环境已准备好）；抛异常则不启动执行方。写入任务用它最后复核范围
+    pre_spawn: Optional[Callable[[], None]] = None
 
 
 @dataclass

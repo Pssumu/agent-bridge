@@ -157,6 +157,9 @@ def run_stream(req, cmd, env, on_event):
     out = open(req.stdout_path, "wb")
     err = open(req.stderr_path, "wb")
     try:
+        pre_spawn = getattr(req, "pre_spawn", None)
+        if pre_spawn:
+            pre_spawn()   # 例如写入任务最后复核可写目录：抛异常 → 不启动
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=req.project_dir, env=env, start_new_session=True,

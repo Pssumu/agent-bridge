@@ -100,6 +100,16 @@ def _has_control_chars(text):
     return any(ord(c) < 0x20 or ord(c) == 0x7f for c in text)
 
 
+def _home_dirs():
+    homes = [os.path.expanduser("~")]
+    try:
+        import pwd
+        homes.append(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError):
+        pass
+    return [h for h in dict.fromkeys(homes) if h]
+
+
 def check_project(path, data_dir):
     """校验写入任务的 project，返回 {"path", "dev", "ino"}。不合格抛 BridgeError（未派发）。"""
     raw = os.path.expanduser(path)
@@ -121,8 +131,8 @@ def check_project(path, data_dir):
         raise BridgeError("project_not_allowed", f"{why}，不能作为写入任务的可写目录：{real}；"
                           "请让用户指定一个具体的项目目录", project_dir=real)
 
-    home = canonical("~")   # 规范大小写：别名按前缀生成，/system/volumes/data 这种写法也要认出来
-    if ident in _chain_identities(home):
+    # 进程的 HOME 和系统账户登记的主目录都保护（启动环境可能改了 HOME）；规范大小写后再生成别名
+    if any(ident in _chain_identities(canonical(home)) for home in _home_dirs()):
         refuse("这是根目录、主目录或主目录的上级目录")
     data_real = canonical(data_dir)
     if ident in _chain_identities(data_real):

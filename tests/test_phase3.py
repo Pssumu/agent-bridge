@@ -169,6 +169,17 @@ class WriteScopeEdges(unittest.TestCase):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ab-p3e-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
+    def test_account_home_protected_even_when_HOME_differs(self):
+        import pwd
+        account_home = pwd.getpwuid(os.getuid()).pw_dir
+        fake_home = os.path.join(self.tmp, "fake-home")
+        os.mkdir(fake_home)
+        with mock.patch.dict(os.environ, {"HOME": fake_home}):
+            for path in (account_home, fake_home):
+                with self.assertRaises(BridgeError, msg=path) as cm:
+                    write_scope.check_project(path, os.path.join(self.tmp, "data"))
+                self.assertEqual(cm.exception.code, "project_not_allowed", path)
+
     def test_fifo_is_refused_without_blocking(self):
         fifo = os.path.join(self.tmp, "pipe")
         os.mkfifo(fifo)
@@ -681,6 +692,48 @@ class Phase3(unittest.TestCase):
         rc, ev = self.impl("b", project=self.other_project())
         self.assertEqual((rc, ev[-1]["code"]), (3, "implement_state_unverified"), ev)
         self.assertEqual([u["run_id"] for u in ev[-1]["unreadable"]], [run_a])
+
+    def test_malformed_records_refused_without_traceback(self):
+        """结构不对的记录（rounds 里有 null、标记是字符串、task 是列表）：返回 implement_state_unverified，不崩溃。"""
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_a = ev[-1]["run_id"]
+        good = self.meta(run_a)
+        bad_variants = (
+            lambda m: m.update(rounds=[None]),
+            lambda m: m["rounds"][0].update(cleanup_pending="abc"),
+            lambda m: (m["rounds"][0].update(cleanup_pending={"id": "x", "pgid": None}), m.update(task=[])),
+        )
+        for make_bad in bad_variants:
+            meta = json.loads(json.dumps(good))
+            make_bad(meta)
+            self.edit_meta(run_a, lambda m, meta=meta: (m.clear(), m.update(meta)))
+            rc, ev = self.impl("b", project=self.other_project())
+            self.assertEqual((rc, ev[-1]["code"]), (3, "implement_state_unverified"), ev)
+            self.assertEqual([u["run_id"] for u in ev[-1]["unreadable"]], [run_a])
+            self.script(CODEX_OK)
+            rc, ev = self.send("--new", session="r")   # 只读审核（含同项目清理提示）也不崩
+            self.assertEqual(rc, 0, ev)
+            self.script({"lines": oc_lines(IMPL_REPLY)})
+
+    @unittest.skipUnless(sys.platform == "darwin", "大小写别名只在 macOS 上测")
+    def test_recent_runs_matches_legacy_case_alias(self):
+        alias = self.project.upper()
+        if not os.path.isdir(alias):
+            self.skipTest("文件系统大小写敏感")
+        path = self.env["AGENT_BRIDGE_CONFIG"]
+        with open(path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["recent_hours"] = 12
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh)
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        run_a = ev[-1]["run_id"]
+        self.edit_meta(run_a, lambda m: m.update(project_dir=os.path.realpath(alias)))   # 旧版存的大小写别名
+        rc, ev = self.impl("b")
+        self.assertEqual((rc, ev[-1]["code"]), (3, "recent_runs"), ev)
+        self.assertEqual([r["run_id"] for r in ev[-1]["runs"]], [run_a])
 
     def test_rounds_dir_symlinked_outside_creates_nothing_there(self):
         self.script({"lines": oc_lines(IMPL_REPLY)})

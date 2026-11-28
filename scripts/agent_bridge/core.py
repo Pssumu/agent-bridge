@@ -874,7 +874,9 @@ def _check_same_worker(meta, wcfg, worker):
 # ---------------------------------------------------------------- 清理记录 / 目录锁
 
 def _pending(meta):
-    return [r for r in meta.get("rounds", []) if r.get("cleanup_pending")]
+    rounds = meta.get("rounds", [])
+    return [r for r in rounds if isinstance(r, dict) and isinstance(r.get("cleanup_pending"), dict)] \
+        if isinstance(rounds, list) else []
 
 
 def _marker_view(meta, rnd):
@@ -975,7 +977,8 @@ def _check_implement_markers(data_dir, exclude_run=None):
     """持全局写入锁时调用：检查所有写入 run（不分项目）留下的未解除清理记录，复核不了就拒绝。
     有读不了的 run 记录时也拒绝：确认不了它是不是一个还没停下的写入任务。"""
     unreadable = _unverified_run_records(data_dir)
-    left = _dir_markers(data_dir, None, exclude_run, errors=unreadable)
+    if not unreadable:   # 结构校验通过之后才去读清理标记（损坏的记录不能让检查本身崩掉）
+        left = _dir_markers(data_dir, None, exclude_run, errors=unreadable)
     if unreadable:
         raise NeedsUser("implement_state_unverified",
                         "数据目录里有读不了或损坏的 run 记录，确认不了其中有没有还没停下的写入任务；不能开始新的写入。"
@@ -987,9 +990,28 @@ def _check_implement_markers(data_dir, exclude_run=None):
                         markers=left)
 
 
+def _record_problem(meta, name):
+    """run 记录的结构问题（判断清理状态要用到的字段）；没问题返回 None。"""
+    if not isinstance(meta, dict) or meta.get("run_id") != name:
+        return "meta.json 不是对象，或 run_id 和目录名对不上"
+    rounds = meta.get("rounds")
+    if not isinstance(rounds, list) or not all(isinstance(r, dict) for r in rounds):
+        return "rounds 不是由对象组成的列表"
+    if any(r.get("cleanup_pending") is not None and not isinstance(r.get("cleanup_pending"), dict) for r in rounds):
+        return "cleanup_pending 不是对象"
+    task = meta.get("task")
+    if task is not None and not (isinstance(task, str) and task in TASKS):
+        return "任务类型无效"
+    if task is None and any(r.get("cleanup_pending") for r in rounds):
+        return "有待清理标记，但缺少任务类型"   # 判断不了是不是写入任务
+    return None
+
+
 def _unverified_run_records(data_dir):
-    """有运行痕迹（rounds/ 里有东西）却缺少可用记录的 run：meta.json 缺失、为 null，或不是带 rounds 列表、
-    run_id 对得上的对象。iter_metas 会悄悄跳过这些；刚建好、还没有轮次的 run 目录不算（避免误拦并发派发）。"""
+    """确认不了清理状态的 run：
+    - 有运行痕迹（rounds/ 里有东西）却没有记录：meta.json 缺失或为 null（iter_metas 会悄悄跳过）；
+      刚建好、还没有轮次的 run 目录不算（避免误拦并发派发）；
+    - 有记录但结构不对（见 _record_problem）。JSON 损坏、读不了的由 iter_metas 报，不重复。"""
     root = mailbox.runs_root(data_dir)
     try:
         names = os.listdir(root)
@@ -1000,23 +1022,22 @@ def _unverified_run_records(data_dir):
     found = []
     for name in names:
         run_dir = os.path.join(root, name)
-        rounds = os.path.join(run_dir, "rounds")
-        try:
-            traces = os.path.isdir(rounds) and bool(os.listdir(rounds))
-        except OSError:
-            traces = True
-        if not traces:
-            continue
         try:
             meta = read_json(os.path.join(run_dir, "meta.json"))   # 缺失或 null → None
         except BridgeError:
-            continue   # 读不了 / JSON 损坏：iter_metas 会报，不重复
-        if not isinstance(meta, dict) or not isinstance(meta.get("rounds"), list) or meta.get("run_id") != name \
-                or not all(isinstance(r, dict) for r in meta["rounds"]):
-            found.append({"run_id": name, "code": "data_corrupt", "message": "有运行痕迹，但 meta.json 缺失或缺少关键字段"})
-        elif any(r.get("cleanup_pending") for r in meta["rounds"]) and meta.get("task") not in TASKS:
-            # 有待清理标记却认不出任务类型：判断不了是不是写入任务，按确认不了处理
-            found.append({"run_id": name, "code": "data_corrupt", "message": "有待清理标记，但任务类型缺失或无效"})
+            continue
+        if meta is None:
+            rounds = os.path.join(run_dir, "rounds")
+            try:
+                traces = os.path.isdir(rounds) and bool(os.listdir(rounds))
+            except OSError:
+                traces = True
+            if traces:
+                found.append({"run_id": name, "code": "data_corrupt", "message": "有运行痕迹，但 meta.json 缺失"})
+            continue
+        problem = _record_problem(meta, name)
+        if problem:
+            found.append({"run_id": name, "code": "data_corrupt", "message": problem})
     return found
 
 
@@ -1090,8 +1111,8 @@ def _recent_runs(data_dir, project, worker, task, hours, exclude_key, host=None,
         created = parse_iso(meta.get("created"))
         if not created or created.timestamp() < cutoff:
             continue
-        if meta.get("project_dir") != project or meta.get("worker") != worker \
-                or meta.get("task", "review") != task:
+        if meta.get("worker") != worker or meta.get("task", "review") != task \
+                or not _same_project(meta.get("project_dir"), project):   # 旧记录可能存的是大小写别名
             continue
         if exclude_key and meta.get("host_session") == exclude_key:
             continue

@@ -152,3 +152,15 @@ accepted 回执和 meta 记录本轮实际放行的 `write_scope`；`doctor` 显
 - **“可执行命令”级别（要做）**：派发时显式加开关（暂定 `--allow-commands`），再开放 bash（跑测试、编译）。前提是方案 3：agent-bridge 在沙箱外起本地代理，沙箱里只能连这个代理，代理只转发到该执行方已登记的模型 API 主机。所以第 3 步把方案 3 作为重点实测；方案 3 不通，这一级就不做（方案 2 下开 bash 等于网络全开）。
 - **“可联网查资料”级别（以后再说）**：会真的打开外泄通道，本期不做。
 - **用户本机代理（Clash 等）**：由 agent-bridge 的代理在沙箱外接上用户代理（环境变量或 macOS 系统代理设置），沙箱里不放开本机回环。第 3 步实测系统代理模式和 TUN 模式。
+
+## 第 3 步实测结论与用户决定（2026-11-28）
+
+- **codex 写入任务允许执行命令（用户决定）**：上文“默认级别关掉 bash”针对的是需要网络通道的执行方（opencode 等：bash 和执行方共用同一套 Seatbelt 规则，能借通往模型 API 的通道外泄）。codex 的命令运行在它自带的 workspace-write 沙箱里：不能联网（实测连 DNS 都解析不了）、只能写批准的项目；codex 调用 OpenAI 由 codex 进程在沙箱外完成，命令碰不到。所以 codex 的 shell / apply_patch 保留，风险范围等同于“改项目里的代码”。启用时仍按第三轮修改第 2 条关闭插件、apps、hooks 和所有 MCP。
+- **opencode 1.19.6 最小清单（逐项去除实测，证据 `tests/fixtures/write-scope/opencode/1.19.6/minimal-evidence.json`）**：
+  - 可写：`--project`、本轮 tmp、`<状态根>/db/`（`OPENCODE_DB`）、`<状态根>/data/opencode/log/`；
+  - 桥接层在沙箱外预建：`<状态根>/state/opencode/`、`<状态根>/cache/opencode/bin/rg`（从用户的 opencode 缓存复制 ripgrep；没有它 glob/grep 会去 github.com 下载，被出站代理拒绝）、`<状态根>/db/`（0700）；
+  - 只读：`auth.json`（用户本人登录写入）、`config/`、状态根其余部分；
+  - sysctl 只加 `hw.pagesize_compat`（Bun 缺它启动即崩溃）；mach 服务不放；网络只经出站代理到 `api.deepseek.com:443`；
+  - 启动：bridge-implement（`external_directory: allow`，bash / webfetch / task 等 deny）、`snapshot:false`、关模型目录下载 / 自动更新 / LSP 下载 / 外部插件 / 项目配置 / Claude Code 配置 / 外部 skills。
+- **codex 0.172.0**：`-s workspace-write` + 清空 writable_roots + 排除 TMPDIR 和 /tmp + 关网络 + `approval_policy="never"` + 关插件 / apps / hooks + 用 TOML 内联表禁用 config.toml 里的全部 MCP（派发前用同一组参数 `codex mcp list --json` 复查全部 enabled=false，否则不派发）。首轮 + 续接实测：项目内可写，/tmp、项目外、.git 被拒，不能联网。关闭插件和 MCP 后每轮输入 token 少约 28%（实测 25,526 → 18,322）。
+- 第 4 步还要补的验收（Codex 第 11 轮意见第 6、7 条）：codex 的 MCP 枚举、复查、启动用同一份有效配置，带标记验证插件 / hooks / apps 未触发；经最终桥接入口做完整越界验收（绝对路径、`../`、软链接、/tmp、$TMPDIR、codex 的 apply_patch 和 .git、受控网络探针），保存工具事件、错误和磁盘差异。

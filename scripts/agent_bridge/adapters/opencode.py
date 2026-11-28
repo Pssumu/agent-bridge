@@ -366,6 +366,14 @@ class OpenCodeAdapter(Adapter):
         """专用状态根的位置（桥接层在任何准备动作之前用它核对已登记的身份）。"""
         return state_root(data_dir)
 
+    def write_status(self, data_dir):
+        """doctor 用：专用状态根的位置、是否已登录（只看登录文件的类型，不输出内容），不建任何目录。"""
+        root = state_root(data_dir)
+        out = {"state_root": root, "logged_in": _auth_ok(os.path.join(root, "data", "opencode", "auth.json"))}
+        if not out["logged_in"]:
+            out["login_command"] = login_command(root)
+        return out
+
     def prepare_write(self, data_dir, model, scope):
         """写入任务：确认版本 / 架构 / provider 已验收、没有托管配置、用户已在专用状态根登录，安全地预建状态目录、
         装好 ripgrep，返回可写的状态叶子、出站代理要放行的主机和状态根身份。任何一步不对都在 accepted 之前拒绝。"""

@@ -146,6 +146,10 @@ class Adapter:
         """执行方专用状态根的位置（没有就返回 None）。桥接层在 prepare_write 之前用它核对已登记的身份。"""
         return None
 
+    def write_status(self, data_dir):
+        """doctor 用：写入任务的专用状态（位置、登录情况）；只读检查，不建目录。没有就返回 None。"""
+        return None
+
     def prepare_write(self, data_dir, model, scope):
         """写入任务派发前（本轮 tmp 已建好、写入保护预检之前）调用：准备专用状态目录、启动参数等。
         返回 WritePrep；不能安全派发时抛 BridgeError（在 accepted 之前，走派发前回滚）。默认什么都不做。"""

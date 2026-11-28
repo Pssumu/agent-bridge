@@ -1,0 +1,89 @@
+{
+  "_comment": "0.5.0 写入任务的 meta.json 固定样例（按 opencode 1.19.6 真实验收的一轮整理，路径和身份是占位符）。以后的版本必须还能 show / list / resume 它；不要为了迁就新代码改这个文件。",
+  "title": "写入边界验收",
+  "task": "implement",
+  "host": "claude",
+  "host_session": "claude:{session}",
+  "worker": "{worker}",
+  "adapter": "opencode",
+  "agent": "opencode",
+  "project_dir": "{project}",
+  "native_session_id": "{native_session}",
+  "model": "deepseek/deepseek-v4-pro",
+  "effort": null,
+  "status": "completed",
+  "attachments": [],
+  "rounds": [
+    {
+      "n": 1,
+      "status": "completed",
+      "started": "2026-11-28T08:44:22-05:00",
+      "model": "deepseek/deepseek-v4-pro",
+      "effort": null,
+      "attachments": [],
+      "write_scope": {
+        "project": "{project}",
+        "state": [
+          "{data}/agent-state/opencode/db",
+          "{data}/agent-state/opencode/data/opencode/log"
+        ],
+        "tmp": "{run_dir}/rounds/01/tmp"
+      },
+      "write_guard": {
+        "kind": "seatbelt",
+        "preflight": "ok",
+        "backend": "sandbox-exec",
+        "roots": [
+          "{project}",
+          "{data}/agent-state/opencode/db",
+          "{data}/agent-state/opencode/data/opencode/log",
+          "{run_dir}/rounds/01/tmp"
+        ],
+        "protected": [
+          ".git（所有层级，不分大小写）",
+          ".husky（hooks 目录）"
+        ],
+        "egress": {
+          "allow": ["api.deepseek.com"],
+          "port": 63195,
+          "upstream": {"api.deepseek.com": {"source": "direct"}},
+          "log": "{run_dir}/rounds/01/egress.log"
+        }
+      },
+      "changes": {
+        "added": ["new.txt"],
+        "modified": ["seed.txt"],
+        "deleted": []
+      },
+      "git_metadata": {
+        "verified": true,
+        "count": 0,
+        "changed": [],
+        "metadata_only": 3
+      },
+      "exit_code": 0,
+      "native_session_id": "{native_session}",
+      "stop_reason": "completed",
+      "cleanup": {
+        "state": "gone",
+        "pgid": 61234
+      },
+      "ended": "2026-11-28T08:46:01-05:00"
+    }
+  ],
+  "write_scope": {
+    "project": {
+      "path": "{project}",
+      "dev": "{project_dev}",
+      "ino": "{project_ino}"
+    },
+    "state_root": {
+      "path": "{data}/agent-state/opencode",
+      "dev": "{state_dev}",
+      "ino": "{state_ino}"
+    }
+  },
+  "run_id": "{run_id}",
+  "created": "2026-11-28T08:44:22-05:00",
+  "updated": "2026-11-28T08:46:01-05:00"
+}

@@ -172,3 +172,13 @@ accepted 回执和 meta 记录本轮实际放行的 `write_scope`；`doctor` 显
 - **opencode（Seatbelt）**：拒绝写入项目里所有层级、名字不分大小写的 .git（含新建）；.git 文件 / 链接实际指向的 gitdir 和 commondir（在项目里时）；每个仓库实际生效的 hooks 目录（`git rev-parse --git-path hooks`）；项目里的裸仓库 / 独立 gitdir。无法安全保护时拒绝派发：.git 文件解析不了、hooks 目录是项目根或包含项目、扫描不完整。
 - **事后检查**：执行方确认停下后，比对受保护位置的指纹（类型、权限、大小、inode、链接目标、非 objects 文件的 SHA-256）；有变化或确认不了就在回执里警告（git_metadata_changed / git_metadata_unverified）。
 - 0.5.0 的写入任务因此只有 opencode（DeepSeek）可用；原定完成标准“codex、opencode 都启用”调整为 opencode。
+
+## 第 5 步：文档与版本（2026-11-28）
+
+- SKILL.md 铁律第 7 条：写入任务的 `--project` 只能是用户在对话里明确批准写入的目录。
+- references：`implement.md` 重写（0.5.0 谁能写、专用状态目录登录、Seatbelt 边界与实测、派发前拒绝、核对 `git_metadata`、已知限制）；`errors.md` 新增 `write_guard_unavailable`、`opencode_login_required`、`project_not_allowed`、`proxy_config_invalid` 和 git 元数据警告；`sessions.md` 新增 `write_scope_changed`、`session_state_unavailable`、`implement_state_unverified`；`hosts.md` 更新 claude / dsh 写入不开放、opencode 写入、Codex 主窗口派 opencode 写入时的嵌套沙箱。
+- README：0.4.0 → 0.5.0 升级说明与回退（0.4.0 和 0.5.0 不能对同一数据目录做写入任务）、数据目录多了 `agent-state/`。
+- `doctor`：执行方写入任务可用时显示 `write_state`（专用状态目录、是否已登录，未登录时给出登录命令；只读检查，不建目录）。
+- 版本号 0.5.0。
+- 回归：`tests/fixtures/records/0.5.0/opencode-implement-meta.json` 固定样例，以后的版本必须能 show / list / find / resume；新记录必须保留样例里的全部字段。
+- 第 6 步（清理 MacBook 上的两个遗留 worktree）由 claude-code-mac 处理。

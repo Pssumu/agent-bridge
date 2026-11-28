@@ -850,6 +850,87 @@ class Phase3(unittest.TestCase):
         rc, ev = self.impl("b", project=self.other_project())
         self.assertEqual(rc, 0, ev)
 
+    # ------------------------------------------------------------------ 0.5.0 记录格式回归
+
+    def _frozen_050_meta(self, run_id):
+        """把固定样例里的占位符换成这个测试环境的真实值（run 目录、项目和专用状态目录的身份）。"""
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "records", "0.5.0",
+                            "opencode-implement-meta.json")
+        with open(path, encoding="utf-8") as fh:
+            sample = json.load(fh)
+        sample.pop("_comment")
+        data = os.path.realpath(self.data)
+        project = os.path.realpath(self.project)
+        state = os.path.join(data, "agent-state", "opencode")
+        live = self.meta(run_id)
+        strings = {"{project}": project, "{data}": data, "{run_dir}": os.path.join(data, "runs", run_id),
+                   "{run_id}": run_id, "{worker}": live["worker"], "{session}": "a",
+                   "{native_session}": live["native_session_id"]}
+        ints = {"{project_dev}": os.stat(project).st_dev, "{project_ino}": os.stat(project).st_ino,
+                "{state_dev}": os.stat(state).st_dev, "{state_ino}": os.stat(state).st_ino}
+
+        def fill(x):
+            if isinstance(x, dict):
+                return {k: fill(v) for k, v in x.items()}
+            if isinstance(x, list):
+                return [fill(v) for v in x]
+            if isinstance(x, str):
+                if x in ints:
+                    return ints[x]
+                for k, v in strings.items():
+                    x = x.replace(k, v)
+            return x
+        return fill(sample)
+
+    def test_frozen_050_record_still_readable_and_resumable(self):
+        """0.5.0 写出的写入 run 记录（固定样例）：以后的版本仍能 show / list / find，并能续接同一个会话。"""
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        self.assertEqual(rc, 0, ev)
+        run_id = ev[-1]["run_id"]
+        frozen = self._frozen_050_meta(run_id)
+        self.edit_meta(run_id, lambda m: (m.clear(), m.update(frozen)))
+        rc, ev = self.cli("show", "--run", run_id, "--json")
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[-1]["meta"]["write_scope"], frozen["write_scope"])
+        rc, ev = self.cli("list")
+        self.assertEqual(rc, 0, ev)
+        self.assertIn(run_id, json.dumps(ev, ensure_ascii=False))
+        rc, ev = self.cli("find", "--host", "claude", "--host-session", "a")
+        self.assertEqual((rc, ev[-1]["run_id"]), (0, run_id), ev)
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl_resume(run_id)
+        self.assertEqual(rc, 0, ev)
+        meta = self.meta(run_id)
+        self.assertEqual(len(meta["rounds"]), 2)
+        self.assertEqual(meta["native_session_id"], frozen["native_session_id"])
+        self.assertEqual(meta["write_scope"]["project"], frozen["write_scope"]["project"])
+        self.assertEqual(meta["write_scope"]["state_root"], frozen["write_scope"]["state_root"])
+
+    def test_current_record_keeps_050_fields(self):
+        """新写出的写入 run 记录至少包含 0.5.0 样例里的全部字段（只追加，不改名、不删）。"""
+        self.script({"lines": oc_lines(IMPL_REPLY)})
+        rc, ev = self.impl("a")
+        self.assertEqual(rc, 0, ev)
+        run_id = ev[-1]["run_id"]
+        frozen, live = self._frozen_050_meta(run_id), self.meta(run_id)
+
+        def keys(x, prefix=""):
+            out = set()
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    out.add(prefix + k)
+                    out |= keys(v, prefix + k + ".")
+            return out
+        # 每轮的 write_guard / git_metadata 内容随保护后端不同（测试里是直通后端），只比顶层和每轮的键
+        skip = ("rounds", "write_scope.")
+        want = {k for k in keys(frozen) if not k.startswith(skip)} | {"rounds"}
+        self.assertLessEqual(want, keys(live))
+        self.assertLessEqual(set(frozen["write_scope"]["project"]), set(live["write_scope"]["project"]))
+        self.assertLessEqual(set(frozen["write_scope"]["state_root"]), set(live["write_scope"]["state_root"]))
+        self.assertLessEqual(set(frozen["rounds"][0]), set(live["rounds"][0]))
+        self.assertLessEqual(set(frozen["rounds"][0]["write_scope"]), set(live["rounds"][0]["write_scope"]))
+
     # ------------------------------------------------------------------ identity
 
     def test_unknown_host_named_like_worker_is_self_dispatch(self):

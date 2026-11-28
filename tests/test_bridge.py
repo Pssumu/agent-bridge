@@ -626,6 +626,18 @@ class DeepSeekViaOpenCode(Bridge):
         self.assertEqual(workers["codex"]["write_guard"], "unavailable")
         self.assertNotIn("implement", workers["codex"]["available_tasks"])
         self.assertEqual(workers["deepseek"]["write_guard"], "seatbelt")
+        state = os.path.join(os.path.realpath(self.data), "agent-state", "opencode")
+        self.assertEqual(workers["deepseek"]["write_state"], {"state_root": state, "logged_in": True})
+        self.assertNotIn("write_state", workers["codex"])
+
+    def test_doctor_reports_login_needed_without_creating_state(self):
+        shutil.rmtree(os.path.join(self.data, "agent-state"))
+        rc, ev = self.run_cli("doctor")
+        ws = ev[-1]["workers"]["deepseek"]["write_state"]
+        self.assertFalse(ws["logged_in"])
+        self.assertIn("opencode auth login -p deepseek", ws["login_command"])
+        self.assertTrue(any("opencode_login_required" in n for n in ev[-1]["notes"]), ev[-1]["notes"])
+        self.assertFalse(os.path.exists(os.path.join(self.data, "agent-state")))
 
     def test_opencode_implement_needs_login_in_state_root(self):
         os.unlink(os.path.join(self.data, "agent-state", "opencode", "data", "opencode", "auth.json"))

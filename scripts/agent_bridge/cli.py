@@ -220,6 +220,12 @@ def _doctor(cfg, data_dir):
                          isolation={t: s.isolation for t, s in adapter.spec.tasks.items()})
             if "implement" in adapter.tasks:   # 写入任务的系统级写入保护（和 send / resume 用同一套准入判断）
                 entry["write_guard"] = adapter.spec.tasks["implement"].write_guard or "unavailable"
+                status = adapter.write_status(data_dir) if core.implement_admissible(adapter) else None
+                if status:
+                    entry["write_state"] = status
+                    if not status.get("logged_in", True):
+                        notes.append(f"{name}: [opencode_login_required] 写入任务的专用状态目录还没登录，"
+                                     f"需要写入时请用户本人运行：{status.get('login_command')}")
             found = adapter.check()
             problems += [f"{name}: {p}" for p in found]
             if found:

@@ -26,6 +26,7 @@ description: 把任务交给本机另一个 agent（Codex、Claude Code 或 Deep
 4. 退出码 3（`needs_user`）就停下来问用户；不要自己加 `--new`。
 5. 请求里不放密码、密钥、token。
 6. 不派给自己：Claude Code 不派 claude，Codex 不派 codex（工具会报 `self_dispatch`）。
+7. 写入任务（`--task implement`）的 `--project` 只能是用户在对话里明确批准写入的目录；没批准就先问，不要自己挑。
 
 ## 流程
 
@@ -50,6 +51,6 @@ description: 把任务交给本机另一个 agent（Codex、Claude Code 或 Deep
 | 续接、`needs_user`、找回会话 | `references/sessions.md` |
 | docx / pdf 附件、读不到文件 | `references/attachments.md` |
 | 用户要求清理附件 | `references/cleanup.md` |
-| 用户要执行方写文件（`--task implement`） | `references/implement.md` |
+| 用户要执行方写文件（`--task implement`，0.5.0 只有 deepseek-oc 可写） | `references/implement.md` |
 | 报错代码 | `references/errors.md` |
 | 主窗口怎么等待、Codex 的权限、Claude 执行方的隔离 | `references/hosts.md` |

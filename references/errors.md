@@ -36,9 +36,13 @@ final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop
 | `version_probe_failed` | 读不到执行方版本（没启动、超时、非 0 退出、没有版本号）；可执行文件可能失效，跑 `doctor`。配置覆盖也放行不了 |
 | `project_missing` / `request_unreadable` / `request_empty` | 修正参数 |
 | `attachment_missing` / `attachment_unreadable` / `pandoc_missing` | 见 `attachments.md` |
-| `busy` | 同一个 run 正在跑另一轮，或（写入任务）同一个目录正被另一个写入任务使用；等它结束 |
+| `busy` | 同一个 run 正在跑另一轮，或（写入任务）同一个数据目录下已有写入任务在跑（写入任务全局串行）；等它结束 |
 | `marker_not_found` | `release` 的标记 ID 不对；用回执里 `markers[].marker` 的值 |
-| `unsupported_task` / `unknown_task` | 这个执行方不支持该任务类型（如 Codex 不支持 implement） |
+| `unsupported_task` / `unknown_task` | 这个执行方不支持该任务类型 |
+| `write_guard_unavailable` | 写入任务装不上系统级写入保护，不派发（只读审核不受影响）。两类：执行方在这个版本不开放写入（0.5.0 只有 deepseek-oc 可写；codex 暂停、claude 0.5.1、dsh 以后），或预检 / 准备没通过（不是 macOS、版本或平台没验收、模型不是 `deepseek/…`、有 opencode 托管配置、硬链接、目录太大、git 元数据保护不了、代理起不来等，看 message 和附带字段）。**不要绕过**，把原因告诉用户 |
+| `opencode_login_required` | opencode 写入任务的专用状态目录还没登录 DeepSeek。把回执里的 `command` 给用户，让用户本人在终端运行并粘贴 API key；不要代填密钥 |
+| `project_not_allowed` | 这个目录不能作为写入任务的 `--project`（根目录、主目录或它们的上级、数据目录、git 元数据里面、路径有控制字符等）。请用户指定一个具体的项目目录 |
+| `proxy_config_invalid` | 读到的本机 http 代理设置（环境变量或系统代理）不合法，出站代理接不上。告诉用户检查代理设置 |
 | `host_required` | 没写 `--host`，环境里却有别的主窗口的标记（如 `CODEX_THREAD_ID`）。按 SKILL.md 的表补上 `--host`；不要靠默认值 |
 | `data_dir_unwritable` | 数据目录写不进去（`path`、`operation` 指出位置）。常见原因：主窗口命令跑在沙箱里（Codex workspace-write、dsh 默认沙箱），或目录权限不对。告诉用户放行或换目录 |
 | `data_io_failed` / `data_corrupt` | 读写数据目录的其他错误；`data_corrupt` 是 `sessions.json`、`meta.json` 或配置文件不是合法 JSON 或结构不对（看 `path`）。不要自己删文件，告诉用户 |
@@ -48,6 +52,6 @@ final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop
 | `worker_changed` | 这个 run 记录的执行方实现（`run_adapter` / `run_agent`）和当前配置（`current_adapter` / `current_agent`）不一致，原执行方会话续接不了。告诉用户，问是否新开（`send --new`） |
 | `run_not_found` / `bad_run_id` | 用 `list` 或 `find` 找正确的 run_id |
 
-final 里的 `warnings`：不算失败，但要转告用户。例如 Codex 在回复里转述了 `sandbox_apply` 报错——它的命令可能都没执行，结论可能不完整（真实的 Codex 事件流里没有命令失败的记录，只能从回复文字看出迹象）。
+final 里的 `warnings`：不算失败，但要转告用户。写入任务里出现 `[git_metadata_changed]` / `[git_metadata_unverified]` 时，提醒用户在检查 git 元数据之前先别在这个项目里执行 git 命令（详情在 final 的 `git_metadata`）。例如 Codex 在回复里转述了 `sandbox_apply` 报错——它的命令可能都没执行，结论可能不完整（真实的 Codex 事件流里没有命令失败的记录，只能从回复文字看出迹象）。
 
 退出码 3（含 `host_mismatch`、`host_unknown`）见 `sessions.md`；退出码 130 表示运行中被中断（已发 final，status 为 interrupted）。

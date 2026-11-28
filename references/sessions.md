@@ -23,7 +23,10 @@
 | `project_mismatch` | 指定的项目目录和 run 不一致 | 确认用哪个目录 |
 | `host_mismatch` | 这个 run 属于另一个主窗口（`run_host`） | 告诉用户回那个主窗口续接；或者在当前窗口新开（用户同意后 `send --new`） |
 | `host_unknown` | 记录不全或互相矛盾，判断不出 run 属于哪个主窗口（`evidence`） | 把证据给用户看，问回原窗口续接还是新开；不要自己改记录 |
-| `cleanup_unconfirmed` | 上一次运行的执行方进程没能确认已经退出，可能还在运行（`markers` 列出 run、标记、进程组号）。写入任务时，同一目录上别的写入 run 有这种记录也会报 | 把 `markers` 告诉用户，请用户核实（如 `ps -o pid,pgid,command -g <pgid>`），确认进程都停了再运行 `agent-bridge release --run <run_id> --marker <标记>`，然后重新 resume / send。**不要自己 release**。`auto_release` 为 true 的记录，进程组没了以后下次续接会自动解除 |
+| `write_scope_changed` | 写入 run 登记的可写目录（或执行方的专用状态目录）被改名、移动、替换，或不再允许写入 | 告诉用户原因；要继续就在用户确认的目录上新开（用户同意后 `send --new`）。不要换个目录续接 |
+| `session_state_unavailable` | 写入 run 的执行方会话不在专用状态目录里（0.4.0 或别的状态目录建的），续接找不到它 | 是否新开（用户同意后 `send --new`） |
+| `implement_state_unverified` | 数据目录里有读不了或损坏的 run 记录（`unreadable`），确认不了有没有还没停下的写入任务 | 把这些记录告诉用户，由用户检查或移走；不要自己删 |
+| `cleanup_unconfirmed` | 上一次运行的执行方进程没能确认已经退出，可能还在运行（`markers` 列出 run、标记、进程组号）。写入任务时，同一数据目录下任何写入 run 有这种记录都会报 | 把 `markers` 告诉用户，请用户核实（如 `ps -o pid,pgid,command -g <pgid>`），确认进程都停了再运行 `agent-bridge release --run <run_id> --marker <标记>`，然后重新 resume / send。**不要自己 release**。`auto_release` 为 true 的记录，进程组没了以后下次续接会自动解除 |
 
 用户选了某个 run 就 `resume --run <它> --project <确认过的项目目录> <主窗口参数>`，会自动把当前对话重新绑定到这个 run（只限同一主窗口的 run）。
 

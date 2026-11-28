@@ -1,5 +1,5 @@
 name: agent-bridge
-version: 0.4.0
+version: 0.5.0
 description: >
   SKILL.md 是唯一必读入口，只放触发条件、铁律、最短流程和路由表。
   其他内容按需读取，避免每次触发都消耗 token。

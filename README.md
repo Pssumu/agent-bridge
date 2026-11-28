@@ -4,13 +4,13 @@
 
 - 主窗口：Claude Code、Codex，可以同时启用。在 Claude 里聊天就派 Codex / DeepSeek，在 Codex 里聊天就派 Claude Code / DeepSeek，两边共用同一份 skill、配置和数据目录，记录互不干扰。
 - 执行方：Codex、Claude Code、DeepSeek（默认走 DeepSeek 官方 harness `dsh`，也可经 OpenCode）。不会派给自己。
-- 任务类型：只读审核（`review`，都支持），受限写入（`implement`，DeepSeek 和 Claude Code 支持，只能写指定目录；Codex 不支持）。
+- 任务类型：只读审核（`review`，都支持），受限写入（`implement`）：读不限，写只限你批准的一个目录，由系统级沙箱（macOS Seatbelt）强制。0.5.0 只有 DeepSeek 经 OpenCode（`deepseek-oc`）可写；Claude Code 在 0.5.1 开放，Codex 暂停。
 
 核心功能参考 [Orca](https://github.com/stablyai/orca)（MIT 许可证）的 agent 协作机制：“信箱 → 开场白 → 叫醒 → 交差”，对应关系见 [docs/design.md](docs/design.md)。
 
 ## 安装
 
-必需：git、Python 3.9+，仅支持 macOS / Linux。选装：各类 agent（Claude Code、Codex CLI、接 DeepSeek 的 [OpenCode](https://opencode.ai)），按需要装；docx 附件需要 [pandoc](https://pandoc.org)。
+必需：git、Python 3.9+，仅支持 macOS / Linux（写入任务只支持 macOS；不支持 Windows）。选装：各类 agent（Claude Code、Codex CLI、接 DeepSeek 的 [OpenCode](https://opencode.ai)），按需要装；docx 附件需要 [pandoc](https://pandoc.org)。
 
 > **新设备部署：** 先读 [INSTALL.md](INSTALL.md)（所需工具清单、检查命令、官方安装方式，以及哪些步骤必须由用户本人完成）。agent 代为部署时，应先运行 `./install.sh --check`，把缺失的工具告诉用户并征得同意后再安装。
 
@@ -71,7 +71,9 @@ agent-bridge list
 | codex | codex | Codex 系统级只读沙箱（`-s read-only`） | Codex 按 schema 强制输出 |
 | deepseek | dsh | DeepSeek 官方 harness 的 read-only 预设（macOS 上是 Seatbelt 系统沙箱，禁止一切写入）；另用 patch 关掉命令、联网、子 agent | 格式要求写进请求，桥接层校验，不合格记为失败 |
 | deepseek-oc | opencode | 临时只读 agent：默认全部拒绝，只放开 read/grep/glob/list；不是系统沙箱 | 同上 |
-| claude | claude | `--safe-mode` 等参数关闭 hooks / MCP / CLAUDE.md，只给 Read/Grep/Glob，`dontAsk` 拒绝其余；写入任务另给 Edit/Write，只批准项目目录；不是系统沙箱，见 `references/hosts.md` | `--json-schema` 强制输出 |
+| claude | claude | `--safe-mode` 等参数关闭 hooks / MCP / CLAUDE.md，只给 Read/Grep/Glob，`dontAsk` 拒绝其余；不是系统沙箱，见 `references/hosts.md` | `--json-schema` 强制输出 |
+
+写入任务（`--task implement`）只有 deepseek-oc 可用：桥接层给 opencode 套 Seatbelt，只能写 `--project`、本轮临时目录和它自己的状态目录，不能写 git 元数据，不能执行命令，网络只能经桥接层的出站代理连 `api.deepseek.com`。见 `references/implement.md`。
 
 ## 规则
 
@@ -79,7 +81,7 @@ agent-bridge list
 - 只读：执行方可以读整台电脑上你有权限读的文件，但不能写。
 - 同一对话里，同一执行方 + 同一任务类型续接同一个执行方会话；找不回时先问你，不会自动新开。
 - 每个话题属于发起它的主窗口，不能从另一个主窗口续接。
-- 写入任务（`--task implement`）只能写 `--project` 目录，改了什么由 agent-bridge 实测核对。
+- 写入任务（`--task implement`）只能写你批准的 `--project` 目录，由系统沙箱强制；保护装不上就拒绝，不会退回无保护运行。改了什么由 agent-bridge 实测核对。
 - 失败、超时不自动重试，由你决定。
 - 执行方的意见先汇报给你，不会直接照改。
 
@@ -92,6 +94,7 @@ agent-bridge list
     meta.json                     状态、执行方会话 ID、模型、轮次
     inputs/                       附件 Markdown 副本（可清理）
     rounds/NN/                    request.md prompt.md stdout.jsonl stderr.log reply.json reply.md
+  agent-state/opencode/           opencode 写入任务的专用状态（登录、会话数据库、日志），0700
 ```
 
 清理附件副本：`agent-bridge clean [--older-than 30d] [--run <id>] [--dry-run]`。只删 `inputs/`，记录和回执保留。
@@ -103,6 +106,28 @@ python3 -m unittest discover -s tests -v
 ```
 
 使用假的 Codex / OpenCode / Claude（`tests/fake_*.py`），不消耗额度。
+
+## 从 0.4.0 升级到 0.5.0、回退
+
+0.5.0 重做了写入任务：读不限，写只限你批准的一个目录，由系统级沙箱强制。只读审核的行为不变。数据格式向后兼容（run 记录新增 `write_scope`，每轮新增 `write_guard`、`git_metadata`），0.4.0 能 `list` / `show` 0.5.0 的记录。
+
+行为变化（升级前请知悉）：
+
+- **写入任务只有 deepseek-oc 可用**，而且只在 macOS、opencode 1.19.6 / arm64、`deepseek/…` 模型上。claude 的写入任务要到 0.5.1；codex 的写入任务暂停（它自带的沙箱只保护顶层 `.git`，又能执行命令）；dsh 以后再开放。不可用的都在派发前报 `write_guard_unavailable`，不会建 run。
+- **Linux 只能只读审核**；不支持 Windows。
+- **opencode 写入任务换了状态目录**：在 `<数据目录>/agent-state/opencode` 里运行，不再用你平时的 opencode 数据；第一次要你本人登录（`opencode_login_required` 会给出命令，`doctor` 的 `write_state` 显示是否已登录）。0.4.0 建的 opencode 写入 run 续接不了（`session_state_unavailable`），要新开。
+- **写入任务全局串行**：同一个数据目录下同时只有一个写入任务（以前按目录加锁）。
+- **可写目录更严**：只能一个 `--project`，不能是根目录、主目录或它们的上级、数据目录，也不能在 git 元数据里面（`project_not_allowed`）；续接时目录被改名、移动、替换报 `write_scope_changed`。
+- 新的派发前拒绝：目录里有和外面共用的硬链接、目录超过 30 万个文件、git 元数据保护不了、系统里有 opencode 托管配置。
+- 执行方停下后比对 git 元数据，有变化或确认不了时 final 带 `git_metadata_changed` / `git_metadata_unverified` 警告。
+- `doctor` 显示每个执行方的 `write_guard`，只在写入任务可用时把 implement 列进 `available_tasks`。
+- 已知限制见 `references/implement.md` 末尾。
+
+升级：暂停派发、确认 `list` 里没有运行中的 run、没有未解除的清理记录 → 备份配置和数据目录 → `./install.sh --mode copy --no-setup --force` → `agent-bridge doctor`。
+
+**0.4.0 和 0.5.0 不要同时对同一个数据目录做写入任务**：0.4.0 不认全局写入锁，也不套系统沙箱。升级后旧版本只能用来只读。
+
+回退到 0.4.0（tag：`v0.4.0`）：先等写入任务都结束、处理完清理记录，然后重新安装 0.4.0，配置和数据目录不用动（0.4.0 会忽略新字段；`agent-state/` 不会被用到，可以留着）。回退后写入任务回到 0.4.0 的工具权限隔离（不是系统沙箱）。
 
 ## 从 0.3.1 升级到 0.4.0、回退
 

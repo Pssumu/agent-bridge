@@ -372,6 +372,12 @@ class DeepSeekViaOpenCode(Bridge):
                               "--model", "deepseek=deepseek/deepseek-v4-pro", "--effort", "deepseek=high",
                               "--recent-hours", "0")
         self.assertEqual(rc, 0, ev)
+        # 写入任务：假执行方跑不进真沙箱，用测试专用的直通写入保护；opencode 专用状态根里放一个假的登录文件
+        self.env["AGENT_BRIDGE_TEST_GUARD"] = "passthrough"
+        auth_dir = os.path.join(self.data, "agent-state", "opencode", "data", "opencode")
+        os.makedirs(auth_dir, exist_ok=True)
+        with open(os.path.join(auth_dir, "auth.json"), "w") as fh:
+            fh.write("{}")
 
     def oc_calls(self):
         with open(self.oc_log, encoding="utf-8") as fh:
@@ -428,7 +434,7 @@ class DeepSeekViaOpenCode(Bridge):
         argv = call["argv"]
         self.assertEqual(argv[argv.index("--agent") + 1], "bridge-implement")
         perm = json.loads(call["config"])["agent"]["bridge-implement"]["permission"]
-        self.assertEqual(perm["external_directory"], "deny")
+        self.assertEqual(perm["external_directory"], "allow")   # 0.5.0：读不限，写入由 Seatbelt 限制
         self.assertEqual(perm["bash"], "deny")
         self.assertEqual(perm["edit"], "allow")
 
@@ -446,11 +452,69 @@ class DeepSeekViaOpenCode(Bridge):
         self.assertEqual(ev[-1]["changes"]["added"], ["hello.txt"])
         self.assertTrue(os.path.exists(os.path.join(ev[-1]["evidence"], "reply.invalid.json")))
 
-    def test_codex_rejects_implement(self):
+    def codex_calls(self):
+        with open(self.log, encoding="utf-8") as fh:
+            return [json.loads(line) for line in fh]
+
+    def test_codex_implement_uses_workspace_write_and_disables_mcp(self):
         rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,
                               "--request-file", self.req, "--task", "implement")
-        self.assertEqual(rc, 2)
-        self.assertEqual(ev[0]["code"], "unsupported_task")
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[0]["write_guard"]["kind"], "test-passthrough")
+        self.assertEqual(ev[-1]["changes"]["added"], ["hello.txt"])
+        calls = self.codex_calls()
+        listing = [c for c in calls if c.get("mcp_list")]
+        self.assertEqual(len(listing), 2)                     # 读一次、关掉后复查一次
+        for c in listing:
+            self.assertIn("features.plugins=false", c["argv"])
+        run = [c for c in calls if not c.get("mcp_list")][-1]["argv"]
+        self.assertEqual(run[run.index("-s") + 1], "workspace-write")
+        tmp = ev[0]["write_scope"]["tmp"]
+        self.assertIn(f'sandbox_workspace_write.writable_roots=["{tmp}"]', run)
+        for flag in ("sandbox_workspace_write.exclude_tmpdir_env_var=true", "sandbox_workspace_write.exclude_slash_tmp=true",
+                     "sandbox_workspace_write.network_access=false", "features.plugins=false", "features.apps=false",
+                     "features.hooks=false", "mcp_servers={node_repl={enabled=false},computer-use={enabled=false}}"):
+            self.assertIn(flag, run)
+        # 续接：同一组写入参数
+        rc, ev2 = self.run_cli("resume", "--run", ev[-1]["run_id"], "--request-file", self.req)
+        self.assertEqual(rc, 0, ev2)
+        run2 = [c for c in self.codex_calls() if not c.get("mcp_list")][-1]["argv"]
+        self.assertIn("resume", run2)
+        self.assertEqual(run2[run2.index("-s") + 1], "workspace-write")
+        self.assertIn("mcp_servers={node_repl={enabled=false},computer-use={enabled=false}}", run2)
+
+    def test_codex_implement_refused_when_mcp_cannot_be_disabled(self):
+        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project, "--request-file", self.req,
+                              "--task", "implement", env={"FAKE_CODEX_MCP_STUCK": "1"})
+        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
+        self.assertEqual(ev[-1]["servers"], ["node_repl", "computer-use"])
+        self.assertFalse([c for c in self.codex_calls() if not c.get("mcp_list")])   # 没有启动执行方
+
+    def test_codex_implement_quotes_odd_server_names(self):
+        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project, "--request-file", self.req,
+                              "--task", "implement", env={"FAKE_CODEX_MCP": "a.b,plain"})
+        self.assertEqual(rc, 0, ev)
+        run = [c for c in self.codex_calls() if not c.get("mcp_list")][-1]["argv"]
+        self.assertIn('mcp_servers={"a.b"={enabled=false},plain={enabled=false}}', run)
+
+    def test_opencode_implement_needs_login_in_state_root(self):
+        os.unlink(os.path.join(self.data, "agent-state", "opencode", "data", "opencode", "auth.json"))
+        rc, ev = self.ds("--task", "implement")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "opencode_login_required"), ev)
+        self.assertIn("opencode auth login -p deepseek", ev[-1]["command"])
+
+    def test_opencode_implement_only_for_verified_provider(self):
+        rc, ev = self.ds("--task", "implement", "--model", "moonshot/kimi-k2")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
+
+    def test_opencode_implement_env_and_config(self):
+        rc, ev = self.ds("--task", "implement")
+        self.assertEqual(rc, 0, ev)
+        call = self.oc_calls()[-1]
+        cfg = json.loads(call["config"])
+        self.assertIs(cfg["snapshot"], False)
+        self.assertEqual(cfg["agent"]["bridge-implement"]["permission"]["external_directory"], "allow")
+        self.assertEqual(cfg["agent"]["bridge-implement"]["permission"]["bash"], "deny")
 
     def test_same_conversation_two_workers(self):
         rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,

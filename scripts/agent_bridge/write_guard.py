@@ -33,6 +33,9 @@ class GuardPlan:
     detail: dict = field(default_factory=dict)     # 记进 meta 的这一轮（不含 profile 全文）
     # ok：桥接层用本轮实际策略做过预检；adapter_managed：执行方自带沙箱，桥接层没有验证（由 adapter 负责）
     preflight: str = "ok"
+    # True：代理变量由写入保护接管（Seatbelt：执行方只能连本轮出站代理）；False：执行方自己联网（codex 在
+    # 它的沙箱外调 OpenAI），保留用户的代理设置
+    manage_proxy_env: bool = True
     # 紧挨着启动执行方之前再核对一次（抛 BridgeError 则不启动）：各可写根的身份没变。
     # 只能缩短竞争窗口：派发后新出现的外部硬链接、执行期间宿主侧的并发修改都不在保护范围内（已知限制）。
     recheck: object = None
@@ -44,7 +47,10 @@ class GuardPlan:
     def env(self, env):
         """执行方的环境：TMPDIR 等指向本轮 tmp；代理变量一律改成本轮出站代理（没有代理时删掉，
         免得执行方去连用户的代理端口——沙箱也不会放行）。"""
-        out = {k: v for k, v in env.items() if k not in egress_proxy.PROXY_ENV + egress_proxy.NO_PROXY_ENV}
+        if self.manage_proxy_env:
+            out = {k: v for k, v in env.items() if k not in egress_proxy.PROXY_ENV + egress_proxy.NO_PROXY_ENV}
+        else:
+            out = dict(env)
         for var in TMP_VARS:
             out[var] = self.tmp
         if self.proxy is not None:
@@ -147,13 +153,25 @@ class NativeSandboxGuard:
 
     def prepare(self, scope, probe_dir, params=None, registered=None):
         return GuardPlan(kind=self.kind, tmp=scope["tmp"], detail={"backend": "adapter"},
-                         preflight="adapter_managed")
+                         preflight="adapter_managed", manage_proxy_env=False)
+
+
+class PassthroughGuard:
+    """只给测试用（AGENT_BRIDGE_TESTING=1 且 AGENT_BRIDGE_TEST_GUARD=passthrough）：假执行方跑不进真沙箱时，
+    让写入流程的其余部分照常测试。不包装命令，回执里标成 test-passthrough。"""
+    kind = "test-passthrough"
+
+    def prepare(self, scope, probe_dir, params=None, registered=None):
+        return GuardPlan(kind=self.kind, tmp=scope["tmp"], detail={"backend": "none"}, preflight="test")
 
 
 GUARDS = {g.kind: g for g in (SeatbeltGuard(), NativeSandboxGuard())}
 
 
 def get_guard(kind, worker=None):
+    if kind and os.environ.get("AGENT_BRIDGE_TESTING") == "1" and \
+            os.environ.get("AGENT_BRIDGE_TEST_GUARD") == "passthrough":
+        return PassthroughGuard()
     guard = GUARDS.get(kind)
     if not guard:
         raise BridgeError("write_guard_unavailable",

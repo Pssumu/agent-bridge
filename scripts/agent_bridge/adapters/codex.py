@@ -6,11 +6,14 @@
 - stdout 是 JSONL 事件流：thread.started 带 thread_id；turn.completed 表示本轮结束。
 """
 
+import json
 import os
+import re
 import subprocess
 import sys
 
-from .base import Adapter, RoundRequest, RoundResult
+from ..errors import BridgeError
+from .base import Adapter, RoundRequest, RoundResult, WritePrep
 from .runner import run_stream
 from .spec import AdapterSpec, TaskSpec, VersionPolicy
 
@@ -93,6 +96,20 @@ def codex_models():
     return models, default_model, default_effort
 
 
+WRITE_FEATURES_OFF = ("features.plugins=false", "features.apps=false", "features.hooks=false")
+_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def toml_string(text):
+    """TOML 基本字符串（JSON 字符串转义与之兼容；控制字符会被转义）。"""
+    return json.dumps(text, ensure_ascii=False)
+
+
+def toml_key(name):
+    """MCP 服务器名作 TOML 键：裸键能表示就用裸键，否则加引号（名字里带点时点路径会指错，所以用内联表）。"""
+    return name if _BARE_KEY.match(name) else toml_string(name)
+
+
 def mentions_sandbox_failure(event):
     """执行方在回复文字里转述了沙箱报错：只是迹象（模型可能在引用文件内容），不据此判失败。"""
     item = event.get("item") if isinstance(event, dict) else None
@@ -105,7 +122,11 @@ def mentions_sandbox_failure(event):
 class CodexAdapter(Adapter):
     spec = AdapterSpec(
         id="codex", agent="codex", bin_names=("codex",),
-        tasks={"review": TaskSpec("sandbox", "-s read-only -c approval_policy=never（每轮都显式写）")},
+        tasks={"review": TaskSpec("sandbox", "-s read-only -c approval_policy=never（每轮都显式写）"),
+               "implement": TaskSpec("sandbox",
+                                     "-s workspace-write -C <project>，writable_roots 只放本轮 tmp，排除 TMPDIR 和 /tmp，"
+                                     "关网络；关插件 / apps / hooks，内联表禁用全部 MCP（派发前复查）；可以执行命令",
+                                     write_guard="native_sandbox")},
         reply_protocol="enforced_schema",
         # 低于 0.172.0（参数核对过的版本）拒绝，覆盖也放行不了；更新的发行线放行并提醒：
         # 只读来自 OS 沙箱，派发前还有嵌套沙箱预检（仅 macOS）
@@ -130,10 +151,53 @@ class CodexAdapter(Adapter):
     def preflight(self):
         return probe_nested_sandbox()
 
+    # ------------------------------------------------------------------ 写入任务
+
+    def _mcp_servers(self, extra):
+        """用写入任务的同一组参数读出生效的 MCP 服务器 [(名字, 是否启用)]。读不出 → write_guard_unavailable。"""
+        try:
+            p = subprocess.run([self.bin, *extra, "mcp", "list", "--json"], capture_output=True, text=True,
+                               timeout=60, env=self.env(), stdin=subprocess.DEVNULL)
+            data = json.loads(p.stdout) if p.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            data = None
+        if not isinstance(data, list) or not all(isinstance(x, dict) and isinstance(x.get("name"), str) for x in data):
+            raise BridgeError("write_guard_unavailable", "读不出 codex 生效的 MCP 配置，确认不了它们都已关闭，不派发写入任务",
+                              worker=self.name)
+        return [(x["name"], x.get("enabled") is not False) for x in data]
+
+    def prepare_write(self, data_dir, model, scope):
+        """写入任务：关插件 / apps / hooks 之后读出生效的 MCP，用 TOML 内联表全部禁用（保留字面服务器名），
+        再用同一组参数复查一次都已禁用；任何一步确认不了就拒绝。"""
+        extra = []
+        for flag in WRITE_FEATURES_OFF:
+            extra += ["-c", flag]
+        names = [name for name, _enabled in self._mcp_servers(extra)]
+        if names:
+            extra += ["-c", "mcp_servers={" + ",".join(f"{toml_key(n)}={{enabled=false}}" for n in names) + "}"]
+            still = [name for name, enabled in self._mcp_servers(extra) if enabled]
+            if still:
+                raise BridgeError("write_guard_unavailable", "codex 还有 MCP 服务器关不掉，不派发写入任务",
+                                  worker=self.name, servers=still)
+        self._write_args = [
+            "-s", "workspace-write",
+            "-c", f"sandbox_workspace_write.writable_roots=[{toml_string(scope['tmp'])}]",   # 只放本轮 tmp（整体替换）
+            "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+            "-c", "sandbox_workspace_write.network_access=false",
+            *extra,
+        ]
+        return WritePrep()
+
     def build_cmd(self, req: RoundRequest):
+        mode = ["-s", "read-only"]
+        if req.task == "implement":
+            mode = getattr(self, "_write_args", None)
+            if not mode:
+                raise RuntimeError("写入任务没有经过 prepare_write")
         cmd = [
             self.bin, "exec",
-            "-s", "read-only",
+            *mode,
             "-C", req.project_dir,
             "-c", 'approval_policy="never"',
             "-c", 'approvals_reviewer="user"',

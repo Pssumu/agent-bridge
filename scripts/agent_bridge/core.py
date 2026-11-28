@@ -156,6 +156,8 @@ def send(cfg, data_dir, args):
     _task_spec(task)
     if task not in adapter.tasks:
         raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {task} 任务", supported=list(adapter.tasks))
+    if task == "implement":
+        _require_write_guard(adapter, worker)   # 没通过系统级验收：建 run 之前就拒绝
     scope = write_scope.check_project(args.project, data_dir) if task == "implement" else None
     project = scope["path"] if scope else _project_dir(args.project)
     _timeout_minutes(cfg, args)
@@ -360,6 +362,8 @@ def resume(cfg, data_dir, args):
     if meta.get("task", "review") not in adapter.tasks:
         raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {meta.get('task')} 任务")
     implement = meta.get("task", "review") == "implement"
+    if implement:
+        _require_write_guard(adapter, worker)
     if not implement and not os.path.isdir(meta["project_dir"]):   # 写入任务在持锁后按范围复核（write_scope_changed）
         raise BridgeError("project_missing", f"这个 run 的项目目录不存在了：{meta['project_dir']}")
     if args.project and not implement:   # 写入任务在持锁、取得最终范围之后再比较
@@ -450,7 +454,7 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     try:
         rnd, rdir, n, task, schema_path, prompt, new_entries = _prepare_round(
             cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort)
-        plan = _prepare_guard(meta, rnd, rdir, adapter) if task == "implement" else None
+        plan = _prepare_guard(data_dir, meta, rnd, rdir, adapter, model) if task == "implement" else None
         rnd["status"] = "running"
         meta["status"] = "running"
         timeout_min = _timeout_minutes(cfg, args)
@@ -505,14 +509,27 @@ def _pre_spawn_check(meta, data_dir, plan):
         raise _NotStarted(exc) from None
 
 
-def _prepare_guard(meta, rnd, rdir, adapter):
-    """写入任务的系统级写入保护：本轮 tmp 建好之后、派发登记之前，用本轮实际策略做预检。
-    失败原样抛出（accepted 之前，走派发前回滚）。adapter 还没声明写入保护（第 4 步前）时返回 None。"""
+def _require_write_guard(adapter, worker):
+    """写入任务必须由通过系统级验收的写入保护后端承担（TaskSpec.write_guard）；没有就在 accepted 之前拒绝：
+    不建新轮、不改绑定、不启动执行方。只读审核不受影响。"""
     tspec = adapter.spec.tasks.get("implement")
     if not tspec or not tspec.write_guard:
-        return None
+        raise BridgeError("write_guard_unavailable",
+                          f"执行方 {worker} 的写入任务还没有通过系统级写入保护验收（0.5.0 只启用 codex 和 opencode），"
+                          "不派发；只读审核不受影响", worker=worker, adapter=adapter.name)
+
+
+def _prepare_guard(data_dir, meta, rnd, rdir, adapter, model):
+    """写入任务的系统级写入保护：本轮 tmp 建好之后、派发登记之前，adapter 先准备专用状态目录和参数，
+    再用本轮实际策略做预检。失败原样抛出（accepted 之前，走派发前回滚）。"""
+    _require_write_guard(adapter, meta["worker"])
+    tspec = adapter.spec.tasks["implement"]
+    prep = adapter.prepare_write(data_dir, model, rnd["write_scope"])
+    rnd["write_scope"]["state"] = list(prep.state)
+    params = dict(tspec.guard_params, **prep.guard_params)
     guard = write_guard.get_guard(tspec.write_guard, meta["worker"])
-    plan = guard.prepare(rnd["write_scope"], rdir, tspec.guard_params, registered=meta["write_scope"]["project"])
+    plan = guard.prepare(rnd["write_scope"], rdir, params, registered=meta["write_scope"]["project"])
+    plan.warnings = list(prep.warnings) + list(plan.warnings)
     rnd["write_guard"] = plan.describe()
     return plan
 

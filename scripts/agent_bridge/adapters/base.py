@@ -40,6 +40,14 @@ class RoundRequest:
 
 
 @dataclass
+class WritePrep:
+    """写入任务派发前 adapter 准备好的东西（Adapter.prepare_write 返回）。"""
+    state: list = field(default_factory=list)          # 执行方状态叶子（真实路径，会加进写入范围）
+    guard_params: dict = field(default_factory=dict)   # 覆盖 TaskSpec.guard_params（如按模型决定的 egress_hosts）
+    warnings: list = field(default_factory=list)
+
+
+@dataclass
 class RoundResult:
     exit_code: Optional[int]
     timed_out: bool
@@ -129,6 +137,11 @@ class Adapter:
         返回 None 表示没问题；否则返回 {"code", "message", "blocking", ...}：
         blocking=True 时桥接层报错（退出码 2）、不派发；False 时只在 accepted 回执里提醒（能力未验证）。"""
         return None
+
+    def prepare_write(self, data_dir, model, scope):
+        """写入任务派发前（本轮 tmp 已建好、写入保护预检之前）调用：准备专用状态目录、启动参数等。
+        返回 WritePrep；不能安全派发时抛 BridgeError（在 accepted 之前，走派发前回滚）。默认什么都不做。"""
+        return WritePrep()
 
     def base_env(self):
         """子进程环境：继承当前环境，移除上层宿主标记（认证、策略、沙箱提示保留）。"""

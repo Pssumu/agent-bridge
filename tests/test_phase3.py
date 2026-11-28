@@ -281,7 +281,9 @@ class Phase3(unittest.TestCase):
         self.assertEqual(meta["project_dir"], real)
         scope = meta["rounds"][0]["write_scope"]
         self.assertEqual(accepted["write_scope"], scope)
-        self.assertEqual((scope["project"], scope["state"]), (real, []))
+        state_root = os.path.join(os.path.realpath(self.data), "agent-state", "opencode")
+        self.assertEqual((scope["project"], scope["state"]),          # opencode：专用状态根下的两个可写叶子
+                         (real, [os.path.join(state_root, "db"), os.path.join(state_root, "data", "opencode", "log")]))
         rounds_dir = os.path.join(os.path.realpath(accepted["run_dir"]), "rounds")
         self.assertEqual(os.path.dirname(os.path.dirname(os.path.realpath(scope["tmp"]))), rounds_dir, scope)
         self.assertEqual(os.path.basename(scope["tmp"]), "tmp")

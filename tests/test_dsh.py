@@ -140,13 +140,13 @@ class Dsh(unittest.TestCase):
         rc, ev = self.send("--timeout-minutes", "0.03", env={"FAKE_DSH_MODE": "timeout"})
         self.assertEqual(ev[-1]["status"], "timeout")
 
-    def test_implement_workspace_write(self):
+    def test_implement_refused_until_verified(self):
+        """0.5.0：dsh 的写入任务还没通过系统级写入保护验收，在 accepted 之前拒绝，不启动执行方。"""
+        before = len(self.calls()) if os.path.exists(self.log) else 0
         rc, ev = self.send("--task", "implement")
-        self.assertEqual(rc, 0, ev)
-        self.assertEqual(ev[-1]["changes"]["added"], ["hello.txt"])
-        call = self.calls()[-1]
-        self.assertEqual(call["permission"], "workspace-write")
-        self.assertEqual(call["argv"][call["argv"].index("--permission-mode") + 1], "workspace-write")
+        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
+        self.assertNotIn("accepted", [e.get("event") for e in ev])
+        self.assertEqual(len(self.calls()) if os.path.exists(self.log) else 0, before)
 
     def test_patch_model_provider_split(self):
         patch = build_patch("openrouter/deepseek-v4", None)

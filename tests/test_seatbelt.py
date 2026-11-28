@@ -610,6 +610,7 @@ class GuardInDispatch(unittest.TestCase):
         env_backup = dict(os.environ)
         os.environ.clear()
         os.environ.update(self.env)
+        os.environ.pop("AGENT_BRIDGE_TEST_GUARD", None)   # 这里要测真正的写入保护流程
         os.environ.update(extra_env or {})
         try:
             with mock.patch.object(opencode.OpenCodeAdapter, "spec", patched), \
@@ -668,4 +669,6 @@ class GuardInDispatch(unittest.TestCase):
         self.assertEqual(accepted["write_guard"]["kind"], "seatbelt")
         self.assertEqual(final["status"], "completed", final)
         rnd = self.meta(final["run_id"])["rounds"][0]
-        self.assertEqual(rnd["write_guard"]["roots"], [rnd["write_scope"]["project"], rnd["write_scope"]["tmp"]])
+        scope = rnd["write_scope"]
+        self.assertEqual(rnd["write_guard"]["roots"], [scope["project"], *scope["state"], scope["tmp"]])
+        self.assertEqual(rnd["write_guard"]["egress"]["allow"], ["api.deepseek.com"])

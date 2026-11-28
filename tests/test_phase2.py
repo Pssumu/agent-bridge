@@ -56,6 +56,12 @@ class Phase2(unittest.TestCase):
                            "--data-dir", "data", "--recent-hours", "0")
         self.assertEqual(rc, 0, out)
         self.data = os.path.join(self.tmp, "cfg", "data")
+        # 写入任务：假执行方跑不进真沙箱，用测试专用的直通写入保护；opencode 专用状态根里放一个假的登录文件
+        self.env["AGENT_BRIDGE_TEST_GUARD"] = "passthrough"
+        auth_dir = os.path.join(self.data, "agent-state", "opencode", "data", "opencode")
+        os.makedirs(auth_dir, exist_ok=True)
+        with open(os.path.join(auth_dir, "auth.json"), "w") as fh:
+            fh.write("{}")
         self.req = os.path.join(self.tmp, "req.md")
         with open(self.req, "w", encoding="utf-8") as fh:
             fh.write("# 测试\n\n内容")

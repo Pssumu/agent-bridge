@@ -5,6 +5,9 @@ FAKE_CODEX_MODE: ok | mismatch_hang | orphan | bad_json | schema_invalid | timeo
                  | second_thread | sandbox_real | blocked | lock_rdir | lock_rundir | unreadable_reply
 FAKE_CODEX_LOG:  每次调用追加一行 JSON（argv、stdin），供测试检查参数。
 FAKE_CODEX_VERSION: `--version` 的输出（默认 codex-cli 0.172.0）
+FAKE_CODEX_MCP:  `mcp list --json` 报告的服务器名（逗号分隔，默认 node_repl,computer-use）；命令行里的
+                 `mcp_servers={...}` 内联表提到的名字报告为 enabled=false。FAKE_CODEX_MCP_STUCK=1 时一律报告启用。
+写入任务（argv 里有 workspace-write）：在工作目录建 hello.txt，按写入任务的 schema 回复。
 """
 import json
 import os
@@ -15,6 +18,16 @@ import uuid
 argv = sys.argv[1:]
 if argv == ["--version"]:
     print(os.environ.get("FAKE_CODEX_VERSION", "codex-cli 0.172.0"))
+    sys.exit(0)
+if "mcp" in argv and "list" in argv:
+    names = [n for n in os.environ.get("FAKE_CODEX_MCP", "node_repl,computer-use").split(",") if n]
+    override = next((a for a in argv if a.startswith("mcp_servers={")), "")
+    stuck = os.environ.get("FAKE_CODEX_MCP_STUCK") == "1"
+    print(json.dumps([{"name": n, "enabled": stuck or (n not in override)} for n in names]))
+    log = os.environ.get("FAKE_CODEX_LOG")
+    if log:
+        with open(log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"argv": argv, "stdin": "", "cwd": os.getcwd(), "mcp_list": True}) + "\n")
     sys.exit(0)
 stdin = sys.stdin.read()
 mode = os.environ.get("FAKE_CODEX_MODE", "ok")
@@ -76,6 +89,10 @@ reply = {
     "issues": [{"severity": "high", "location": "plan.md:1", "problem": "问题", "suggestion": "建议"}],
     "questions": ["要确认吗？"],
 }
+if "workspace-write" in argv and mode == "ok":
+    with open(os.path.join(os.getcwd(), "hello.txt"), "w") as fh:
+        fh.write("hi\n")
+    reply = {"status": "done", "summary": "写好了", "files_changed": ["hello.txt"], "notes": [], "questions": []}
 if out:
     with open(out, "w", encoding="utf-8") as fh:
         if mode == "bad_json":

@@ -147,7 +147,8 @@ class Adapter:
         return None
 
     def write_status(self, data_dir):
-        """doctor 用：写入任务的专用状态（位置、登录情况）；只读检查，不建目录。没有就返回 None。"""
+        """doctor 用（版本探测之后）：写入任务的专用状态（位置、登录情况）和现在就能确定的阻塞原因
+        （`blockers` 列表）；只读检查，不建目录。没有就返回 None。"""
         return None
 
     def prepare_write(self, data_dir, model, scope):

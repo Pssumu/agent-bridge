@@ -248,10 +248,14 @@ def state_root(data_dir):
     return os.path.join(os.path.realpath(data_dir), "agent-state", "opencode")
 
 
-def login_command(root):
-    env = " ".join(f"XDG_{k}_HOME={root}/{v}" for k, v in (("DATA", "data"), ("CONFIG", "config"),
-                                                           ("CACHE", "cache"), ("STATE", "state")))
-    return f"{env} opencode auth login -p deepseek"
+def login_command(root, bin_path="opencode", node_bin=None):
+    """让用户本人在终端运行的登录命令：用配置里的 opencode（不是 PATH 上随便哪个），路径都做 shell 引用。"""
+    import shlex
+    env = [f"XDG_{k}_HOME={shlex.quote(os.path.join(root, v))}"
+           for k, v in (("DATA", "data"), ("CONFIG", "config"), ("CACHE", "cache"), ("STATE", "state"))]
+    if node_bin:
+        env.insert(0, f'PATH={shlex.quote(os.path.dirname(node_bin))}:"$PATH"')
+    return " ".join(env + [shlex.quote(bin_path or "opencode"), "auth", "login", "-p", "deepseek"])
 
 
 def _ripgrep_source():
@@ -367,11 +371,26 @@ class OpenCodeAdapter(Adapter):
         return state_root(data_dir)
 
     def write_status(self, data_dir):
-        """doctor 用：专用状态根的位置、是否已登录（只看登录文件的类型，不输出内容），不建任何目录。"""
+        """doctor 用（在版本探测之后调用）：专用状态根的位置、是否已登录（只看登录文件的类型，不输出内容），
+        以及现在就能确定的阻塞原因（平台、版本 / 架构、托管配置、登录）。不建任何目录。模型和可写目录的
+        检查（provider、硬链接、git 元数据、沙箱预检）要到派发时才能做。"""
+        import platform
+        from .. import seatbelt
         root = state_root(data_dir)
         out = {"state_root": root, "logged_in": _auth_ok(os.path.join(root, "data", "opencode", "auth.json"))}
+        blockers = []
+        if not seatbelt.supported() or not os.path.exists(seatbelt.sandbox_exec_path()):
+            blockers.append("这个平台没有 Seatbelt（写入任务只支持 macOS）")
+        version = getattr(self.probe, "version", None)
+        if (version, platform.machine()) not in IMPLEMENT_VERIFIED:
+            blockers.append(f"opencode {version} / {platform.machine()} 没有通过写入验收（只验收了 "
+                            f"{sorted(IMPLEMENT_VERIFIED)}）")
+        if _managed_config():
+            blockers.append("有 opencode 的系统托管配置（或检查不了）")
         if not out["logged_in"]:
-            out["login_command"] = login_command(root)
+            blockers.append("专用状态目录还没登录 DeepSeek")
+            out["login_command"] = login_command(root, self.bin, self.cfg.get("node_bin"))
+        out["blockers"] = blockers
         return out
 
     def prepare_write(self, data_dir, model, scope):
@@ -404,7 +423,7 @@ class OpenCodeAdapter(Adapter):
         if not _auth_ok(os.path.join(root, "data", "opencode", "auth.json")):
             raise BridgeError("opencode_login_required",
                               "opencode 的写入任务在专用状态目录里运行，那里还没有登录 DeepSeek（或登录文件不对）。请让用户本人"
-                              "在终端运行下面的命令并按提示粘贴 DeepSeek API key（不要代填密钥）", command=login_command(root),
+                              "在终端运行下面的命令并按提示粘贴 DeepSeek API key（不要代填密钥）", command=login_command(root, self.bin, self.cfg.get("node_bin")),
                               state_root=root)
         warnings = []
         if not _install_ripgrep(os.path.join(root, "cache", "opencode", "bin", "rg")):

@@ -18,7 +18,7 @@ import os
 import subprocess
 from dataclasses import dataclass, field
 
-from . import egress_proxy, seatbelt
+from . import egress_proxy, seatbelt, write_scope
 from .errors import BridgeError
 
 TMP_VARS = ("TMPDIR", "TMP", "TEMP")
@@ -96,6 +96,20 @@ def _inside(path, root):
     return path == root or os.path.commonpath([path, root]) == root
 
 
+def _canon_path(path):
+    """路径的规范写法（不解析最后几级的链接）：从下往上找到最近的、已存在的真实目录，用 write_scope.canonical
+    取它的规范路径（去掉 /System/Volumes/Data 前缀、修正大小写），再拼回剩下的部分。判断“是否在项目里”
+    必须用它：git 给的路径可能是同一目录的别名，按字符串比较会把项目里的目录当成项目外。"""
+    head, tail = path, []
+    while not (os.path.isdir(head) and not os.path.islink(head)):
+        parent = os.path.dirname(head)
+        if parent == head:
+            break
+        tail.append(os.path.basename(head))
+        head = parent
+    return os.path.join(write_scope.canonical(head), *reversed(tail))
+
+
 def _git_env():
     """查询 git 时用的环境：去掉所有 GIT_* 覆盖（GIT_DIR、GIT_WORK_TREE、GIT_CONFIG_* 等），不改系统 / 全局配置。"""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -126,7 +140,8 @@ def _read_gitfile_raw(path):
     if not text.startswith("gitdir:"):
         return None
     target = text[len("gitdir:"):].strip("\n").strip()
-    return os.path.abspath(os.path.join(os.path.dirname(path), target)) if target else None
+    # 只拼基准目录、不 normpath：`链接/../x` 里的链接要留给 walk_links 按文件系统规则解析
+    return os.path.join(os.path.dirname(path), target) if target else None
 
 
 def _git_meta(args, gitdir):
@@ -169,17 +184,31 @@ def walk_links(path, limit=40):
     return cur, links
 
 
+CONFIG_LIST = ["config", "-z", "--list", "--show-origin", "--includes"]
+
+
+def _config_entries(listing):
+    """`git config -z --list --show-origin --includes` 的输出 → [(来源, 键, 值或 None)]。
+    -z 格式：来源 NUL 键 [LF 值] NUL。键里可以有 `=`（includeIf 的条件），所以不能按 `=` 拆。"""
+    fields = (listing or "").split("\0")
+    if fields and fields[-1] == "":
+        fields.pop()
+    if len(fields) % 2:
+        raise _unavailable("读不懂 git 配置清单的输出，确认不了配置文件和 include 目标，不派发")
+    out = []
+    for origin, item in zip(fields[0::2], fields[1::2]):
+        key, sep, value = item.partition("\n")
+        out.append((origin, key, value if sep else None))
+    return out
+
+
 def _include_targets(listing, base):
     """配置里声明的 include.path / includeIf.<条件>.path 目标（按声明所在文件的目录解析；`~` 展开）。
     不管目标现在存不存在、条件现在是否成立都算：之后建出来或条件变了，就会改变 git 的配置。"""
     out = []
-    for line in (listing or "").split("\n"):
-        if "\t" not in line:
-            continue
-        origin, item = line.split("\t", 1)
-        key, sep, value = item.partition("=")
+    for origin, key, value in _config_entries(listing):
         key = key.lower()
-        if not sep or not (key == "include.path" or (key.startswith("includeif.") and key.endswith(".path"))):
+        if value is None or not (key == "include.path" or (key.startswith("includeif.") and key.endswith(".path"))):
             continue
         value = os.path.expanduser(value)
         if not value:
@@ -196,10 +225,9 @@ def _include_targets(listing, base):
 def _config_files(listing, base):
     """`git config --list --show-origin --includes` 的输出里所有配置文件（含 include / includeIf 读进来的）。"""
     files = []
-    for line in (listing or "").split("\n"):
-        origin = line.split("\t", 1)[0]
+    for origin, _key, _value in _config_entries(listing):
         if origin.startswith("file:"):
-            path = os.path.abspath(os.path.join(base, origin[len("file:"):]))
+            path = os.path.join(base, origin[len("file:"):])   # 保留原始组件，交给 walk_links
             if path not in files:
                 files.append(path)
     return files
@@ -235,7 +263,7 @@ def discover_git(project, limit=None, strict=True):
         common = os.path.join(gitdir, "commondir")
         if os.path.isfile(common):
             with open(common, encoding="utf-8", errors="replace") as fh:
-                raw = os.path.abspath(os.path.join(gitdir, fh.read().strip("\n").strip()))
+                raw = os.path.join(gitdir, fh.read().strip("\n").strip())   # 保留原始组件，交给 walk_links
             raws.append(raw)
             return os.path.realpath(raw)
         return None
@@ -314,11 +342,14 @@ def git_protections(project, limit=None):
         """按文件系统规则解析 raw（未解析的绝对路径）：沿途落在项目里的软链接本身、以及落在项目里的解析结果都保护。"""
         resolved, links = walk_links(raw)
         for link in links:
+            link = _canon_path(link)
             if _inside(link, project) and link != project:
                 protect(link, "路径上的软链接")
+        resolved = _canon_path(resolved)
         if _inside(resolved, project):
             protect(resolved, why)
 
+    metadirs = list(dict.fromkeys(_canon_path(m) for m in metadirs))
     for meta in metadirs:
         if _inside(meta, project):
             protect(meta, "git 目录（gitdir / commondir / 裸仓库）")
@@ -331,7 +362,7 @@ def git_protections(project, limit=None):
     for kind, where in queries:
         run = (lambda args: _git(args, where)) if kind == "tree" else (lambda args: _git_meta(args, where))
         hooks = run(["rev-parse", "--git-path", "hooks"])
-        listing = run(["config", "--list", "--show-origin", "--includes"])
+        listing = run(CONFIG_LIST)
         if hooks is None or listing is None:
             raise _unavailable("查不出仓库实际使用的 hooks 目录或配置文件，确认不了它们不在可写目录里，不派发",
                                repo=where)
@@ -359,7 +390,10 @@ def protected_hardlinks(roots, project, subpaths, limit=None):
                 path = os.path.join(dirpath, name)
                 try:
                     st = os.lstat(path)
-                except OSError:
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:      # 读不了的目录项：分不清它在受保护的一侧还是可写的一侧
+                    errors.append(exc)
                     continue
                 if _stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
                     by_inode.setdefault((st.st_dev, st.st_ino), set()).add(path)

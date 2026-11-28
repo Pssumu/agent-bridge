@@ -182,3 +182,16 @@ accepted 回执和 meta 记录本轮实际放行的 `write_scope`；`doctor` 显
 - 版本号 0.5.0。
 - 回归：`tests/fixtures/records/0.5.0/opencode-implement-meta.json` 固定样例，以后的版本必须能 show / list / find / resume；新记录必须保留样例里的全部字段。
 - 第 6 步（清理 MacBook 上的两个遗留 worktree）由 claude-code-mac 处理。
+
+## 收尾复审（Codex，2026-11-28）后的修改
+
+10 条全部核实（前 4 条先写回归测试，在旧代码上都失败）并修复：
+
+- git 路径判断归属前先取规范写法（`_canon_path`：最近的已存在真实目录用 `write_scope.canonical`，去掉 `/System/Volumes/Data` 前缀、修正大小写），hooks、配置、gitdir、沿途链接都按它判断。实测 Seatbelt 自己对别名和大小写的匹配没问题，漏洞只在 Python 侧的判断。
+- git 配置清单改用 `git config -z --list --show-origin --includes` 解析（来源 NUL 键 LF 值 NUL），includeIf 条件里的 `=` 不再截断；路径含控制字符写不进策略 → 拒绝派发。
+- `.git` 文件的 gitdir 和 commondir 原始路径只拼基准目录、不 `abspath`，`链接/../x` 里的链接交给 `walk_links` 保护。
+- 跨根硬链接扫描：单个目录项 `lstat` 出错（非 ENOENT）算扫描不完整，拒绝派发。
+- 登录命令用配置里的 opencode 可执行文件、所有路径 shell 引用（有 `node_bin` 时带 PATH）。
+- `doctor`：`implement` 分 `unavailable` / `blocked` / `needs_project_check`，`write_state.blockers` 列出现在就能确定的阻塞（没有 Seatbelt、版本 / 架构没验收、托管配置、没登录）；只有 `needs_project_check` 才进 `available_tasks`。
+- 文档：README 写清哪些拒绝在建 run 之前、哪些会留下 `not_dispatched`；升级 / 回退前用 `list --limit` 查全部 run 和 `unreadable`；回退后 0.5.0 写入 run 只能读。目录在 git 元数据里报 `write_guard_unavailable`，嵌套沙箱报 `sandbox_unavailable`。直连和经用户代理的地址保证分开写；`metadata_only` 包括 `objects/` 和超过 8 MiB 的文件。Codex 主窗口测试留言改为先看 git 元数据警告再运行 git。
+- 回归：新增真实 Seatbelt 回合的记录逐层比对固定样例的字段和类型。

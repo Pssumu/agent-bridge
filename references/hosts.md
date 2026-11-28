@@ -26,7 +26,7 @@ Codex 在受限沙箱（如 workspace-write + on-request）里时，下面几步
 |---|---|
 | 写请求文件 | 写到工作区外时需要写权限（放在工作区里可以避免） |
 | `send` / `resume` / `clean` | 写数据目录（会话锁、`sessions.json`、run 目录）；写不进去时报 `data_dir_unwritable`，什么都不派发 |
-| deepseek-oc 写入任务 | 桥接层要给执行方套 Seatbelt（`sandbox-exec`）并在本机起出站代理；主窗口命令已经在 Seatbelt 里时套不上，预检报 `write_guard_unavailable`、不派发。需要用户批准不受沙箱限制地运行 |
+| deepseek-oc 写入任务 | 桥接层要给执行方套 Seatbelt（`sandbox-exec`）并在本机起出站代理；主窗口命令已经在 Seatbelt 里时套不上，预检报 `sandbox_unavailable`、不派发。需要用户批准不受沙箱限制地运行 |
 | 派给 codex 执行方 | Codex 执行方要自己套一层只读 Seatbelt；主窗口命令已经在 Seatbelt 里时套不上（实测退出码 71），预检报 `sandbox_unavailable`、不派发。这种情况下 Codex 不会报错，只会在回复里说命令没跑起来，所以只能靠派发前预检 |
 | 启动 claude / opencode | 执行外部程序、联网 |
 | Claude 执行方保存会话 | Claude 自己写 `~/.claude/projects/…`（续接要用） |

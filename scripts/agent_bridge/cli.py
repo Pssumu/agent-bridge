@@ -220,12 +220,6 @@ def _doctor(cfg, data_dir):
                          isolation={t: s.isolation for t, s in adapter.spec.tasks.items()})
             if "implement" in adapter.tasks:   # 写入任务的系统级写入保护（和 send / resume 用同一套准入判断）
                 entry["write_guard"] = adapter.spec.tasks["implement"].write_guard or "unavailable"
-                status = adapter.write_status(data_dir) if core.implement_admissible(adapter) else None
-                if status:
-                    entry["write_state"] = status
-                    if not status.get("logged_in", True):
-                        notes.append(f"{name}: [opencode_login_required] 写入任务的专用状态目录还没登录，"
-                                     f"需要写入时请用户本人运行：{status.get('login_command')}")
             found = adapter.check()
             problems += [f"{name}: {p}" for p in found]
             if found:
@@ -247,8 +241,22 @@ def _doctor(cfg, data_dir):
             elif pre:
                 notes.append(f"{name}: [{pre.get('code')}] {pre.get('message')}")
             usable = version["status"] != "blocked" and not (pre and pre.get("blocking"))
-            entry["available_tasks"] = [t for t in adapter.tasks
-                                        if t != "implement" or core.implement_admissible(adapter)] if usable else []
+            # 写入任务三种状态：unavailable（这个版本不开放）、blocked（现在就能确定派不出去）、
+            # needs_project_check（已知条件都满足，派发时还要按模型和可写目录预检）
+            write_ok = False
+            if "implement" in adapter.tasks and core.implement_admissible(adapter):
+                status = adapter.write_status(data_dir) or {"blockers": []}
+                entry["write_state"] = status
+                blockers = status.get("blockers") or []
+                write_ok = usable and not blockers
+                entry["implement"] = "needs_project_check" if write_ok else "blocked"
+                for why in blockers:
+                    notes.append(f"{name}: 写入任务现在不可用：{why}")
+                if status.get("login_command"):
+                    notes.append(f"{name}: [opencode_login_required] 需要写入时请用户本人运行：{status['login_command']}")
+            elif "implement" in adapter.tasks:
+                entry["implement"] = "unavailable"
+            entry["available_tasks"] = [t for t in adapter.tasks if t != "implement" or write_ok] if usable else []
         except BridgeError as exc:
             problems.append(f"{name}: {exc.message}")
     pandoc = cfg.get("pandoc_bin")

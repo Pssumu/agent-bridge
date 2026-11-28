@@ -532,6 +532,89 @@ class SeatbeltBoundary(unittest.TestCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertFalse(self.run_plan(plan, self.i("store", "config")))
 
+    def test_hooks_path_written_as_data_volume_or_case_alias_is_protected(self):
+        """git 给出的 hooks 路径是项目里目录的别名（/System/Volumes/Data 前缀、大小写不同）：照样算在项目里。"""
+        self.fixture()
+        self.git("init", "-q", self.project)
+        os.makedirs(self.i(".hk"))
+        alias = "/System/Volumes/Data" + self.i(".hk")
+        if not os.path.isdir(alias) or os.stat(alias).st_ino != os.stat(self.i(".hk")).st_ino:
+            self.skipTest("这台机器上没有系统数据卷别名")
+        self.git("config", "core.hooksPath", alias)
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i(".hk", "pre-commit")))
+        os.makedirs(self.i(".hk2"))
+        self.git("config", "core.hooksPath", self.i(".HK2"))
+        if not os.path.isdir(self.i(".HK2")):
+            self.skipTest("区分大小写的文件系统")
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i(".hk2", "pre-commit")))
+        self.assertTrue(self.run_plan(plan, self.i("ok.txt")))
+
+    def test_include_if_condition_with_equals_sign_is_protected(self):
+        """includeIf 的条件里可以有 `=`（分支名 review=topic）：目标照样保护，即使还不存在。"""
+        self.fixture()
+        self.git("init", "-q", self.project)
+        self.git("config", "includeIf.onbranch:review=topic.path", self.i("eq.gitconfig"))
+        self.git("config", "include.path", "../sp ace=x.gitconfig")
+        plan = self.guard()
+        self.assertFalse(self.run_plan(plan, self.i("eq.gitconfig")))
+        self.assertFalse(self.run_plan(plan, self.i("sp ace=x.gitconfig")))
+        self.assertTrue(self.run_plan(plan, self.i("normal.txt")))
+        # 路径里有控制字符：写不进沙箱策略，拒绝派发（不会漏掉保护）
+        self.git("config", "include.path", "../tab\there.gitconfig")
+        with self.assertRaises(BridgeError) as cm:
+            self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
+    def test_gitfile_path_through_link_and_dotdot_protects_the_link(self):
+        """`.git` 文件写的是 `../lnk/../meta`：lnk 本身要保护（不能先被 abspath 消掉），实际 gitdir 也保护。"""
+        self.fixture()
+        os.makedirs(self.i("deep", "inner"))
+        self.git("init", "-q", "--bare", self.i("deep", "meta"))
+        os.symlink(os.path.join("deep", "inner"), self.i("lnk"))
+        os.makedirs(self.i("wt"))
+        with open(self.i("wt", ".git"), "w") as fh:
+            fh.write("gitdir: ../lnk/../meta\n")
+        plan = self.guard()
+        p = subprocess.run(plan.wrap(["/bin/rm", self.i("lnk")]), capture_output=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse(self.run_plan(plan, self.i("deep", "meta", "config")))
+        self.assertTrue(self.run_plan(plan, self.i("wt", "code.txt")))
+
+    def test_commondir_raw_path_keeps_link_components(self):
+        self.fixture()
+        os.makedirs(self.i("deep", "inner"))
+        self.git("init", "-q", "--bare", self.i("deep", "common"))
+        os.symlink(os.path.join("deep", "inner"), self.i("lnk"))
+        gitdir = self.i("wtmeta")
+        os.makedirs(gitdir)
+        with open(os.path.join(gitdir, "HEAD"), "w") as fh:
+            fh.write("ref: refs/heads/main\n")
+        with open(os.path.join(gitdir, "commondir"), "w") as fh:
+            fh.write("../lnk/../common\n")
+        os.makedirs(self.i("wt"))
+        with open(self.i("wt", ".git"), "w") as fh:
+            fh.write(f"gitdir: {gitdir}\n")
+        _e, metadirs, _r, _c, raws = write_guard.discover_git(self.project)
+        self.assertIn(os.path.join(gitdir, "../lnk/../common"), raws)
+        self.assertIn(os.path.realpath(self.i("deep", "common")), metadirs)
+        _rx, subpaths, _shown, _audit = write_guard.git_protections(self.project)
+        self.assertIn(self.i("lnk"), subpaths)
+
+    def test_unreadable_entry_makes_cross_root_hardlink_scan_incomplete(self):
+        self.fixture()
+        target = self.i("file")
+        real_lstat = os.lstat
+
+        def flaky(path, *a, **kw):
+            if path == target:
+                raise PermissionError(13, "Permission denied", path)
+            return real_lstat(path, *a, **kw)
+        with mock.patch.object(write_guard.os, "lstat", side_effect=flaky):
+            bad, complete = write_guard.protected_hardlinks([self.project], self.project, [])
+        self.assertEqual((bad, complete), ([], False))
+
     def test_hardlink_between_git_and_state_leaf_refuses(self):
         self.fixture()
         self.git("init", "-q", self.project)
@@ -976,6 +1059,42 @@ class GuardInDispatch(unittest.TestCase):
         rc, out = self.run_impl()
         self.assert_refused_before_accepted(rc, out, "write_guard_unavailable")
         self.assertEqual(out[-1]["hardlinks"], [os.path.join(os.path.realpath(self.project), "linked")])
+
+    @unittest.skipUnless(USABLE, WHY)
+    def test_real_seatbelt_record_keeps_every_050_field_and_type(self):
+        """真实 Seatbelt 回合写出的 meta.json 逐层包含 0.5.0 固定样例的全部字段，类型不变
+        （write_guard.egress、git_metadata、changes 等内部字段删掉、改名、变成 null 都会被发现）。"""
+        import re
+        self.env.pop("AGENT_BRIDGE_SANDBOX_EXEC")
+        self.env.pop("FAKE_SCRIPT_LOG")
+        subprocess.run(["git", "init", "-q", self.project], check=True)
+        subprocess.run(["git", "-C", self.project, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                        "--allow-empty", "-m", "init"], check=True)        # 有 objects/ 文件 → metadata_only
+        rc, out = self.run_impl()
+        self.assertEqual(rc, 0, out)
+        live = self.meta(out[-1]["run_id"])
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "records", "0.5.0",
+                            "opencode-implement-meta.json")
+        with open(path, encoding="utf-8") as fh:
+            frozen = json.load(fh)
+        frozen.pop("_comment")
+        kind = {dict: "dict", list: "list", str: "str", int: "int", float: "int", bool: "bool"}
+
+        def check(want, got, where):
+            if want is None:                      # 样例里就是 null 的字段（effort）：只要求键在
+                return
+            if isinstance(want, str) and re.fullmatch(r"\{\w+_(dev|ino)\}", want):
+                want = 0
+            self.assertIsNotNone(got, where)
+            self.assertEqual(kind[type(got)], kind[type(want)], where)
+            if isinstance(want, dict):
+                for k, v in want.items():
+                    self.assertIn(k, got, f"{where}.{k}")
+                    check(v, got[k], f"{where}.{k}")
+            elif isinstance(want, list) and want and got:
+                for n, (w, g) in enumerate(zip(want, got)):
+                    check(w, g, f"{where}[{n}]")
+        check(frozen, live, "meta")
 
     @unittest.skipUnless(USABLE, WHY)
     def test_storage_error_after_launch_still_records_git_audit(self):

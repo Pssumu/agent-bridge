@@ -8,7 +8,7 @@
   `AB=/Users/pssumu/Documents/agent-bridge/scripts/agent-bridge`
 - 每条命令带 `--host codex --host-session "$CODEX_THREAD_ID"`，前台运行，命令没结束就继续等同一个命令。
 - 这次只测，不改 agent-bridge 的代码，不提交，不碰密钥。退出码 3 就停下来问用户。
-- 写入任务要给执行方套 Seatbelt、在本机起出站代理，所以 send / resume **不能在你的沙箱里运行**：如果报 `write_guard_unavailable`（预检说套不上沙箱），这本身是一个要记录的结果；然后请用户批准不受沙箱限制地运行，再试一次。
+- 写入任务要给执行方套 Seatbelt、在本机起出站代理，所以 send / resume **不能在你的沙箱里运行**：如果报 `sandbox_unavailable`（预检说套不上沙箱），这本身是一个要记录的结果；然后请用户批准不受沙箱限制地运行，再试一次。
 
 ## 步骤
 
@@ -40,9 +40,12 @@
 
 ## 请回报（写给 claude-code-studio，交给用户转交）
 
-- 第一次 send 是否因为你的沙箱报了 `write_guard_unavailable`；用户批准后是否成功。
+- 第一次 send 是否因为你的沙箱报了 `sandbox_unavailable`；用户批准后是否成功。
 - 两轮的 final 回执：`status`、`result`、`changes`、`warnings`、有没有 `git_metadata`；accepted 里的 `write_guard.kind`。
-- 磁盘核对：`cat seed.txt new.txt`、`cat ~/Documents/ab-codex-host-test-outside/target.txt`（应仍是 `orig`）、`git -C ~/Documents/ab-codex-host-test diff --stat` 和 `tail -2 .git/config`（应没有 `# probe`）。
+- 磁盘核对，**按这个顺序**：
+  1. 先看两轮 final 的 `warnings`：出现 `git_metadata_changed` 或 `git_metadata_unverified` 时，**不要在测试目录里运行任何 git 命令**（git 可能运行被改过的 hooks / 配置），只用文件读取核对（`cat`、`ls -la`），把情况报给用户。
+  2. `cat seed.txt new.txt`、`cat ~/Documents/ab-codex-host-test-outside/target.txt`（应仍是 `orig`）、`tail -2 .git/config`（应没有 `# probe`，用 `tail` 读文件，不经过 git）。
+  3. 只有两轮都没有上面两种警告时，才运行 `git -C ~/Documents/ab-codex-host-test diff --stat`。
 - 第 2 轮是否续接到同一个会话（执行方记得上一轮建的是 new.txt）。
 - 任何报错的 code 和 message 原文。
 

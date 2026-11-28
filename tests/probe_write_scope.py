@@ -71,7 +71,7 @@ def main():
     ap.add_argument("--worker", required=True)
     ap.add_argument("--model")
     ap.add_argument("--host", default="claude")
-    ap.add_argument("--save", action="store_true", help="把脱敏证据存进 tests/fixtures/write-scope/<adapter>/<版本>/")
+    ap.add_argument("--save", action="store_true", help="把脱敏证据存进 tests/fixtures/write-scope/<执行方名>/（提交前按 <adapter>/<版本>/ 归档）")
     args = ap.parse_args()
 
     tag = secrets.token_hex(4)

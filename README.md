@@ -113,21 +113,31 @@ python3 -m unittest discover -s tests -v
 
 行为变化（升级前请知悉）：
 
-- **写入任务只有 deepseek-oc 可用**，而且只在 macOS、opencode 1.19.6 / arm64、`deepseek/…` 模型上。claude 的写入任务要到 0.5.1；codex 的写入任务暂停（它自带的沙箱只保护顶层 `.git`，又能执行命令）；dsh 以后再开放。不可用的都在派发前报 `write_guard_unavailable`，不会建 run。
+- **写入任务只有 deepseek-oc 可用**，而且只在 macOS、opencode 1.19.6 / arm64、`deepseek/…` 模型上。claude 的写入任务要到 0.5.1；codex 的写入任务暂停（它自带的沙箱只保护顶层 `.git`，又能执行命令）；dsh 以后再开放。这个版本不开放写入的执行方在建 run 之前就报 `write_guard_unavailable`。
 - **Linux 只能只读审核**；不支持 Windows。
 - **opencode 写入任务换了状态目录**：在 `<数据目录>/agent-state/opencode` 里运行，不再用你平时的 opencode 数据；第一次要你本人登录（`opencode_login_required` 会给出命令，`doctor` 的 `write_state` 显示是否已登录）。0.4.0 建的 opencode 写入 run 续接不了（`session_state_unavailable`），要新开。
 - **写入任务全局串行**：同一个数据目录下同时只有一个写入任务（以前按目录加锁）。
 - **可写目录更严**：只能一个 `--project`，不能是根目录、主目录或它们的上级、数据目录，也不能在 git 元数据里面（`project_not_allowed`）；续接时目录被改名、移动、替换报 `write_scope_changed`。
 - 新的派发前拒绝：目录里有和外面共用的硬链接、目录超过 30 万个文件、git 元数据保护不了、系统里有 opencode 托管配置。
 - 执行方停下后比对 git 元数据，有变化或确认不了时 final 带 `git_metadata_changed` / `git_metadata_unverified` 警告。
-- `doctor` 显示每个执行方的 `write_guard`，只在写入任务可用时把 implement 列进 `available_tasks`。
+- `doctor` 显示每个执行方的 `write_guard`（声明的保护后端）和 `implement`：`unavailable`（这个版本不开放）、`blocked`（现在就能确定派不出去，原因在 `write_state.blockers` 和 notes 里，例如不是 macOS、没登录）、`needs_project_check`（已知条件都满足，派发时还要按模型和可写目录预检，预检没过会留下 `not_dispatched` 的 run）。只有 `needs_project_check` 才把 implement 列进 `available_tasks`。
 - 已知限制见 `references/implement.md` 末尾。
 
-升级：暂停派发、确认 `list` 里没有运行中的 run、没有未解除的清理记录 → 备份配置和数据目录 → `./install.sh --mode copy --no-setup --force` → `agent-bridge doctor`。
+升级前检查（升级和回退都要做）：
+
+1. 暂停所有派发。
+2. `agent-bridge list --limit 1000`（默认只显示最近 10 条；run 很多时加大数字，直到列出的少于这个数）：确认没有 `accepted` / `running` 的 run，也没有带 `cleanup_pending` 的 run（有就先核实进程已停，再 `release`）。
+3. 看输出里的 `unreadable`：有读不了的 run 记录时先告诉用户、由用户处理，不要自己删。
+4. 备份配置和数据目录。
+
+升级：上面检查都通过后 `./install.sh --mode copy --no-setup --force` → `agent-bridge doctor`。
 
 **0.4.0 和 0.5.0 不要同时对同一个数据目录做写入任务**：0.4.0 不认全局写入锁，也不套系统沙箱。升级后旧版本只能用来只读。
 
-回退到 0.4.0（tag：`v0.4.0`）：先等写入任务都结束、处理完清理记录，然后重新安装 0.4.0，配置和数据目录不用动（0.4.0 会忽略新字段；`agent-state/` 不会被用到，可以留着）。回退后写入任务回到 0.4.0 的工具权限隔离（不是系统沙箱）。
+回退到 0.4.0（tag：`v0.4.0`）：做完同样的检查后重新安装 0.4.0，配置和数据目录不用动（0.4.0 会忽略新字段）。回退后：
+
+- 写入任务回到 0.4.0 的工具权限隔离（不是系统沙箱）。
+- 0.5.0 的写入 run 在 0.4.0 里只能 `list` / `show`：它们的执行方会话在专用状态目录 `agent-state/opencode` 里，0.4.0 用的是你平时的 opencode 数据，续接找不到这些会话。要继续这些会话，就重新装回 0.5.0（`agent-state/` 要留着，不要删）。
 
 ## 从 0.3.1 升级到 0.4.0、回退
 

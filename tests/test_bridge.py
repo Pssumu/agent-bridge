@@ -627,15 +627,38 @@ class DeepSeekViaOpenCode(Bridge):
         self.assertNotIn("implement", workers["codex"]["available_tasks"])
         self.assertEqual(workers["deepseek"]["write_guard"], "seatbelt")
         state = os.path.join(os.path.realpath(self.data), "agent-state", "opencode")
-        self.assertEqual(workers["deepseek"]["write_state"], {"state_root": state, "logged_in": True})
+        self.assertEqual(workers["deepseek"]["write_state"], {"state_root": state, "logged_in": True, "blockers": []})
+        self.assertEqual(workers["deepseek"]["implement"], "needs_project_check")
+        self.assertIn("implement", workers["deepseek"]["available_tasks"])
         self.assertNotIn("write_state", workers["codex"])
+        self.assertEqual(workers["codex"]["implement"], "unavailable")
+
+    def test_doctor_blocks_implement_without_sandbox_exec(self):
+        from agent_bridge import seatbelt
+        rc, ev = self.run_cli("doctor", env={seatbelt.TEST_SANDBOX_ENV: os.path.join(self.tmp, "no-sandbox-exec")})
+        w = ev[-1]["workers"]["deepseek"]
+        self.assertEqual(w["implement"], "blocked")
+        self.assertNotIn("implement", w["available_tasks"])
+        self.assertTrue(any("Seatbelt" in b for b in w["write_state"]["blockers"]), w)
+
+    def test_login_command_quotes_paths_and_uses_configured_binary(self):
+        import shlex
+        from agent_bridge.adapters import opencode
+        argv = shlex.split(opencode.login_command("/data dir/agent-state/opencode", "/opt/my tools/opencode",
+                                                  "/n b/node"))
+        self.assertIn("XDG_DATA_HOME=/data dir/agent-state/opencode/data", argv)
+        self.assertEqual(argv[-5:], ["/opt/my tools/opencode", "auth", "login", "-p", "deepseek"])
+        self.assertTrue(argv[0].startswith("PATH=/n b:"), argv)
 
     def test_doctor_reports_login_needed_without_creating_state(self):
         shutil.rmtree(os.path.join(self.data, "agent-state"))
         rc, ev = self.run_cli("doctor")
-        ws = ev[-1]["workers"]["deepseek"]["write_state"]
+        w = ev[-1]["workers"]["deepseek"]
+        ws = w["write_state"]
         self.assertFalse(ws["logged_in"])
-        self.assertIn("opencode auth login -p deepseek", ws["login_command"])
+        self.assertTrue(ws["login_command"].endswith(" auth login -p deepseek"), ws)
+        self.assertEqual((w["implement"], "implement" in w["available_tasks"]), ("blocked", False))
+        self.assertTrue(ws["blockers"])
         self.assertTrue(any("opencode_login_required" in n for n in ev[-1]["notes"]), ev[-1]["notes"])
         self.assertFalse(os.path.exists(os.path.join(self.data, "agent-state")))
 
@@ -643,7 +666,7 @@ class DeepSeekViaOpenCode(Bridge):
         os.unlink(os.path.join(self.data, "agent-state", "opencode", "data", "opencode", "auth.json"))
         rc, ev = self.ds("--task", "implement")
         self.assertEqual((rc, ev[-1]["code"]), (2, "opencode_login_required"), ev)
-        self.assertIn("opencode auth login -p deepseek", ev[-1]["command"])
+        self.assertTrue(ev[-1]["command"].endswith("fake_opencode.py auth login -p deepseek"), ev[-1])
 
     def test_opencode_implement_only_for_verified_provider(self):
         rc, ev = self.ds("--task", "implement", "--model", "moonshot/kimi-k2")

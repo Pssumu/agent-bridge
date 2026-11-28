@@ -1,4 +1,5 @@
-"""第 6 项实验：opencode 在严格 Seatbelt + 专用状态目录 + 出站代理下跑首轮（和可选的续接），收集沙箱拒绝记录。
+"""第三期第 3 步第 6 项的实验脚本（手动运行，需要用户已在专用状态根里登录 DeepSeek，会消耗少量额度）：
+opencode 在严格 Seatbelt + 专用状态目录 + 出站代理下跑首轮（和可选的续接），收集沙箱拒绝记录。
 
 用法：python3 trial.py <配置 JSON 文件>
 配置：{"writable": [...状态叶子（相对状态根）], "mach": [...], "sysctls": [...], "db": "相对状态根的数据库文件",
@@ -9,15 +10,16 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
-sys.path.insert(0, "/Users/pssumu/Documents/agent-bridge/scripts")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 from agent_bridge import observe, seatbelt               # noqa: E402
 from agent_bridge.egress_proxy import EgressProxy, NO_PROXY_ENV, PROXY_ENV  # noqa: E402
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = "/Users/pssumu/Documents/agent-bridge-data/agent-state/opencode"
-OC = os.path.expanduser("~/.local/node-v26.13.1-darwin-arm64/lib/node_modules/opencode-ai/bin/opencode.exe")
+HERE = tempfile.mkdtemp(prefix="ab-oc-trial-")   # 实验文件放临时目录，不落在仓库里
+ROOT = os.environ.get("AB_OPENCODE_STATE_ROOT", os.path.expanduser("~/Documents/agent-bridge-data/agent-state/opencode"))
+OC = os.environ.get("AB_OPENCODE_BIN") or shutil.which("opencode") or os.path.expanduser("~/.local/node/bin/opencode")
 cfg = json.load(open(sys.argv[1]))
 label = cfg.get("label", "trial")
 work = os.path.join(HERE, "runs", label)

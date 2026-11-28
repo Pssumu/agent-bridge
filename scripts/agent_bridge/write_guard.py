@@ -92,7 +92,10 @@ class SeatbeltGuard:
         hosts = params.get("egress_hosts", ())
         try:
             if hosts:
-                proxy = egress_proxy.EgressProxy(hosts, log_path=os.path.join(probe_dir, "egress.log"))
+                try:
+                    proxy = egress_proxy.EgressProxy(hosts, log_path=os.path.join(probe_dir, "egress.log"))
+                except egress_proxy.ProxyConfigError as exc:
+                    raise BridgeError("proxy_config_invalid", str(exc)) from None
                 proxy.start()
             profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
                                              sysctls=params.get("sysctls", ()),

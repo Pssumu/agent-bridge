@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -79,14 +80,29 @@ class FakeUpstreamProxy(Echo):
                     return
                 data += chunk
             self.heads.append(data.split(b"\r\n\r\n")[0].decode())
-            c.sendall(b"HTTP/1.1 " + self.status + b"\r\n\r\n")
+            line = self.status if self.status.startswith(b"HTTP") or self.status.startswith(b"X") \
+                else b"HTTP/1.1 " + self.status
+            c.sendall(line + b"\r\n\r\n")
             if self.status.startswith(b"200"):
                 Echo.serve(c)
         finally:
             c.close()
 
 
-def tunnel(port, target, payload=b"ping"):
+def client_hello(sni):
+    """最小的合成 TLS ClientHello（只带 server_name 扩展），足够代理取出 SNI。"""
+    name = sni.encode()
+    ext = (0).to_bytes(2, "big") + (len(name) + 5).to_bytes(2, "big") + (len(name) + 3).to_bytes(2, "big") \
+        + b"\x00" + len(name).to_bytes(2, "big") + name
+    body = b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + len(ext).to_bytes(2, "big") + ext
+    hs = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
+
+
+HELLO = client_hello(HOST)
+
+
+def tunnel(port, target, payload=HELLO):
     """经代理发 CONNECT，返回 (状态行, 回显内容)。"""
     s = socket.create_connection(("127.0.0.1", port), timeout=5)
     try:
@@ -132,8 +148,79 @@ class ProxyBehaviour(unittest.TestCase):
 
     def test_allowed_host_is_tunnelled(self):
         p = self.proxy(connect=self.to_echo)
-        self.assertEqual(tunnel(p.port, f"{HOST}:443"), ("HTTP/1.1 200 Connection Established", b"ping"))
+        self.assertEqual(tunnel(p.port, f"{HOST}:443"), ("HTTP/1.1 200 Connection Established", HELLO))
         self.assertEqual(tunnel(p.port, f"API.Example.Test.:443")[0], "HTTP/1.1 200 Connection Established")
+
+    def test_tls_sni_must_match_the_connect_host(self):
+        p = self.proxy(connect=self.to_echo)
+        for payload in (client_hello("other.example.com"), b"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+                        client_hello(HOST + ".evil.com")):
+            with self.subTest(payload=payload[:20]):
+                status, echoed = tunnel(p.port, f"{HOST}:443", payload)
+                self.assertEqual((status, echoed), ("HTTP/1.1 200 Connection Established", b""))
+        with open(self.log, encoding="utf-8") as fh:
+            self.assertIn("SNI", fh.read())
+        self.assertEqual(egress_proxy.client_hello_sni(HELLO), HOST)
+        with self.assertRaises(ValueError):
+            egress_proxy.client_hello_sni(HELLO[:10])
+
+    def test_malformed_connect_lines(self):
+        p = self.proxy(connect=self.to_echo)
+        for line in (f"CONNECT {HOST}:٤٤٣ HTTP/1.1", f"CONNECT {HOST}:443 HTTP/2", f"connect {HOST}:443 HTTP/1.1",
+                     f"CONNECT {HOST}:0443x HTTP/1.1", f"CONNECT  {HOST}:443 HTTP/1.1", f"CONNECT {HOST}:99999 HTTP/1.1"):
+            with self.subTest(line=line):
+                s = socket.create_connection(("127.0.0.1", p.port), timeout=5)
+                s.sendall(line.encode() + b"\r\n\r\n")
+                self.assertTrue(s.recv(1024).startswith(b"HTTP/1.1 403"))
+                s.close()
+
+    def test_slow_header_is_cut_off(self):
+        with mock.patch.object(egress_proxy, "HEAD_TIMEOUT", 1):
+            p = self.proxy(connect=self.to_echo)
+            s = socket.create_connection(("127.0.0.1", p.port), timeout=5)
+            start = time.monotonic()
+            try:
+                for ch in b"CONNECT " + HOST.encode():
+                    s.sendall(bytes([ch]))
+                    time.sleep(0.15)
+            except OSError:
+                pass
+            s.settimeout(5)
+            try:
+                rest = s.recv(1024)
+            except OSError:
+                rest = b""
+            s.close()
+            self.assertEqual(rest, b"")
+            self.assertLess(time.monotonic() - start, 6)
+            deadline = time.monotonic() + 8
+            while p._active and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(p._active, 0)                   # 名额已释放
+
+    def test_stop_closes_live_tunnels(self):
+        p = self.proxy(connect=self.to_echo)
+        s = socket.create_connection(("127.0.0.1", p.port), timeout=5)
+        s.sendall(f"CONNECT {HOST}:443 HTTP/1.1\r\n\r\n".encode())
+        self.assertIn(b"200", s.recv(1024))
+        s.sendall(HELLO)
+        s.recv(4096)
+        half = socket.create_connection(("127.0.0.1", p.port), timeout=5)   # 请求头还没发完的客户端
+        half.sendall(b"CONNECT ")
+        time.sleep(0.2)
+        start = time.monotonic()
+        p.stop()
+        self.assertLess(time.monotonic() - start, egress_proxy.STOP_GRACE + 1)
+        s.settimeout(3)
+        self.assertEqual(s.recv(1024), b"")                  # 现有隧道被关掉
+        half.settimeout(3)
+        self.assertEqual(half.recv(1024), b"")
+        s.close()
+        half.close()
+        deadline = time.monotonic() + 3
+        while any(t.is_alive() for t in p._threads) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse([t for t in p._threads if t.is_alive()])
 
     def test_everything_else_is_refused(self):
         p = self.proxy(connect=self.to_echo)
@@ -151,7 +238,8 @@ class ProxyBehaviour(unittest.TestCase):
         self.assertEqual(p.stats["allowed"], 0)
 
     def test_direct_mode_refuses_non_public_addresses(self):
-        for ip in ("127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.1.1", "::1"):
+        for ip in ("127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.1.1", "::1", "fec0::1", "::ffff:10.0.0.1",
+                   "::ffff:127.0.0.1", "fc00::1"):
             with self.subTest(ip=ip):
                 fam = socket.AF_INET6 if ":" in ip else socket.AF_INET
                 resolve = lambda *a, ip=ip, fam=fam, **k: [(fam, socket.SOCK_STREAM, 6, "", (ip, 443))]
@@ -162,7 +250,7 @@ class ProxyBehaviour(unittest.TestCase):
         up = FakeUpstreamProxy()
         self.addCleanup(up.close)
         p = self.proxy(env={"HTTPS_PROXY": f"http://user:p%40ss@127.0.0.1:{up.port}"})
-        self.assertEqual(tunnel(p.port, f"{HOST}:443"), ("HTTP/1.1 200 Connection Established", b"ping"))
+        self.assertEqual(tunnel(p.port, f"{HOST}:443"), ("HTTP/1.1 200 Connection Established", HELLO))
         head = up.heads[0]
         self.assertTrue(head.startswith(f"CONNECT {HOST}:443 HTTP/1.1"), head)
         self.assertIn("Proxy-Authorization: Basic " + base64.b64encode(b"user:p@ss").decode(), head)
@@ -170,11 +258,21 @@ class ProxyBehaviour(unittest.TestCase):
                                                           "auth": True})
         self.assertNotIn("p@ss", json.dumps(p.describe()))
 
-    def test_upstream_refusal_gives_502(self):
-        up = FakeUpstreamProxy(status=b"407 Proxy Authentication Required")
-        self.addCleanup(up.close)
-        p = self.proxy(env={"https_proxy": f"http://127.0.0.1:{up.port}"})
-        self.assertEqual(tunnel(p.port, f"{HOST}:443")[0], "HTTP/1.1 502 Bad Gateway")
+    def test_upstream_refusal_or_garbage_gives_502(self):
+        for status in (b"407 Proxy Authentication Required", b"X 200 OK", b"HTTP/9 200 OK"):
+            with self.subTest(status=status):
+                up = FakeUpstreamProxy(status=status)
+                self.addCleanup(up.close)
+                p = self.proxy(env={"https_proxy": f"http://127.0.0.1:{up.port}"})
+                self.assertEqual(tunnel(p.port, f"{HOST}:443")[0], "HTTP/1.1 502 Bad Gateway")
+
+    def test_broken_proxy_url_is_a_config_error_without_credentials(self):
+        none = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="")
+        for url in ("http://u:secret@127.0.0.1:notaport", "http://127.0.0.1:99999", "http://[::1"):
+            with self.subTest(url=url):
+                with self.assertRaises(egress_proxy.ProxyConfigError) as cm:
+                    egress_proxy.resolve_upstream(HOST, {"HTTPS_PROXY": url}, none)
+                self.assertNotIn("secret", str(cm.exception))
 
     def test_upstream_selection(self):
         none = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="")
@@ -200,6 +298,7 @@ class ProxyBehaviour(unittest.TestCase):
         p.stop()
         with self.assertRaises(OSError):
             socket.create_connection(("127.0.0.1", port), timeout=2).close()
+        self.assertEqual(p.describe()["port"], port)        # 停掉之后仍能描述（回执里用）
 
     def test_guard_plan_env_points_tools_at_the_proxy_only(self):
         p = self.proxy(connect=self.to_echo)
@@ -232,7 +331,13 @@ else:
     head = s.recv(1024).split(b"\r\n")[0].decode()
     out["proxy"] = head
     if " 200 " in head + " ":
-        s.sendall(b"secret"); out["echo"] = s.recv(1024).decode()
+        hello = bytes.fromhex(spec["hello"]); s.sendall(hello)
+        got = b""
+        while len(got) < len(hello):
+            chunk = s.recv(4096)
+            if not chunk: break
+            got += chunk
+        out["echo"] = got == hello
 d = dial(spec["echo"])
 out["direct"] = d if isinstance(d, int) else 0
 print(json.dumps(out))
@@ -259,7 +364,7 @@ class ProxyUnderSeatbelt(unittest.TestCase):
         self.profile = seatbelt.build_profile([self.project, self.tmp], proxy_port=self.proxy.port)
 
     def run_client(self, target):
-        spec = {"proxy": self.proxy.port, "echo": self.echo.port, "target": target}
+        spec = {"proxy": self.proxy.port, "echo": self.echo.port, "target": target, "hello": HELLO.hex()}
         p = subprocess.run(seatbelt.wrap([sys.executable, "-I", "-S", "-B", "-c", CLIENT, json.dumps(spec)],
                                          self.profile), capture_output=True, text=True, env=dict(os.environ, TMPDIR=self.tmp))
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -268,10 +373,40 @@ class ProxyUnderSeatbelt(unittest.TestCase):
     def test_only_registered_host_through_proxy(self):
         out = self.run_client(f"{HOST}:443")
         self.assertEqual(out["proxy"], "HTTP/1.1 200 Connection Established")
-        self.assertEqual(out["echo"], "secret")
+        self.assertTrue(out["echo"])
         self.assertEqual(out["direct"], 1)                  # 直连本机服务：EPERM
         out = self.run_client("evil.example.com:443")
         self.assertEqual(out["proxy"], "HTTP/1.1 403 Forbidden")
+
+    def test_only_ipv4_tcp_to_the_proxy_port(self):
+        """策略用 remote tcp4：同一端口上的 IPv6 TCP、UDP 都被拒（`remote ip` 会一起放行）。"""
+        port = self.proxy.port
+        extra = []
+        try:
+            t6 = socket.socket(socket.AF_INET6)
+            t6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            t6.bind(("::1", port))
+            t6.listen()
+            extra.append(t6)
+        except OSError:
+            self.skipTest("本机没有 IPv6 回环")
+        u4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u4.bind(("127.0.0.1", port))
+        extra.append(u4)
+        self.addCleanup(lambda: [x.close() for x in extra])
+        code = ("import socket, json\n"
+                "def t(fam, typ, addr):\n"
+                "    s = socket.socket(fam, typ); s.settimeout(2)\n"
+                "    try:\n"
+                "        s.connect(addr)\n"
+                "        if typ == socket.SOCK_DGRAM: s.send(b'x')\n"
+                "        return 0\n"
+                "    except OSError as e: return e.errno\n"
+                f"print(json.dumps([t(socket.AF_INET6, socket.SOCK_STREAM, ('::1', {port})),"
+                f" t(socket.AF_INET, socket.SOCK_DGRAM, ('127.0.0.1', {port}))]))\n")
+        p = subprocess.run(seatbelt.wrap([sys.executable, "-I", "-S", "-B", "-c", code], self.profile),
+                           capture_output=True, text=True, env=dict(os.environ, TMPDIR=self.tmp))
+        self.assertEqual(json.loads(p.stdout), [1, 1], p.stderr)
 
     def test_preflight_checks_network(self):
         self.assertIsNone(seatbelt.preflight(self.profile, [self.project, self.tmp], os.path.dirname(self.tmp),

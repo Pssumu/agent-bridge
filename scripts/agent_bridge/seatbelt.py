@@ -112,7 +112,8 @@ def build_profile(write_roots, mach_services=(), sysctls=(), proxy_port=None):
     if proxy_port is not None:
         if isinstance(proxy_port, bool) or not isinstance(proxy_port, int) or not 0 < proxy_port < 65536:
             raise ProfileError("出站代理端口不对", port=proxy_port)
-        lines.append(f'(allow network-outbound (remote ip "localhost:{proxy_port}"))')
+        # tcp4：只放行 IPv4 TCP（实测 `remote ip` 会连同一端口的 IPv6 和 UDP 一起放行）
+        lines.append(f'(allow network-outbound (remote tcp4 "localhost:{proxy_port}"))')
     return "\n".join(lines) + "\n"
 
 

@@ -89,11 +89,14 @@ class FakeUpstreamProxy(Echo):
             c.close()
 
 
-def client_hello(sni):
-    """最小的合成 TLS ClientHello（只带 server_name 扩展），足够代理取出 SNI。"""
-    name = sni.encode()
-    ext = (0).to_bytes(2, "big") + (len(name) + 5).to_bytes(2, "big") + (len(name) + 3).to_bytes(2, "big") \
-        + b"\x00" + len(name).to_bytes(2, "big") + name
+def sni_ext(*names):
+    entries = b"".join(b"\x00" + len(n.encode()).to_bytes(2, "big") + n.encode() for n in names)
+    return (0).to_bytes(2, "big") + (len(entries) + 2).to_bytes(2, "big") + len(entries).to_bytes(2, "big") + entries
+
+
+def client_hello(sni, extra=b"", names=None):
+    """最小的合成 TLS ClientHello（server_name 扩展 + 可选的其他扩展），足够代理取出 SNI。"""
+    ext = sni_ext(*(names or [sni])) + extra
     body = b"\x03\x03" + b"\x00" * 32 + b"\x00" + b"\x00\x02\x13\x01" + b"\x01\x00" + len(ext).to_bytes(2, "big") + ext
     hs = b"\x01" + len(body).to_bytes(3, "big") + body
     return b"\x16\x03\x01" + len(hs).to_bytes(2, "big") + hs
@@ -125,6 +128,50 @@ def tunnel(port, target, payload=HELLO):
         return status, echoed
     finally:
         s.close()
+
+
+def real_client_hello(sni):
+    """用标准库 ssl 生成一条真实的 ClientHello。"""
+    import ssl
+    inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
+    obj = ssl.create_default_context().wrap_bio(inc, out, server_hostname=sni)
+    try:
+        obj.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return out.read()
+
+
+def split_records(hello, cut):
+    """把一条单记录的 ClientHello 拆成两个 TLS 记录（TLS 允许握手消息跨记录）。"""
+    hdr, body = hello[:5], hello[5:]
+    a, b = body[:cut], body[cut:]
+    return hdr[:3] + len(a).to_bytes(2, "big") + a + hdr[:3] + len(b).to_bytes(2, "big") + b
+
+
+class ClientHelloParsing(unittest.TestCase):
+    def test_real_and_fragmented(self):
+        real = real_client_hello(HOST)
+        self.assertEqual(egress_proxy.client_hello_sni(real), HOST)
+        for cut in (1, 3, 4, 40, len(real) - 6):
+            self.assertEqual(egress_proxy.client_hello_sni(split_records(real, cut)), HOST, cut)
+        with self.assertRaises(ValueError):                      # 第二个记录还没到
+            egress_proxy.client_hello_sni(split_records(real, 40)[:60])
+
+    def test_inconsistent_lengths_are_refused(self):
+        real = real_client_hello(HOST)
+        zero = real[:6] + b"\x00\x00\x00" + real[9:]            # 声明的握手长度是 0
+        self.assertIsNone(egress_proxy.client_hello_sni(zero))
+        short = real[:6] + (int.from_bytes(real[6:9], "big") - 10).to_bytes(3, "big") + real[9:]
+        self.assertIsNone(egress_proxy.client_hello_sni(short))  # 声明比实际短：后面夹着别的东西
+        self.assertIsNone(egress_proxy.client_hello_sni(b"\x17\x03\x03\x00\x05hello"))   # 不是握手记录
+
+    def test_ech_duplicates_and_multiple_names_are_refused(self):
+        ech = (0xFE0D).to_bytes(2, "big") + (4).to_bytes(2, "big") + b"\x00\x01\x02\x03"
+        self.assertIsNone(egress_proxy.client_hello_sni(client_hello(HOST, extra=ech)))
+        self.assertIsNone(egress_proxy.client_hello_sni(client_hello(HOST, extra=sni_ext(HOST))))
+        self.assertIsNone(egress_proxy.client_hello_sni(client_hello(HOST, names=[HOST, "evil.example.com"])))
+        self.assertEqual(egress_proxy.client_hello_sni(client_hello(HOST)), HOST)
 
 
 class ProxyBehaviour(unittest.TestCase):
@@ -218,9 +265,9 @@ class ProxyBehaviour(unittest.TestCase):
         s.close()
         half.close()
         deadline = time.monotonic() + 3
-        while any(t.is_alive() for t in p._threads) and time.monotonic() < deadline:
+        while p._threads and time.monotonic() < deadline:
             time.sleep(0.05)
-        self.assertFalse([t for t in p._threads if t.is_alive()])
+        self.assertEqual(p._threads, set())
 
     def test_everything_else_is_refused(self):
         p = self.proxy(connect=self.to_echo)
@@ -291,6 +338,71 @@ class ProxyBehaviour(unittest.TestCase):
                 HOST, {}, lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=pac))
             self.assertIsNone(up)
             self.assertIn("proxy_pac_unsupported", warns[0])
+
+    def test_real_client_hello_split_across_records_passes(self):
+        p = self.proxy(connect=self.to_echo)
+        hello = split_records(real_client_hello(HOST), 50)
+        self.assertEqual(tunnel(p.port, f"{HOST}:443", hello), ("HTTP/1.1 200 Connection Established", hello))
+
+    def test_log_lines_cannot_be_forged(self):
+        p = self.proxy(connect=self.to_echo)
+        s = socket.create_connection(("127.0.0.1", p.port), timeout=5)
+        s.sendall(b"CONNECT x\n2026-01-01T00:00:00 allow api.example.test:443 HTTP/1.1\r\n\r\n")
+        s.recv(1024)
+        s.close()
+        time.sleep(0.2)
+        with open(self.log, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(" deny ", lines[0])
+        self.assertIn("\\x0a", lines[0])
+
+    def test_stop_while_upstream_never_answers(self):
+        hang = socket.socket()
+        hang.bind(("127.0.0.1", 0))
+        hang.listen(4)                                       # 接受连接但永远不回复
+        self.addCleanup(hang.close)
+        p = self.proxy(env={"HTTPS_PROXY": f"http://127.0.0.1:{hang.getsockname()[1]}"})
+        c = socket.create_connection(("127.0.0.1", p.port), timeout=5)
+        c.sendall(f"CONNECT {HOST}:443 HTTP/1.1\r\n\r\n".encode())
+        time.sleep(0.5)
+        start = time.monotonic()
+        p.stop()
+        self.assertLess(time.monotonic() - start, egress_proxy.STOP_GRACE + 1)
+        self.assertEqual(p._conns, set())
+        deadline = time.monotonic() + 3
+        while p._threads and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(p._threads, set())
+        c.close()
+
+    def test_stop_racing_new_connections(self):
+        p = self.proxy(connect=self.to_echo)
+        port, errors = p.port, []
+
+        def hammer():
+            for _ in range(20):
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=2)
+                    s.sendall(f"CONNECT {HOST}:443 HTTP/1.1\r\n\r\n".encode())
+                    s.close()
+                except OSError:
+                    pass
+        workers = [threading.Thread(target=hammer) for _ in range(4)]
+        for w in workers:
+            w.start()
+        time.sleep(0.05)
+        try:
+            p.stop()
+        except Exception as exc:   # noqa: BLE001  停止本身不能出错
+            errors.append(exc)
+        for w in workers:
+            w.join()
+        self.assertEqual(errors, [])
+        deadline = time.monotonic() + 3
+        while p._threads and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(p._threads, set())
 
     def test_stop_closes_the_port(self):
         p = self.proxy(connect=self.to_echo)

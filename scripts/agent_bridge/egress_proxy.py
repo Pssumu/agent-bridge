@@ -161,39 +161,100 @@ def _read_head(sock, deadline):
     return head.decode("latin-1"), rest
 
 
+ECH_EXTENSION = 0xFE0D       # encrypted_client_hello（RFC 9849）：真实服务名在加密的内层，外层 SNI 证明不了什么
+
+
+class _Cursor:
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def take(self, n):
+        if n < 0 or self.pos + n > len(self.data):
+            raise IndexError("越界")
+        out = self.data[self.pos:self.pos + n]
+        self.pos += n
+        return out
+
+    def num(self, n):
+        return int.from_bytes(self.take(n), "big")
+
+    def left(self):
+        return len(self.data) - self.pos
+
+
 def client_hello_sni(data):
-    """从 TLS ClientHello 里取 SNI（server_name）。不是 ClientHello、没有 SNI、格式不对 → None；
-    数据还不够 → raise ValueError("short")。"""
-    if len(data) < 5:
-        raise ValueError("short")
-    if data[0] != 0x16:                       # handshake
-        return None
-    rec_len = int.from_bytes(data[3:5], "big")
-    if len(data) < 5 + rec_len:
-        raise ValueError("short")
-    body = data[5:5 + rec_len]
-    try:
-        if body[0] != 0x01:                   # client_hello
+    """从隧道开头的字节里取 TLS ClientHello 的 SNI。
+    按握手消息声明的长度把分散在多个 TLS 记录里的 ClientHello 重组，逐层校验记录、消息、扩展和 SNI 列表的边界。
+    数据还不够 → raise ValueError("short")；不是 ClientHello、结构不对、没有或有多个 host_name、带 ECH 扩展、
+    扩展重复 → None。"""
+    pos, hs = 0, b""
+    while True:
+        if len(data) < pos + 5:
+            raise ValueError("short")
+        rtype, rlen = data[pos], int.from_bytes(data[pos + 3:pos + 5], "big")
+        if rtype != 0x16 or rlen == 0 or rlen > 16384:
             return None
-        pos = 4 + 2 + 32                      # 类型 + 长度(3) + 版本(2) + random(32)
-        pos += 1 + body[pos]                  # session id
-        pos += 2 + int.from_bytes(body[pos:pos + 2], "big")   # cipher suites
-        pos += 1 + body[pos]                  # compression
-        end = pos + 2 + int.from_bytes(body[pos:pos + 2], "big")
-        pos += 2
-        while pos + 4 <= end:
-            etype = int.from_bytes(body[pos:pos + 2], "big")
-            elen = int.from_bytes(body[pos + 2:pos + 4], "big")
-            ext = body[pos + 4:pos + 4 + elen]
-            pos += 4 + elen
-            if etype == 0:                    # server_name
-                if ext[2] != 0:               # host_name
+        if len(data) < pos + 5 + rlen:
+            raise ValueError("short")
+        hs += data[pos + 5:pos + 5 + rlen]
+        pos += 5 + rlen
+        if len(hs) >= 4:
+            if hs[0] != 0x01:
+                return None
+            mlen = int.from_bytes(hs[1:4], "big")
+            if mlen == 0 or mlen > CLIENT_HELLO_LIMIT:
+                return None
+            if len(hs) >= 4 + mlen:
+                if len(hs) != 4 + mlen:      # 同一批记录里 ClientHello 后面还夹着别的握手消息：不认
                     return None
-                nlen = int.from_bytes(ext[3:5], "big")
-                return ext[5:5 + nlen].decode("ascii")
+                break
+        if pos > CLIENT_HELLO_LIMIT + 5 * 8:
+            return None
+    try:
+        c = _Cursor(hs[4:])
+        c.take(2 + 32)                       # 版本 + random
+        c.take(c.num(1))                     # session id
+        suites = c.num(2)
+        if suites == 0 or suites % 2:
+            return None
+        c.take(suites)
+        methods = c.num(1)                   # compression methods
+        if methods == 0:
+            return None
+        c.take(methods)
+        if c.left() == 0:
+            return None                      # 没有扩展：没有 SNI
+        ext_total = c.num(2)
+        if ext_total != c.left():
+            return None
+        seen, sni = set(), None
+        while c.left():
+            etype, elen = c.num(2), c.num(2)
+            body = _Cursor(c.take(elen))
+            if etype in seen:
+                return None
+            seen.add(etype)
+            if etype == ECH_EXTENSION:
+                return None
+            if etype == 0:
+                if body.num(2) != body.left():
+                    return None
+                names = []
+                while body.left():
+                    ntype, name = body.num(1), body.take(body.num(2))
+                    if ntype == 0:
+                        names.append(name)
+                if len(names) != 1:
+                    return None
+                sni = names[0].decode("ascii")
+        return sni
     except (IndexError, UnicodeDecodeError):
         return None
-    return None
+
+
+def _clean(text):
+    """写日志前转义控制字符（换行等），一条决定只占一行，客户端伪造不了别的记录。"""
+    return re.sub(r"[\x00-\x1f\x7f]", lambda m: "\\x%02x" % ord(m.group()), str(text))
 
 
 class EgressProxy:
@@ -211,7 +272,7 @@ class EgressProxy:
         self.stats = {"allowed": 0, "denied": 0}
         self._sock = None
         self._port = None
-        self._threads = []
+        self._threads = set()      # 已启动、还没结束的线程（stop 时等待）
         self._conns = set()        # 正在用的 socket（stop 时主动关闭）
         self._lock = threading.Lock()
         self._active = 0
@@ -230,10 +291,25 @@ class EgressProxy:
         self._sock.listen(MAX_CONNECTIONS)
         self._sock.settimeout(0.5)
         self._port = self._sock.getsockname()[1]   # 停掉之后 describe() 仍能报出用过的端口
-        t = threading.Thread(target=self._accept_loop, name="agent-bridge-egress", daemon=True)
-        t.start()
-        self._threads.append(t)
+        self._spawn(self._accept_loop)
         return self.port
+
+    def _spawn(self, target, *args):
+        """在锁里登记并启动线程：stop() 只会看到已经启动的线程；停止开始后不再起新线程。"""
+        with self._lock:
+            if self._stopping.is_set():
+                return False
+            t = threading.Thread(target=self._run_thread, args=(target, args), daemon=True)
+            t.start()
+            self._threads.add(t)
+            return True
+
+    def _run_thread(self, target, args):
+        try:
+            target(*args)
+        finally:
+            with self._lock:
+                self._threads.discard(threading.current_thread())
 
     @property
     def port(self):
@@ -263,16 +339,34 @@ class EgressProxy:
             except OSError:
                 pass
         deadline = time.monotonic() + STOP_GRACE
-        for t in list(self._threads):
-            t.join(timeout=max(0, deadline - time.monotonic()))
+        with self._lock:
+            threads = list(self._threads)
+        for t in threads:
+            if t is not threading.current_thread():
+                t.join(timeout=max(0, deadline - time.monotonic()))
 
     def _track(self, s):
+        """登记一个 socket（在它发起连接之前），stop() 会主动关闭它。停止已经开始就直接关掉。"""
         with self._lock:
-            self._conns.add(s)
-        if self._stopping.is_set():   # stop() 已经开始：别留下没人关的连接
+            stopping = self._stopping.is_set()
+            if not stopping:
+                self._conns.add(s)
+        if stopping:
             s.close()
             raise ConnectionError("代理正在停止")
         return s
+
+    def _untrack(self, s):
+        with self._lock:
+            self._conns.discard(s)
+        try:
+            s.close()
+        except OSError:
+            pass
+
+    def _check_stopping(self):
+        if self._stopping.is_set():
+            raise ConnectionError("代理正在停止")
 
     def describe(self):
         return {"allow": sorted(self.allow), "port": self._port,
@@ -287,7 +381,8 @@ class EgressProxy:
             if self.log_path:
                 try:
                     with open(self.log_path, "a", encoding="utf-8") as fh:
-                        fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {decision} {target} {reason}".rstrip() + "\n")
+                        fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {decision} {_clean(target)} {_clean(reason)}"
+                                 .rstrip() + "\n")
                 except OSError:
                     pass
 
@@ -300,15 +395,15 @@ class EgressProxy:
             except OSError:
                 return
             with self._lock:
-                if self._active >= MAX_CONNECTIONS:
+                if self._active >= MAX_CONNECTIONS or self._stopping.is_set():
                     client.close()
                     continue
                 self._active += 1
                 self._conns.add(client)
-            t = threading.Thread(target=self._serve, args=(client,), daemon=True)
-            with self._lock:
-                self._threads.append(t)
-            t.start()
+            if not self._spawn(self._serve, client):
+                with self._lock:
+                    self._active -= 1
+                self._untrack(client)
 
     def _serve(self, client):
         upstream = None
@@ -326,7 +421,7 @@ class EgressProxy:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
             try:
-                upstream = self._track(self._open_upstream(host))
+                upstream = self._open_upstream(host)
             except PermissionError as exc:
                 self._log("deny", target, str(exc))
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -387,39 +482,65 @@ class EgressProxy:
                 raise ConnectionError("连接提前关闭")
             data += chunk
 
+    def _dial(self, family, sockaddr, deadline):
+        """登记后再连：stop() 能关掉正在建立中的连接。"""
+        self._check_stopping()
+        s = self._track(socket.socket(family, socket.SOCK_STREAM))
+        try:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("连上游超时")
+            s.settimeout(left)
+            s.connect(sockaddr)
+            self._check_stopping()
+            return s
+        except BaseException:
+            self._untrack(s)
+            raise
+
     def _open_upstream(self, host):
+        """连上游（已登记，stop() 能关）。整个过程（解析、连接、上游 CONNECT）共用 CONNECT_TIMEOUT 总期限。"""
+        deadline = time.monotonic() + CONNECT_TIMEOUT
         if self.connect:
-            return self.connect(host, 443)
+            return self._track(self.connect(host, 443))
         up = self.upstreams.get(host)
         if up is None:
             last = None
             for family, sockaddr in _public_addresses(host, 443, self.resolve):
-                s = socket.socket(family, socket.SOCK_STREAM)
-                s.settimeout(CONNECT_TIMEOUT)
                 try:
-                    s.connect(sockaddr)
-                    s.settimeout(None)
-                    return s
+                    return self._dial(family, sockaddr, deadline)
+                except ConnectionError:
+                    raise
                 except OSError as exc:
                     last = exc
-                    s.close()
             raise last or OSError("连不上")
-        s = socket.create_connection((up.host, up.port), timeout=CONNECT_TIMEOUT)
+        last, s = None, None
+        for family, _t, _p, _c, sockaddr in socket.getaddrinfo(up.host, up.port, type=socket.SOCK_STREAM):
+            try:
+                s = self._dial(family, sockaddr, deadline)
+                break
+            except ConnectionError:
+                raise
+            except OSError as exc:
+                last = exc
+        if s is None:
+            raise last or OSError("连不上上游代理")
         try:
+            self._check_stopping()
             req = f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n"
             if up.auth:
                 req += "Proxy-Authorization: Basic " + base64.b64encode(up.auth.encode()).decode() + "\r\n"
             s.sendall((req + "\r\n").encode("latin-1"))
-            head, rest = _read_head(s, time.monotonic() + CONNECT_TIMEOUT)
+            head, rest = _read_head(s, deadline)
+            self._check_stopping()
             status = head.split("\r\n", 1)[0]
             if not STATUS_200_RE.match(status):
                 raise ConnectionError(f"上游代理没有建立隧道：{status[:40]!r}")
             if rest:
                 raise ConnectionError("上游代理在建立隧道时多发了数据")
-            s.settimeout(None)
             return s
         except BaseException:
-            s.close()
+            self._untrack(s)
             raise
 
     def _relay(self, a, b):

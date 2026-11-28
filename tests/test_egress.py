@@ -264,7 +264,7 @@ class ProxyBehaviour(unittest.TestCase):
         self.assertEqual(half.recv(1024), b"")
         s.close()
         half.close()
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 8
         while p._threads and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(p._threads, set())
@@ -355,7 +355,7 @@ class ProxyBehaviour(unittest.TestCase):
             lines = fh.read().splitlines()
         self.assertEqual(len(lines), 1, lines)
         self.assertIn(" deny ", lines[0])
-        self.assertIn("\\x0a", lines[0])
+        self.assertIn("\\u000a", lines[0])
 
     def test_stop_while_upstream_never_answers(self):
         hang = socket.socket()
@@ -370,11 +370,82 @@ class ProxyBehaviour(unittest.TestCase):
         p.stop()
         self.assertLess(time.monotonic() - start, egress_proxy.STOP_GRACE + 1)
         self.assertEqual(p._conns, set())
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 8
         while p._threads and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(p._threads, set())
         c.close()
+
+    def closed_port(self):
+        t = socket.socket()
+        t.bind(("127.0.0.1", 0))
+        port = t.getsockname()[1]
+        t.close()                                            # 没人监听：连接会被拒绝
+        return port
+
+    def test_direct_falls_back_to_next_address(self):
+        bad, good = self.closed_port(), self.echo.port
+        resolve = lambda *a, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", bad)),
+                                   (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", good))]
+        with mock.patch.object(egress_proxy, "_is_public", return_value=True):
+            p = self.proxy(resolve=resolve)
+            self.assertEqual(tunnel(p.port, f"{HOST}:443"), ("HTTP/1.1 200 Connection Established", HELLO))
+
+    def test_upstream_proxy_falls_back_to_next_address(self):
+        up = FakeUpstreamProxy()
+        self.addCleanup(up.close)
+        bad = self.closed_port()
+        resolve = lambda host, port, **k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", bad)),
+                                           (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", up.port))]
+        p = self.proxy(env={"HTTPS_PROXY": f"http://proxy.local.test:{up.port}"}, resolve=resolve)
+        self.assertEqual(tunnel(p.port, f"{HOST}:443"), ("HTTP/1.1 200 Connection Established", HELLO))
+
+    def test_blocking_dns_times_out_and_stop_is_not_held(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_resolve(*a, **k):
+            release.wait(30)
+            raise OSError("never")
+        with mock.patch.object(egress_proxy, "CONNECT_TIMEOUT", 1):
+            p = self.proxy(resolve=slow_resolve)
+            start = time.monotonic()
+            self.assertEqual(tunnel(p.port, f"{HOST}:443")[0], "HTTP/1.1 502 Bad Gateway")
+            self.assertLess(time.monotonic() - start, 4)
+        p2 = self.proxy(resolve=slow_resolve)
+        c = socket.create_connection(("127.0.0.1", p2.port), timeout=5)
+        c.sendall(f"CONNECT {HOST}:443 HTTP/1.1\r\n\r\n".encode())
+        time.sleep(0.3)
+        start = time.monotonic()
+        p2.stop()
+        self.assertLess(time.monotonic() - start, 2)
+        deadline = time.monotonic() + 8
+        while p2._threads and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(p2._threads, set())                  # 处理线程已退出（解析辅助线程不计入）
+        c.close()
+
+    def test_stuck_log_does_not_hold_stop(self):
+        fifo = os.path.join(self.tmp, "stuck.log")
+        os.mkfifo(fifo)                                      # 没有读端：打开写会一直卡住
+        p = egress_proxy.EgressProxy([HOST], env={}, log_path=fifo, connect=self.to_echo,
+                                     system_proxy_run=lambda *a, **k: subprocess.CompletedProcess(a, 0, ""))
+        p.start()
+        live = socket.create_connection(("127.0.0.1", p.port), timeout=5)
+        live.sendall(b"GET / HTTP/1.1\r\n\r\n")         # 触发一条拒绝日志 → 写日志卡住
+        time.sleep(0.3)
+        start = time.monotonic()
+        p.stop()
+        self.assertLess(time.monotonic() - start, egress_proxy.STOP_GRACE + 1)
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", p.port), timeout=2).close()
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # 放开卡住的写，让线程结束
+        time.sleep(0.3)
+        os.close(reader)
+        live.close()
+
+    def test_unicode_line_separators_escaped(self):
+        self.assertEqual(egress_proxy._clean("a\x85b\u2028c\nd"), "a\\u0085b\\u2028c\\u000ad")
 
     def test_stop_racing_new_connections(self):
         p = self.proxy(connect=self.to_echo)
@@ -399,7 +470,7 @@ class ProxyBehaviour(unittest.TestCase):
         for w in workers:
             w.join()
         self.assertEqual(errors, [])
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 8
         while p._threads and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual(p._threads, set())

@@ -50,6 +50,10 @@ class ProxyConfigError(Exception):
     """用户的上游代理配置写错了（不含凭据）。"""
 
 
+class _Stopping(Exception):
+    """代理正在停止：中止当前连接（和普通连接失败分开，不会被当成“换下一个地址再试”）。"""
+
+
 @dataclass(frozen=True)
 class Upstream:
     host: str
@@ -121,8 +125,7 @@ def resolve_upstream(host, env=None, run=subprocess.run):
     return up, [warn] if warn else []
 
 
-def _public_addresses(host, port, resolve=socket.getaddrinfo):
-    infos = resolve(host, port, type=socket.SOCK_STREAM)
+def _public_addresses(infos, host):
     addrs = []
     for family, _t, _p, _c, sockaddr in infos:
         if not _is_public(ipaddress.ip_address(sockaddr[0].split("%")[0])):
@@ -253,8 +256,8 @@ def client_hello_sni(data):
 
 
 def _clean(text):
-    """写日志前转义控制字符（换行等），一条决定只占一行，客户端伪造不了别的记录。"""
-    return re.sub(r"[\x00-\x1f\x7f]", lambda m: "\\x%02x" % ord(m.group()), str(text))
+    """写日志前转义控制字符和 Unicode 行分隔符（C0、DEL、C1 如 U+0085、U+2028/2029），一条决定只占一行。"""
+    return re.sub("[\x00-\x1f\x7f-\x9f\u2028\u2029]", lambda m: "\\u%04x" % ord(m.group()), str(text))
 
 
 class EgressProxy:
@@ -274,7 +277,8 @@ class EgressProxy:
         self._port = None
         self._threads = set()      # 已启动、还没结束的线程（stop 时等待）
         self._conns = set()        # 正在用的 socket（stop 时主动关闭）
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()       # 只管连接 / 线程登记，里面不做 I/O
+        self._log_lock = threading.Lock()   # 只管日志文件
         self._active = 0
         self._stopping = threading.Event()
         self.upstreams = {}
@@ -320,7 +324,9 @@ class EgressProxy:
         return f"http://127.0.0.1:{self.port}"
 
     def stop(self):
-        """停止接受新连接，主动关闭所有现有连接，在 STOP_GRACE 秒内回收线程。可以重复调用。"""
+        """停止接受新连接，主动关闭所有现有连接，在 STOP_GRACE 秒内回收线程。可以重复调用。
+        期限从进入 stop() 起算；日志写入卡住不会挡住关闭连接（日志不在生命周期锁里）。"""
+        deadline = time.monotonic() + STOP_GRACE
         self._stopping.set()
         if self._sock is not None:
             try:
@@ -329,6 +335,7 @@ class EgressProxy:
                 pass
         with self._lock:
             conns = list(self._conns)
+            self._conns.clear()   # 下面逐个关掉；处理线程之后的 discard 是空操作
         for s in conns:
             try:
                 s.shutdown(socket.SHUT_RDWR)
@@ -338,7 +345,6 @@ class EgressProxy:
                 s.close()
             except OSError:
                 pass
-        deadline = time.monotonic() + STOP_GRACE
         with self._lock:
             threads = list(self._threads)
         for t in threads:
@@ -353,7 +359,7 @@ class EgressProxy:
                 self._conns.add(s)
         if stopping:
             s.close()
-            raise ConnectionError("代理正在停止")
+            raise _Stopping()
         return s
 
     def _untrack(self, s):
@@ -366,7 +372,30 @@ class EgressProxy:
 
     def _check_stopping(self):
         if self._stopping.is_set():
-            raise ConnectionError("代理正在停止")
+            raise _Stopping()
+
+    def _resolve(self, host, port, deadline):
+        """限时、可取消的解析：在辅助线程里解析，本线程每 0.2 秒看一次停止信号和期限。
+        解析本身取消不了：超时或停止后辅助线程（守护线程、不计入 _threads）等系统调用返回后自行结束。"""
+        box = {}
+        done = threading.Event()
+
+        def work():
+            try:
+                box["infos"] = self.resolve(host, port, type=socket.SOCK_STREAM)
+            except Exception as exc:   # noqa: BLE001  交回调用线程处理
+                box["error"] = exc
+            finally:
+                done.set()
+        threading.Thread(target=work, daemon=True).start()
+        while not done.wait(0.2):
+            self._check_stopping()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"解析 {host} 超时")
+        self._check_stopping()
+        if "error" in box:
+            raise box["error"] if isinstance(box["error"], OSError) else OSError(str(box["error"]))
+        return box["infos"]
 
     def describe(self):
         return {"allow": sorted(self.allow), "port": self._port,
@@ -378,7 +407,8 @@ class EgressProxy:
     def _log(self, decision, target, reason=""):
         with self._lock:
             self.stats["allowed" if decision == "allow" else "denied"] += 1
-            if self.log_path:
+        if self.log_path:
+            with self._log_lock:
                 try:
                     with open(self.log_path, "a", encoding="utf-8") as fh:
                         fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {decision} {_clean(target)} {_clean(reason)}"
@@ -422,6 +452,8 @@ class EgressProxy:
                 return
             try:
                 upstream = self._open_upstream(host)
+            except _Stopping:
+                return
             except PermissionError as exc:
                 self._log("deny", target, str(exc))
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -506,21 +538,18 @@ class EgressProxy:
         up = self.upstreams.get(host)
         if up is None:
             last = None
-            for family, sockaddr in _public_addresses(host, 443, self.resolve):
+            # 逐个尝试已检查过的地址（首个被拒或不通就换下一个）；停止信号（_Stopping）直接中止
+            for family, sockaddr in _public_addresses(self._resolve(host, 443, deadline), host):
                 try:
                     return self._dial(family, sockaddr, deadline)
-                except ConnectionError:
-                    raise
                 except OSError as exc:
                     last = exc
             raise last or OSError("连不上")
         last, s = None, None
-        for family, _t, _p, _c, sockaddr in socket.getaddrinfo(up.host, up.port, type=socket.SOCK_STREAM):
+        for family, _t, _p, _c, sockaddr in self._resolve(up.host, up.port, deadline):
             try:
                 s = self._dial(family, sockaddr, deadline)
                 break
-            except ConnectionError:
-                raise
             except OSError as exc:
                 last = exc
         if s is None:

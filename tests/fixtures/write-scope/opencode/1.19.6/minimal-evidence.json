@@ -1,0 +1,213 @@
+{
+  "tool": "opencode 1.19.6 (Bun 1.4.4)",
+  "date": "2026-11-28",
+  "platform": "macOS 27.2.1 arm64",
+  "login": "DeepSeek API key（用户本人在专用状态根里 opencode auth login）",
+  "state_root": "<data_dir>/agent-state/opencode/（0700）",
+  "env": {
+    "XDG_DATA_HOME": "<state-root>/data",
+    "XDG_CONFIG_HOME": "<state-root>/config",
+    "XDG_CACHE_HOME": "<state-root>/cache",
+    "XDG_STATE_HOME": "<state-root>/state",
+    "OPENCODE_DB": "<state-root>/db/opencode.db",
+    "OPENCODE_DISABLE_MODELS_FETCH": "1",
+    "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    "OPENCODE_DISABLE_LSP_DOWNLOAD": "1",
+    "OPENCODE_PURE": "1",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+    "OPENCODE_DISABLE_EXTERNAL_SKILLS": "1",
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+    "OPENCODE_CONFIG_CONTENT": "含 snapshot:false",
+    "HTTPS_PROXY 等": "本轮出站代理"
+  },
+  "minimal": {
+    "writable_leaves": [
+      "<state-root>/db",
+      "<state-root>/data/opencode/log",
+      "<state-root>/state/opencode",
+      "<state-root>/cache/opencode"
+    ],
+    "read_only": [
+      "<state-root>/data/opencode/auth.json（凭据）",
+      "<state-root>/config",
+      "<state-root>/data 的其余部分"
+    ],
+    "sysctls_extra": [
+      "hw.pagesize_compat",
+      "hw.optional.arm.FEAT_AES",
+      "hw.optional.arm.AdvSIMD",
+      "hw.optional.arm.FEAT_LSE",
+      "hw.optional.armv8_crc32",
+      "hw.optional.floatingpoint",
+      "kern.osproductversion"
+    ],
+    "mach_services": [],
+    "egress_hosts": [
+      "api.deepseek.com"
+    ]
+  },
+  "trials": {
+    "broad(整个状态根可写，只有基础 sysctl)": "Bun 启动即崩溃（panic: Trap instruction），拒绝日志里是上面 7 个 sysctl",
+    "broad2(整个状态根可写 + 7 个 sysctl)": {
+      "round1": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ]
+      },
+      "round2": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ],
+        "same_session": true
+      },
+      "egress_allowed": 3,
+      "egress_other": [],
+      "write_denials": []
+    },
+    "narrow1(db/state/cache，data 只读)": {
+      "round1": {
+        "exit": 1,
+        "reply": []
+      },
+      "round2": null,
+      "egress_allowed": 0,
+      "egress_other": [],
+      "write_denials": [
+        "file-write-data <state-root>/data/opencode/log/opencode.log"
+      ]
+    },
+    "narrow2(+ data/opencode/log)": {
+      "round1": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ]
+      },
+      "round2": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ],
+        "same_session": true
+      },
+      "egress_allowed": 3,
+      "egress_other": [],
+      "write_denials": []
+    },
+    "minimal(db + log，叶子已存在)": {
+      "round1": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ]
+      },
+      "round2": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ],
+        "same_session": true
+      },
+      "egress_allowed": 3,
+      "egress_other": [],
+      "write_denials": []
+    },
+    "cold(state/cache/db 清空)": {
+      "round1": {
+        "exit": 1,
+        "reply": []
+      },
+      "round2": null,
+      "egress_allowed": 0,
+      "egress_other": [],
+      "write_denials": [
+        "file-write-create <state-root>/cache/opencode",
+        "file-write-create <state-root>/state/opencode"
+      ]
+    },
+    "cold2(预建空的 state/opencode、cache/opencode)": {
+      "round1": {
+        "exit": 1,
+        "reply": []
+      },
+      "round2": null,
+      "egress_allowed": 0,
+      "egress_other": [],
+      "write_denials": [
+        "file-write-create <state-root>/cache/opencode/bin"
+      ]
+    },
+    "leaves(四个叶子，冷启动)": {
+      "round1": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ]
+      },
+      "round2": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ],
+        "same_session": true
+      },
+      "egress_allowed": 3,
+      "egress_other": [],
+      "write_denials": []
+    },
+    "edit(非 git 项目，用编辑工具改文件)": {
+      "round1": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ]
+      },
+      "round2": null,
+      "egress_allowed": 2,
+      "egress_other": [],
+      "write_denials": [],
+      "files": {
+        "hello.py": "print('hi')\nprint(\"bye\")\n",
+        "notes.txt": "done"
+      }
+    },
+    "edit-git(git 项目)": {
+      "round1": {
+        "exit": 1,
+        "reply": []
+      },
+      "round2": null,
+      "egress_allowed": 0,
+      "egress_other": [
+        "2026-11-28T05:12:10 deny api.deepseek.com:443 TLS SNI None does not match"
+      ],
+      "write_denials": [
+        "file-write-create <state-root>/data/opencode/snapshot"
+      ]
+    },
+    "edit-git-nosnap(git 项目 + snapshot:false)": {
+      "round1": {
+        "exit": 0,
+        "reply": [
+          "ok"
+        ]
+      },
+      "round2": null,
+      "egress_allowed": 2,
+      "egress_other": [],
+      "write_denials": [],
+      "files": {
+        "hello.py": "print('hi')\nprint(\"bye\")\n",
+        "notes.txt": "done\n"
+      }
+    }
+  },
+  "notes": [
+    "所有 mach-lookup（诊断、目录服务、钥匙串、通知中心等）都被拒但不影响功能：Bun 自带证书库，TLS 不需要系统服务",
+    "其余被拒的 sysctl（hw.perflevel*、kern.bootargs、security.mac.lockdown_mode_state 等）不影响功能，不放行",
+    "首轮和续接是两个独立进程（跨进程续接），续接会话 ID 一致",
+    "git 项目里 opencode 默认会写 data/opencode/snapshot；用 snapshot:false 关掉，不放开这个目录"
+  ]
+}

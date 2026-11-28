@@ -145,6 +145,24 @@ def _safe_dirs(base, rel_parts):
     return path
 
 
+def _state_dirs_ok(base, rel_parts):
+    """_safe_dirs 的只读版本（doctor 用）：已存在的各级必须是本用户拥有的真实目录（不是链接），不建任何东西。
+    返回问题说明，没问题返回 None。"""
+    import stat as _stat
+    path = base
+    for part in rel_parts:
+        path = os.path.join(path, part)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            return f"读不到专用状态目录 {path}（{exc.strerror}）"
+        if not _stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return f"专用状态目录的这一级不是本用户的真实目录（可能是链接）：{path}"
+    return None
+
+
 def _check_bridge_config(bridge_config):
     """桥接层的配置目录只能是：opencode/ 下内容固定的几个文件（BRIDGE_CONFIG_FILES，没有就写上）。别的东西一律
     拒绝：执行方写不了这里，出现别的内容说明被人动过，桥接层不认未验收的配置（插件、MCP 等）。"""
@@ -377,8 +395,10 @@ class OpenCodeAdapter(Adapter):
         import platform
         from .. import seatbelt
         root = state_root(data_dir)
-        out = {"state_root": root, "logged_in": _auth_ok(os.path.join(root, "data", "opencode", "auth.json"))}
-        blockers = []
+        bad = _state_dirs_ok(os.path.realpath(data_dir), ["agent-state", "opencode", "data", "opencode"])
+        out = {"state_root": root,
+               "logged_in": bad is None and _auth_ok(os.path.join(root, "data", "opencode", "auth.json"))}
+        blockers = [bad] if bad else []
         if not seatbelt.supported() or not os.path.exists(seatbelt.sandbox_exec_path()):
             blockers.append("这个平台没有 Seatbelt（写入任务只支持 macOS）")
         version = getattr(self.probe, "version", None)

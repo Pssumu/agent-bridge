@@ -641,6 +641,18 @@ class DeepSeekViaOpenCode(Bridge):
         self.assertNotIn("implement", w["available_tasks"])
         self.assertTrue(any("Seatbelt" in b for b in w["write_state"]["blockers"]), w)
 
+    def test_doctor_does_not_follow_linked_state_dir(self):
+        """agent-state 被换成指向已登录目录的链接：派发会拒绝，doctor 也要报 blocked，不能说已登录。"""
+        state = os.path.join(self.data, "agent-state")
+        moved = os.path.join(self.tmp, "elsewhere-state")
+        os.rename(state, moved)
+        os.symlink(moved, state)
+        rc, ev = self.run_cli("doctor")
+        w = ev[-1]["workers"]["deepseek"]
+        self.assertEqual(w["implement"], "blocked")
+        self.assertFalse(w["write_state"]["logged_in"])
+        self.assertTrue(any("链接" in b for b in w["write_state"]["blockers"]), w)
+
     def test_login_command_quotes_paths_and_uses_configured_binary(self):
         import shlex
         from agent_bridge.adapters import opencode

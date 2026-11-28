@@ -195,3 +195,12 @@ accepted 回执和 meta 记录本轮实际放行的 `write_scope`；`doctor` 显
 - `doctor`：`implement` 分 `unavailable` / `blocked` / `needs_project_check`，`write_state.blockers` 列出现在就能确定的阻塞（没有 Seatbelt、版本 / 架构没验收、托管配置、没登录）；只有 `needs_project_check` 才进 `available_tasks`。
 - 文档：README 写清哪些拒绝在建 run 之前、哪些会留下 `not_dispatched`；升级 / 回退前用 `list --limit` 查全部 run 和 `unreadable`；回退后 0.5.0 写入 run 只能读。目录在 git 元数据里报 `write_guard_unavailable`，嵌套沙箱报 `sandbox_unavailable`。直连和经用户代理的地址保证分开写；`metadata_only` 包括 `objects/` 和超过 8 MiB 的文件。Codex 主窗口测试留言改为先看 git 元数据警告再运行 git。
 - 回归：新增真实 Seatbelt 回合的记录逐层比对固定样例的字段和类型。
+
+## 收尾复审第 2 轮（Codex）后的修改
+
+5 条全部核实（前 3 条的新测试在旧代码上失败）并修复：
+
+- `_canon_path` 把已存在的末级目录项换成磁盘上的真实拼写（按 lstat 身份在目录项里找），大小写别名引用的配置文件和普通文件共用 inode 时硬链接扫描能发现。
+- git 会用到的路径（hooks、配置、include 目标、gitdir、沿途链接）落在其他可写根（状态叶子、本轮 tmp）里或包含它们 → 拒绝派发。
+- `doctor` 用只读结构检查（`_state_dirs_ok`，和派发时 `_safe_dirs` 同样的规则）确认状态目录各级是本用户的真实目录，链接 → `blocked`、不报已登录。
+- 回归测试补上稳定列表的内容断言；README / errors.md 错误码表述修正。

@@ -602,6 +602,38 @@ class SeatbeltBoundary(unittest.TestCase):
         _rx, subpaths, _shown, _audit = write_guard.git_protections(self.project)
         self.assertIn(self.i("lnk"), subpaths)
 
+    def test_case_alias_of_include_file_still_catches_shared_inode(self):
+        """git 用不同大小写引用项目里的配置文件，它又和普通可写文件共用 inode：派发要被拒绝。"""
+        self.fixture()
+        self.git("init", "-q", self.project)
+        with open(self.i("shared.gitconfig"), "w") as fh:
+            fh.write("[core]\n")
+        if not os.path.exists(self.i("SHARED.gitconfig")):
+            self.skipTest("区分大小写的文件系统")
+        self.git("config", "include.path", self.i("SHARED.gitconfig"))
+        os.link(self.i("shared.gitconfig"), self.i("innocent.txt"))
+        with self.assertRaises(BridgeError) as cm:
+            self.guard()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+        self.assertIn(self.i("innocent.txt"), cm.exception.details.get("hardlinks", []))
+
+    def test_git_paths_into_other_writable_roots_refuse(self):
+        """hooks 目录或 include 目标落在执行方的状态叶子里：没法只保护它，派发前拒绝。"""
+        self.fixture()
+        self.git("init", "-q", self.project)
+        state = os.path.join(self.real, "state-leaf")
+        os.makedirs(os.path.join(state, "hooks"))
+        scope = {"project": self.project, "state": [state], "tmp": self.tmp}
+        for key, value in (("core.hooksPath", os.path.join(state, "hooks")),
+                           ("include.path", os.path.join(state, "later.gitconfig"))):
+            with self.subTest(key=key):
+                self.git("config", key, value)
+                with self.assertRaises(BridgeError) as cm:
+                    write_guard.SeatbeltGuard().prepare(scope, self.real)
+                self.assertEqual(cm.exception.code, "write_guard_unavailable")
+                self.git("config", "--unset", key)
+        write_guard.SeatbeltGuard().prepare(scope, self.real).close()
+
     def test_unreadable_entry_makes_cross_root_hardlink_scan_incomplete(self):
         self.fixture()
         target = self.i("file")
@@ -1095,6 +1127,12 @@ class GuardInDispatch(unittest.TestCase):
                 for n, (w, g) in enumerate(zip(want, got)):
                     check(w, g, f"{where}[{n}]")
         check(frozen, live, "meta")
+        guard = live["rounds"][0]["write_guard"]
+        self.assertEqual(guard["egress"]["allow"], ["api.deepseek.com"])
+        self.assertEqual(len(guard["roots"]), 4, guard["roots"])     # 项目 + 两个状态叶子 + 本轮 tmp
+        self.assertEqual(len(live["rounds"][0]["write_scope"]["state"]), 2)
+        self.assertTrue(guard["protected"])
+        self.assertGreater(live["rounds"][0]["git_metadata"]["metadata_only"], 0)
 
     @unittest.skipUnless(USABLE, WHY)
     def test_storage_error_after_launch_still_records_git_audit(self):

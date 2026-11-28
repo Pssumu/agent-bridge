@@ -107,7 +107,37 @@ def _canon_path(path):
             break
         tail.append(os.path.basename(head))
         head = parent
-    return os.path.join(write_scope.canonical(head), *reversed(tail))
+    cur = write_scope.canonical(head)
+    for part in reversed(tail):
+        cur = os.path.join(cur, _entry_name(cur, part))
+    return cur
+
+
+def _entry_name(parent, name):
+    """parent 里 name 这一项在磁盘上的真实拼写（大小写不敏感的磁盘上 git 可能用别的大小写引用它）：
+    按 lstat 身份在目录项里找；不存在或找不到就原样返回。"""
+    try:
+        st = os.lstat(os.path.join(parent, name))
+    except OSError:
+        return name
+    if name in _listdir(parent):
+        return name
+    for entry in _listdir(parent):
+        if entry.lower() == name.lower():
+            try:
+                other = os.lstat(os.path.join(parent, entry))
+            except OSError:
+                continue
+            if (other.st_dev, other.st_ino) == (st.st_dev, st.st_ino):
+                return entry
+    return name
+
+
+def _listdir(path):
+    try:
+        return os.listdir(path)
+    except OSError:
+        return []
 
 
 def _git_env():
@@ -302,7 +332,7 @@ def discover_git(project, limit=None, strict=True):
     return entries, metadirs, repos, not errors, raws
 
 
-def git_protections(project, limit=None):
+def git_protections(project, limit=None, other_roots=()):
     """项目里不能让执行方写的 git 位置（用户决定，2026-11-28）：git 会在用户下次执行 git 命令时、在沙箱外自动运行
     其中的程序（hooks、config 里的 core.fsmonitor / core.hooksPath / 别名 / filter 等），还能改远程地址和历史。
     - 项目里所有层级、名字不分大小写的 .git（目录、文件或链接；含新建）；
@@ -311,7 +341,8 @@ def git_protections(project, limit=None):
       它读到的所有配置文件（含 include / includeIf 读进来的）——落在项目里的都保护；
     - 决定这些路径解析结果、落在项目里的中间软链接本身（换掉链接就能把 git 指到别处）。
     无法安全保护时拒绝派发（write_guard_unavailable）：项目本身在 git 元数据里（.git 里的某个目录、裸仓库、
-    gitdir）、`.git` 文件解析不了、已发现仓库的查询失败、要保护的目录是项目根或包含项目、扫描不完整。
+    gitdir）、`.git` 文件解析不了、已发现仓库的查询失败、要保护的目录是项目根或包含项目、扫描不完整、
+    git 会用到的路径落在其他可写根（other_roots：执行方状态叶子、本轮 tmp）里。
     返回 (正则列表, 目录列表, 给人看的说明, 事后检查要比对的路径)。"""
     parts = project.split(os.sep)
     if any(part.lower() == ".git" for part in parts) or _looks_bare(project) or \
@@ -324,6 +355,7 @@ def git_protections(project, limit=None):
     if not complete:
         raise _unavailable("可写目录太大或有读不了的子目录，确认不了 git 元数据都受保护，不派发")
     subpaths, shown, audit = [], [".git（所有层级，不分大小写）"], list(entries)
+    others = [_canon_path(r) for r in other_roots if r != project]
 
     def covered(path):
         return any(_inside(path, a) for a in entries + subpaths)
@@ -341,11 +373,16 @@ def git_protections(project, limit=None):
     def protect_resolved(raw, why):
         """按文件系统规则解析 raw（未解析的绝对路径）：沿途落在项目里的软链接本身、以及落在项目里的解析结果都保护。"""
         resolved, links = walk_links(raw)
+        links = [_canon_path(link) for link in links]
+        resolved = _canon_path(resolved)
+        for path in links + [resolved]:
+            for root in others:
+                if _inside(path, root) or _inside(root, path):
+                    raise _unavailable(f"仓库的{why}指向执行方的其他可写目录（状态目录或本轮临时目录），"
+                                       "没法在不挡住执行方的情况下保护它，不派发", path=path, root=root)
         for link in links:
-            link = _canon_path(link)
             if _inside(link, project) and link != project:
                 protect(link, "路径上的软链接")
-        resolved = _canon_path(resolved)
         if _inside(resolved, project):
             protect(resolved, why)
 
@@ -500,7 +537,8 @@ class SeatbeltGuard:
                 except egress_proxy.ProxyConfigError as exc:
                     raise BridgeError("proxy_config_invalid", str(exc)) from None
                 proxy.start()
-            deny_regexes, deny_subpaths, protected, audit = git_protections(scope["project"])
+            others = [r for r in roots if r != scope["project"]]
+            deny_regexes, deny_subpaths, protected, audit = git_protections(scope["project"], other_roots=others)
             linked, scanned = protected_hardlinks(roots, scope["project"], deny_subpaths)
             if linked or not scanned:
                 raise _unavailable("可写目录里有文件和受保护的 git 元数据共用 inode（硬链接），经可写路径就能改到 git "
@@ -511,7 +549,7 @@ class SeatbeltGuard:
                                              deny_regexes=deny_regexes, deny_subpaths=deny_subpaths)
             seatbelt.preflight(profile, roots, probe_dir, proxy_port=proxy.port if proxy else None)
             same_roots()
-            if git_protections(scope["project"])[:2] != (deny_regexes, deny_subpaths):   # 生成策略期间 git 布局变了
+            if git_protections(scope["project"], other_roots=others)[:2] != (deny_regexes, deny_subpaths):   # 生成策略期间 git 布局变了
                 raise _unavailable("生成写入保护策略期间项目里的 git 布局变了，不派发", project=scope["project"])
             baseline = git_fingerprint(audit)
         except BaseException:

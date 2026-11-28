@@ -47,7 +47,7 @@ final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop
 | `data_dir_unwritable` | 数据目录写不进去（`path`、`operation` 指出位置）。常见原因：主窗口命令跑在沙箱里（Codex workspace-write、dsh 默认沙箱），或目录权限不对。告诉用户放行或换目录 |
 | `data_io_failed` / `data_corrupt` | 读写数据目录的其他错误；`data_corrupt` 是 `sessions.json`、`meta.json` 或配置文件不是合法 JSON 或结构不对（看 `path`）。不要自己删文件，告诉用户 |
 | `config_unwritable` | setup 时配置文件写不进去 |
-| `sandbox_unavailable` | 派发前预检确认当前命令在系统沙箱里（嵌套 `sandbox-exec` 以 71 退出），Codex 执行方的只读沙箱或 deepseek-oc 写入任务的 Seatbelt 套不上去（写入任务一定拦下，不派发）。让主窗口用不受沙箱限制的方式运行（如批准提升权限），或换 Claude 执行方。预检因别的原因失败时不拦，只在 accepted 的 `warnings` 里写 `sandbox_unverified` |
+| `sandbox_unavailable` | 派发前预检确认当前命令在系统沙箱里（嵌套 `sandbox-exec` 以 71 退出），Codex 执行方的只读沙箱或 deepseek-oc 写入任务的 Seatbelt 套不上去（写入任务一定拦下，不派发）。让主窗口用不受沙箱限制的方式运行（如批准提升权限），或换 Claude 执行方。Codex 只读审核的预检因别的原因失败时不拦，只在 accepted 的 `warnings` 里写 `sandbox_unverified`；deepseek-oc 写入任务的预检任何失败都拒绝派发（`write_guard_unavailable`） |
 | `self_dispatch` | 执行方就是主窗口自己（如 Codex 派 codex）。按实际启动的 agent 程序判断，不按模型：在 OpenCode 里选别家的模型不算自己。用 `--worker` 换一个，或在 setup 里设 `default_worker_by_host` |
 | `worker_changed` | 这个 run 记录的执行方实现（`run_adapter` / `run_agent`）和当前配置（`current_adapter` / `current_agent`）不一致，原执行方会话续接不了。告诉用户，问是否新开（`send --new`） |
 | `run_not_found` / `bad_run_id` | 用 `list` 或 `find` 找正确的 run_id |

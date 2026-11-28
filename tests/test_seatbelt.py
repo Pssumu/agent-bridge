@@ -230,6 +230,36 @@ class SeatbeltBoundary(unittest.TestCase):
             plan.recheck()
         self.assertEqual(cm.exception.code, "write_guard_unavailable")
 
+    def test_link_count_changing_during_scan_is_unverified(self):
+        self.fixture()
+        os.link(self.i("file"), self.i("same"))           # 两个链接都在内（nlink=2）
+        real_lstat = os.lstat
+        calls = {"n": 0}
+
+        def lstat(path, *a, **kw):
+            st = real_lstat(path, *a, **kw)
+            if os.path.basename(path) in ("file", "same") and os.path.dirname(path) == self.project:
+                calls["n"] += 1
+                if calls["n"] == 2:                       # 第二个目录项报告 3：中途多了一个链接
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, 3) + tuple(st)[4:])
+            return st
+        with mock.patch.object(seatbelt.os, "lstat", side_effect=lstat):
+            self.assertEqual(seatbelt.external_hardlinks([self.project]), ([], False))
+
+    def test_root_swapped_during_recheck_scan_is_caught(self):
+        self.fixture()
+        plan = self.guard()
+        tmp = self.tmp
+
+        def swap_during_scan(roots, *a, **kw):
+            os.rename(tmp, tmp + "-old")
+            os.mkdir(tmp, 0o700)
+            return [], True
+        with mock.patch.object(seatbelt, "external_hardlinks", side_effect=swap_during_scan):
+            with self.assertRaises(BridgeError) as cm:
+                plan.recheck()
+        self.assertEqual(cm.exception.code, "write_guard_unavailable")
+
     def test_registered_identity_must_match(self):
         st = os.stat(self.project)
         with self.assertRaises(BridgeError) as cm:
@@ -400,7 +430,7 @@ class Preflight(unittest.TestCase):
         self.addCleanup(os.chmod, self.rdir, 0o755)
         exc = self.refused(seatbelt.build_profile([*self.roots]))
         self.assertEqual(exc.code, "write_guard_unavailable")
-        self.assertIn("本来就写不了", exc.message)
+        self.assertTrue("本来就写不了" in exc.message or "建不了探针目录" in exc.message, exc.message)
 
     def test_exact_probe_name_collision_keeps_existing_objects(self):
         """随机名恰好和已有对象同名：换一个名字，已有的文件和链接都不动；一直冲突就拒绝。"""
@@ -419,6 +449,54 @@ class Preflight(unittest.TestCase):
             with self.assertRaises(BridgeError):
                 seatbelt.preflight(seatbelt.build_profile(self.roots), self.roots, self.rdir)
         self.assertTrue(os.path.exists(clash_file) and os.path.islink(clash_link))
+
+    def fake_run(self, stdout, returncode=0):
+        return subprocess.CompletedProcess([], returncode, stdout=stdout, stderr="")
+
+    def test_nonzero_exit_or_wrong_types_are_refused(self):
+        profile = seatbelt.build_profile(self.roots)
+        for rc, payload in ((17, {"inside": [0, 0], "outside": 1}),
+                            (0, {"inside": [False, False], "outside": True}),
+                            (0, {"inside": [0], "outside": 1}),
+                            (0, {"inside": "00", "outside": 1}),
+                            (0, {"inside": [0, 0], "outside": "1"})):
+            with self.subTest(rc=rc, payload=payload):
+                with mock.patch.object(seatbelt.subprocess, "run", return_value=self.fake_run(json.dumps(payload), rc)):
+                    exc = self.refused(profile)
+                self.assertEqual(exc.code, "write_guard_unavailable")
+
+    def test_probe_files_cleaned_after_timeout_and_replacements_left_alone(self):
+        profile = seatbelt.build_profile(self.roots)
+
+        def timeout_after_first(cmd, **kw):             # 第一个根里建好探针后超时（没有任何输出）
+            first = cmd[cmd.index("-c") + 3]
+            open(first, "w").close()
+            raise subprocess.TimeoutExpired(cmd, 1)
+        with mock.patch.object(seatbelt.subprocess, "run", side_effect=timeout_after_first):
+            self.refused(profile)                         # refused() 断言没有残留
+        keep = {}
+
+        def replace_dir(cmd, **kw):                       # 清理前探针目录被换成别人的目录
+            first_dir = os.path.dirname(cmd[cmd.index("-c") + 3])
+            os.rename(first_dir, first_dir + "-moved")
+            os.mkdir(first_dir)
+            with open(os.path.join(first_dir, "probe"), "w") as fh:
+                fh.write("theirs")
+            keep["dir"] = first_dir
+            return self.fake_run(json.dumps({"inside": [0, 0], "outside": 1}))
+        with mock.patch.object(seatbelt.subprocess, "run", side_effect=replace_dir):
+            seatbelt.preflight(profile, self.roots, self.rdir)   # 结果本身有效：通过
+        with open(os.path.join(keep["dir"], "probe")) as fh:
+            self.assertEqual(fh.read(), "theirs")         # 不是本次建的：不动
+
+    @unittest.skipUnless(sys.platform == "darwin", "大小写别名只在 macOS 上测")
+    def test_aliased_roots_share_one_probe(self):
+        alias = self.project.upper()
+        if not os.path.isdir(alias):
+            self.skipTest("文件系统大小写敏感")
+        self.assertIsNone(seatbelt.preflight(seatbelt.build_profile(self.roots), [self.project, alias, self.tmp],
+                                             self.rdir))
+        self.assertEqual(self.leftovers(), [])
 
     def test_outside_failure_must_be_eperm_by_errno(self):
         """范围外写入失败但 errno 不是 EPERM（这里伪造成 ENOENT）：证明不了是沙箱拦的 → 拒绝。"""

@@ -73,10 +73,14 @@ class SeatbeltGuard:
                                          sysctls=params.get("sysctls", ()))
         seatbelt.preflight(profile, roots, probe_dir)
 
-        def recheck():
+        def same_roots():
             if self._identities(roots) != ids:
                 raise _unavailable("生成写入保护策略之后可写目录变了（被替换或移动），不启动", roots=roots)
+
+        def recheck():
+            same_roots()
             self._check_hardlinks(roots)
+            same_roots()   # 扫描可能要很久：扫完再核对一次，扫描期间被换掉的根也能发现
 
         recheck()
         return GuardPlan(kind=self.kind, tmp=scope["tmp"], prefix=seatbelt.wrap([], profile),

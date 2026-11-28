@@ -38,7 +38,7 @@ BASE_SYSCTLS = (
     "hw.memsize", "hw.machine", "kern.hostname", "kern.osrelease", "kern.osversion", "kern.ostype",
     "kern.version",
 )
-PROBE_PREFIX = ".agent-bridge-guard-"
+PROBE_PREFIX = ".agent-bridge-guard-"   # 预检的探针目录名前缀（后接随机值）
 HARDLINK_SCAN_LIMIT = 300000   # 扫描硬链接时最多看多少个文件；超过就当作确认不了，拒绝
 
 
@@ -131,32 +131,76 @@ print(json.dumps({"inside": [attempt(p) for p in inside], "outside": attempt(out
 """
 
 
-def _remove_own(path):
-    """删本次预检确认新建的普通文件（被换成了链接也只删链接本身，不跟随）。"""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return
-    if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-        os.unlink(path)
+class _ProbeDirs:
+    """预检的探针命名空间：父进程在每个位置独占创建一个随机名的私有目录，探针只在这些目录里建文件。
+    目录是本次建的，里面的东西也就都是本次的；结束时（含超时、输出丢失、异常）核对目录身份没变，
+    只删目录里的普通文件和链接（不跟随），再删目录。身份变了（被换掉）就不动。"""
+
+    def __init__(self, locations):
+        self.dirs = []   # [(path, (dev, ino))]
+        for _ in range(5):
+            tag = secrets.token_hex(8)
+            paths = [os.path.join(loc, f"{PROBE_PREFIX}{tag}") for loc in locations]
+            if not any(os.path.lexists(path) for path in paths):
+                break
+        else:
+            raise BridgeError("write_guard_unavailable", "找不到不冲突的探针目录名，预检无法进行")
+        try:
+            for path in paths:
+                os.mkdir(path, 0o700)
+                st = os.lstat(path)
+                self.dirs.append((path, (st.st_dev, st.st_ino)))
+        except OSError as exc:
+            self.cleanup()
+            raise BridgeError("write_guard_unavailable", f"预检建不了探针目录：{exc.filename}（{exc.strerror}）",
+                              path=exc.filename) from None
+
+    def file(self, index):
+        return os.path.join(self.dirs[index][0], "probe")
+
+    def cleanup(self):
+        for path, ident in self.dirs:
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != ident:
+                continue   # 被换掉了：不是本次建的，不动
+            try:
+                for name in os.listdir(path):
+                    child = os.path.join(path, name)
+                    if stat.S_ISREG(os.lstat(child).st_mode) or stat.S_ISLNK(os.lstat(child).st_mode):
+                        os.unlink(child)
+                os.rmdir(path)
+            except OSError:
+                pass   # 尽力清理：留下的只是本次建的空目录或探针文件
 
 
-def _fresh_names(write_roots, outside_dir):
-    """随机探针名；万一和已有对象同名就换一个（只清理本次确认新建的）。"""
-    for _ in range(5):
-        tag = secrets.token_hex(8)
-        inside = [os.path.join(root, f"{PROBE_PREFIX}{tag}") for root in dict.fromkeys(write_roots)]
-        outside = os.path.join(outside_dir, f"{PROBE_PREFIX}{tag}-outside")
-        if not any(os.path.lexists(path) for path in (*inside, outside)):
-            return inside, outside
-    raise BridgeError("write_guard_unavailable", "找不到不冲突的探针文件名，预检无法进行")
+def unique_roots(write_roots):
+    """按目录身份去重（大小写别名等指向同一目录的只留第一个）。读不到的原样保留，交给后续检查报错。"""
+    out, seen = [], set()
+    for root in write_roots:
+        try:
+            st = os.stat(root)
+            key = (st.st_dev, st.st_ino)
+        except OSError:
+            key = ("path", root)
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+def _errno_value(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
     """用本轮实际的 profile 跑一个最小探针，证明它真的有效：
-    1. 不套沙箱，在 outside_dir（范围外、桥接层自己的目录）独占创建再删除一个文件，证明那里本来可写；
-    2. 套沙箱：每个可写根里都能独占创建一个文件；范围外的独占创建必须以 EPERM 失败（看数字 errno）。
-    探针名每次随机且事先确认不存在；只清理本次确认新建的普通文件。
+    1. 在每个可写根和 outside_dir（范围外、桥接层自己的目录）里各独占创建一个私有探针目录；
+       不套沙箱时在范围外的探针目录里建再删一个文件，证明那里本来可写；
+    2. 套沙箱：每个可写根的探针目录里都能独占创建文件；范围外的独占创建必须以 EPERM 失败（数字 errno）；
+       探针进程必须正常退出（退出码 0），结果的类型和长度严格校验。
     失败抛 BridgeError：嵌套沙箱 → sandbox_unavailable；其他 → write_guard_unavailable。"""
     exe = sandbox_exec_path()
     if not supported():
@@ -164,16 +208,17 @@ def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
                           platform=sys.platform)
     if not os.path.exists(exe):
         raise BridgeError("write_guard_unavailable", f"找不到 {exe}，写入任务无法加上系统级写入保护", path=exe)
-    inside, outside = _fresh_names(write_roots, outside_dir)
-    created = []        # 本次确认新建、结束时要删的
+    roots = unique_roots(write_roots)
+    probes = _ProbeDirs([*roots, outside_dir])
     try:
+        inside = [probes.file(n) for n in range(len(roots))]
+        outside = probes.file(len(roots))
         try:
-            fd = os.open(outside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            os.close(os.open(outside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
+            os.unlink(outside)
         except OSError as exc:
             raise BridgeError("write_guard_unavailable", "范围外的探针位置本来就写不了，预检证明不了隔离有效",
                               path=outside, detail=exc.strerror) from None
-        os.close(fd)
-        os.unlink(outside)
         try:
             p = subprocess.run(wrap([sys.executable, "-I", "-S", "-B", "-c", _PROBE_CODE, outside, *inside], profile),
                                capture_output=True, text=True, timeout=timeout, env=env, close_fds=True,
@@ -188,25 +233,27 @@ def preflight(profile, write_roots, outside_dir, env=None, timeout=15):
                               "当前命令跑在系统沙箱里，写入任务的系统级写入保护套不上去（嵌套 sandbox-exec 被拒绝）；"
                               "请让主窗口用不受沙箱限制的方式运行 agent-bridge（例如批准提升权限）",
                               exit_code=p.returncode, stderr=stderr[:300])
+        if os.path.lexists(outside):
+            raise BridgeError("write_guard_unavailable", "写入保护预检失败：沙箱里仍能写写入范围以外的位置，不派发")
         try:
             result = json.loads((p.stdout or "").strip().splitlines()[-1])
-            codes, out_code = list(result["inside"]), result["outside"]
+            codes, out_code = result["inside"], result["outside"]
         except (ValueError, IndexError, KeyError, TypeError):
-            raise BridgeError("write_guard_unavailable", "写入保护预检没有给出结果（探针没能在沙箱里运行）",
-                              exit_code=p.returncode, stderr=stderr[:300]) from None
-        created += [path for path, code in zip(inside, codes) if code == 0]
+            codes, out_code = None, None
+        if p.returncode != 0 or not isinstance(codes, list) or len(codes) != len(inside) \
+                or not all(_errno_value(c) for c in codes) or not _errno_value(out_code):
+            raise BridgeError("write_guard_unavailable", "写入保护预检没有给出有效结果（探针没能在沙箱里正常运行）",
+                              exit_code=p.returncode, stderr=stderr[:300])
         if out_code == 0:
-            created.append(outside)
             raise BridgeError("write_guard_unavailable", "写入保护预检失败：沙箱里仍能写写入范围以外的位置，不派发")
-        unwritable = [os.path.dirname(path) for path, code in zip(inside, codes) if code != 0]
-        if len(codes) != len(inside) or unwritable or out_code != errno.EPERM:
+        unwritable = [roots[n] for n, code in enumerate(codes) if code != 0]
+        if unwritable or out_code != errno.EPERM:
             raise BridgeError("write_guard_unavailable",
                               "写入保护预检失败：沙箱里写不了某个可写目录，或范围外的写入不是被沙箱拒绝的（errno 不是 EPERM）",
                               unwritable=unwritable, outside_errno=out_code)
         return None
     finally:
-        for path in created:
-            _remove_own(path)
+        probes.cleanup()
 
 
 def external_hardlinks(write_roots, limit=HARDLINK_SCAN_LIMIT):
@@ -240,6 +287,8 @@ def external_hardlinks(write_roots, limit=HARDLINK_SCAN_LIMIT):
                     continue
                 if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
                     entry = seen.setdefault((st.st_dev, st.st_ino), [st.st_nlink, 0, path])
+                    if entry[0] != st.st_nlink:
+                        return [], False   # 扫描期间链接数变了：结果不可信
                     entry[1] += 1
     if errors:
         return [], False

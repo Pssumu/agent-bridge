@@ -33,8 +33,8 @@ class GuardPlan:
     detail: dict = field(default_factory=dict)     # 记进 meta 的这一轮（不含 profile 全文）
     # ok：桥接层用本轮实际策略做过预检；adapter_managed：执行方自带沙箱，桥接层没有验证（由 adapter 负责）
     preflight: str = "ok"
-    # 紧挨着启动执行方之前再核对一次（抛 BridgeError 则不启动）：各可写根的身份没变、没有新出现的外部硬链接。
-    # 只能缩短竞争窗口：执行期间宿主侧的并发修改不在保护范围内（已知限制）。
+    # 紧挨着启动执行方之前再核对一次（抛 BridgeError 则不启动）：各可写根的身份没变。
+    # 只能缩短竞争窗口：派发后新出现的外部硬链接、执行期间宿主侧的并发修改都不在保护范围内（已知限制）。
     recheck: object = None
 
     def wrap(self, cmd):
@@ -68,23 +68,22 @@ class SeatbeltGuard:
         if registered and (registered.get("path") != scope["project"] or
                            ids[scope["project"]] != (registered.get("dev"), registered.get("ino"))):
             raise _unavailable("可写目录和登记的不是同一个目录，不生成写入保护策略", project=scope["project"])
-        self._check_hardlinks(roots)
-        profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
-                                         sysctls=params.get("sysctls", ()))
-        seatbelt.preflight(profile, roots, probe_dir)
 
         def same_roots():
             if self._identities(roots) != ids:
-                raise _unavailable("生成写入保护策略之后可写目录变了（被替换或移动），不启动", roots=roots)
+                raise _unavailable("生成写入保护策略期间或之后可写目录变了（被替换或移动），不启动", roots=roots)
 
-        def recheck():
-            same_roots()
-            self._check_hardlinks(roots)
-            same_roots()   # 扫描可能要很久：扫完再核对一次，扫描期间被换掉的根也能发现
-
-        recheck()
+        # 硬链接每轮只在这里（派发前）扫一次；扫描可能要一两秒，扫完核对一次目录身份
+        self._check_hardlinks(roots)
+        same_roots()
+        profile = seatbelt.build_profile(roots, mach_services=params.get("mach_services", ()),
+                                         sysctls=params.get("sysctls", ()))
+        seatbelt.preflight(profile, roots, probe_dir)
+        same_roots()
+        # 启动前（pre_spawn）只再核对目录身份（不到 1 毫秒），不重扫硬链接：派发前到启动之间新出现的
+        # 外部硬链接不在保护范围内（用户接受的极短空档，见方案文档“第 2 步收尾时的用户决定”）
         return GuardPlan(kind=self.kind, tmp=scope["tmp"], prefix=seatbelt.wrap([], profile),
-                         detail={"backend": "sandbox-exec", "roots": roots}, recheck=recheck)
+                         detail={"backend": "sandbox-exec", "roots": roots}, recheck=same_roots)
 
     @staticmethod
     def _check_hardlinks(roots):

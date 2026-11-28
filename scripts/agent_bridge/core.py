@@ -490,10 +490,10 @@ class _NotStarted(Exception):
 
 
 def _pre_spawn_check(meta, data_dir, plan):
-    """紧挨着 Popen 之前：可写目录仍是登记的那个；写入保护的各个根没被替换、没出现新的外部硬链接。"""
+    """紧挨着 Popen 之前：可写目录仍是登记的那个；写入保护的各个根没被替换（只核对身份，不重扫硬链接）。"""
     try:
         if plan is not None and plan.recheck:
-            plan.recheck()   # 可能要扫描很久，放在前面；登记复核最后做，离 Popen 最近
+            plan.recheck()   # 写入保护各个根的身份没变（不重扫硬链接）
         write_scope.verify_project(meta["write_scope"]["project"], data_dir)
     except BridgeError as exc:
         raise _NotStarted(exc) from None

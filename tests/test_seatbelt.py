@@ -214,16 +214,15 @@ class SeatbeltBoundary(unittest.TestCase):
         os.link(self.i("file"), self.i("sub", "hl2"))
         self.assertEqual(seatbelt.external_hardlinks([self.project, self.i("sub")]), ([], True))
 
-    def test_recheck_before_launch_catches_new_hardlinks_and_swapped_roots(self):
+    def test_recheck_before_launch_only_checks_root_identities(self):
+        """启动前只核对目录身份：根被替换会拒绝；派发后新出现的外部硬链接不再重扫（用户接受的空档）。"""
         self.fixture()
         plan = self.guard()
-        plan.recheck()                                  # 什么都没变：通过
-        os.link(self.o("file"), self.i("late"))         # 预检之后出现的外部硬链接
-        with self.assertRaises(BridgeError) as cm:
-            plan.recheck()
-        self.assertEqual(cm.exception.details.get("hardlinks"), [self.i("late")])
-        os.unlink(self.i("late"))
         plan.recheck()
+        os.link(self.o("file"), self.i("late"))
+        with mock.patch.object(seatbelt, "external_hardlinks", side_effect=AssertionError("不应重扫")):
+            plan.recheck()                              # 不扫描，也就不报这个硬链接
+        os.unlink(self.i("late"))
         os.rename(self.tmp, self.tmp + "-old")          # tmp 被替换
         os.mkdir(self.tmp, 0o700)
         with self.assertRaises(BridgeError) as cm:
@@ -246,9 +245,9 @@ class SeatbeltBoundary(unittest.TestCase):
         with mock.patch.object(seatbelt.os, "lstat", side_effect=lstat):
             self.assertEqual(seatbelt.external_hardlinks([self.project]), ([], False))
 
-    def test_root_swapped_during_recheck_scan_is_caught(self):
+    def test_root_swapped_during_prepare_scan_is_caught(self):
+        """派发前那次扫描期间根被替换：扫完核对身份时发现，不派发。"""
         self.fixture()
-        plan = self.guard()
         tmp = self.tmp
 
         def swap_during_scan(roots, *a, **kw):
@@ -257,7 +256,7 @@ class SeatbeltBoundary(unittest.TestCase):
             return [], True
         with mock.patch.object(seatbelt, "external_hardlinks", side_effect=swap_during_scan):
             with self.assertRaises(BridgeError) as cm:
-                plan.recheck()
+                self.guard()
         self.assertEqual(cm.exception.code, "write_guard_unavailable")
 
     def test_registered_identity_must_match(self):
@@ -646,26 +645,15 @@ class GuardInDispatch(unittest.TestCase):
         self.assert_refused_before_accepted(rc, out, "sandbox_unavailable")
 
     @unittest.skipUnless(USABLE, WHY)
-    def test_hardlink_appearing_before_launch_does_not_start_worker(self):
-        from agent_bridge.adapters import opencode
-        self.env.pop("AGENT_BRIDGE_SANDBOX_EXEC")
-        self.env.pop("FAKE_SCRIPT_LOG")
+    def test_external_hardlink_refused_before_accepted(self):
+        """派发前扫到外部硬链接：在 accepted 之前拒绝，执行方不启动，报错里列出文件交给用户处理。"""
         outside = os.path.join(self.tmp, "outside-file")
         with open(outside, "w") as fh:
             fh.write("x")
-        real_env = opencode.OpenCodeAdapter.env
-        project = self.project
-
-        def env_with_late_hardlink(adapter):            # 预检之后、启动之前出现外部硬链接
-            os.link(outside, os.path.join(project, "late"))
-            return real_env(adapter)
-        with mock.patch.object(opencode.OpenCodeAdapter, "env", env_with_late_hardlink):
-            rc, out = self.run_impl()
-        self.assertEqual(rc, 1, out)
-        final = out[-1]
-        self.assertEqual((final["status"], final["error"]["code"]), ("failed", "write_guard_unavailable"), final)
-        self.assertNotIn("changes", final)
-        self.assertNotIn("cleanup_pending", self.meta(final["run_id"])["rounds"][0])
+        os.link(outside, os.path.join(self.project, "linked"))
+        rc, out = self.run_impl()
+        self.assert_refused_before_accepted(rc, out, "write_guard_unavailable")
+        self.assertEqual(out[-1]["hardlinks"], [os.path.join(os.path.realpath(self.project), "linked")])
 
     @unittest.skipUnless(USABLE, WHY)
     def test_real_seatbelt_dispatch_records_guard(self):

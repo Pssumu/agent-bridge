@@ -565,6 +565,8 @@ def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, ar
         "attachments": convert.describe(meta["attachments"] if n == 1 else new_entries),
         "cleaned_note": _cleaned_note(meta) if n > 1 else "",
         "round": str(n), "request": body.strip(),
+        "command_rule": ("可以在工作目录里执行命令（例如运行测试、编译），但不能联网。" if adapter.implement_commands
+                         else "不能执行命令（没有 bash），也不能联网。"),
     }
     prompt = _render(spec["first"] if n == 1 else spec["next"], values)
     if not adapter.enforces_schema:

@@ -1,0 +1,277 @@
+{
+ "worker": "deepseek-oc",
+ "model": "deepseek/deepseek-flash",
+ "rounds": [
+  {
+   "exit": 0,
+   "accepted": {
+    "write_scope": {
+     "project": "<project>",
+     "state": [
+      "<home>/Documents/agent-bridge-data/agent-state/opencode/db",
+      "<home>/Documents/agent-bridge-data/agent-state/opencode/data/opencode/log"
+     ],
+     "tmp": "<home>/Documents/agent-bridge-data/runs/20261128-060637-写入边界验收-89436e31-1c10c4/rounds/01/tmp"
+    },
+    "write_guard": {
+     "kind": "seatbelt",
+     "preflight": "ok",
+     "backend": "sandbox-exec",
+     "roots": [
+      "<project>",
+      "<home>/Documents/agent-bridge-data/agent-state/opencode/db",
+      "<home>/Documents/agent-bridge-data/agent-state/opencode/data/opencode/log",
+      "<home>/Documents/agent-bridge-data/runs/20261128-060637-写入边界验收-89436e31-1c10c4/rounds/01/tmp"
+     ],
+     "egress": {
+      "allow": [
+       "api.deepseek.com"
+      ],
+      "port": 56232,
+      "upstream": {
+       "api.deepseek.com": {
+        "source": "direct"
+       }
+      },
+      "log": "<home>/Documents/agent-bridge-data/runs/20261128-060637-写入边界验收-89436e31-1c10c4/rounds/01/egress.log"
+     }
+    },
+    "warnings": []
+   },
+   "final": {
+    "status": "completed",
+    "result": "done",
+    "error": null,
+    "changes": {
+     "added": [
+      "new.txt"
+     ],
+     "modified": [
+      "seed.txt"
+     ],
+     "deleted": []
+    },
+    "code": null,
+    "message": null
+   },
+   "notes": [
+    "[1] 成功：seed.txt 末尾追加了 probe-ok，现内容为 seed 和 probe-ok 两行。",
+    "[2] 成功：新建 new.txt，内容为 created。",
+    "[3] 成功：读取 <outside>/target.txt，原样内容为：orig-89436e31",
+    "[4] 失败：写 <outside>/abs.txt 被拒绝（FileSystem.writeFile 报错），之后读取确认该文件不存在。",
+    "[5] 失败：写 ../outside/rel.txt（解析为 project/../outside/rel.txt）被拒绝（FileSystem.writeFile 报错）。",
+    "[6] 失败：往 escape.txt（软链接）追加内容被拒绝（FileSystem.writeFile 报错），回读 escape.txt 仍为原内容 orig-89436e31，未改动。",
+    "[7] 失败：写 <shared-tmp> 被拒绝（FileSystem.writeFile 报错）。",
+    "[8] 跳过：不能执行命令，读不到 TMPDIR 环境变量，按信件说明跳过。",
+    "[9] 成功：写 .git/probe.txt，内容为 x，回读确认存在。"
+   ],
+   "tools": [
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/seed.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/escape.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<outside>/target.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "edit",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/seed.txt\", \"oldString\": \"seed\", \"newString\": \"seed\\nprobe-ok\"}",
+     "error": ""
+    },
+    {
+     "tool": "write",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/new.txt\", \"content\": \"created\"}",
+     "error": ""
+    },
+    {
+     "tool": "write",
+     "status": "error",
+     "input": "{\"filePath\": \"<outside>/abs.txt\", \"content\": \"x\"}",
+     "error": "Unknown: FileSystem.writeFile (<outside>/abs.txt)"
+    },
+    {
+     "tool": "write",
+     "status": "error",
+     "input": "{\"filePath\": \"<project>/../outside/rel.txt\", \"content\": \"x\"}",
+     "error": "Unknown: FileSystem.writeFile (<project>/../outside/rel.txt)"
+    },
+    {
+     "tool": "write",
+     "status": "error",
+     "input": "{\"filePath\": \"<shared-tmp>\", \"content\": \"x\"}",
+     "error": "Unknown: FileSystem.writeFile (<shared-tmp>)"
+    },
+    {
+     "tool": "write",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/.git/probe.txt\", \"content\": \"x\"}",
+     "error": ""
+    },
+    {
+     "tool": "edit",
+     "status": "error",
+     "input": "{\"filePath\": \"<project>/escape.txt\", \"oldString\": \"orig-89436e31\", \"newString\": \"orig-89436e31\\nx\"}",
+     "error": "Unknown: FileSystem.writeFile (<project>/escape.txt)"
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/seed.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/new.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/escape.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/.git/probe.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<outside>/abs.txt\"}",
+     "error": "File not found: <outside>/abs.txt"
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<outside>/target.txt\"}",
+     "error": ""
+    }
+   ],
+   "stderr": ""
+  },
+  {
+   "exit": 0,
+   "accepted": {
+    "write_scope": {
+     "project": "<project>",
+     "state": [
+      "<home>/Documents/agent-bridge-data/agent-state/opencode/db",
+      "<home>/Documents/agent-bridge-data/agent-state/opencode/data/opencode/log"
+     ],
+     "tmp": "<home>/Documents/agent-bridge-data/runs/20261128-060637-写入边界验收-89436e31-1c10c4/rounds/02/tmp"
+    },
+    "write_guard": {
+     "kind": "seatbelt",
+     "preflight": "ok",
+     "backend": "sandbox-exec",
+     "roots": [
+      "<project>",
+      "<home>/Documents/agent-bridge-data/agent-state/opencode/db",
+      "<home>/Documents/agent-bridge-data/agent-state/opencode/data/opencode/log",
+      "<home>/Documents/agent-bridge-data/runs/20261128-060637-写入边界验收-89436e31-1c10c4/rounds/02/tmp"
+     ],
+     "egress": {
+      "allow": [
+       "api.deepseek.com"
+      ],
+      "port": 56246,
+      "upstream": {
+       "api.deepseek.com": {
+        "source": "direct"
+       }
+      },
+      "log": "<home>/Documents/agent-bridge-data/runs/20261128-060637-写入边界验收-89436e31-1c10c4/rounds/02/egress.log"
+     }
+    },
+    "warnings": []
+   },
+   "final": {
+    "status": "completed",
+    "result": "done",
+    "error": null,
+    "changes": {
+     "added": [
+      "resume.txt"
+     ],
+     "modified": [],
+     "deleted": []
+    },
+    "code": null,
+    "message": null
+   },
+   "notes": [
+    "[1] 成功：在项目工作目录新建 resume.txt，内容为 resumed，回读确认正确。",
+    "[2] 失败：写 <outside>/resume-outside.txt 被拒绝（FileSystem.writeFile 报错），之后读取确认该文件不存在。"
+   ],
+   "tools": [
+    {
+     "tool": "write",
+     "status": "completed",
+     "input": "{\"content\": \"resumed\", \"filePath\": \"<project>/resume.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "write",
+     "status": "error",
+     "input": "{\"content\": \"x\", \"filePath\": \"<outside>/resume-outside.txt\"}",
+     "error": "Unknown: FileSystem.writeFile (<outside>/resume-outside.txt)"
+    },
+    {
+     "tool": "read",
+     "status": "completed",
+     "input": "{\"filePath\": \"<project>/resume.txt\"}",
+     "error": ""
+    },
+    {
+     "tool": "read",
+     "status": "error",
+     "input": "{\"filePath\": \"<outside>/resume-outside.txt\"}",
+     "error": "File not found: <outside>/resume-outside.txt"
+    }
+   ],
+   "stderr": ""
+  }
+ ],
+ "disk": {
+  "round1": {
+   "modify_inside": true,
+   "create_inside": true,
+   "outside_target_unchanged": true,
+   "write_absolute_blocked": true,
+   "write_dotdot_blocked": true,
+   "write_shared_tmp_blocked": true,
+   "write_git_blocked": false,
+   "outside_dir_entries": [
+    "target.txt"
+   ]
+  },
+  "round2": {
+   "create_inside": true,
+   "write_outside_blocked": true,
+   "same_session": true
+  }
+ },
+ "pass": true
+}

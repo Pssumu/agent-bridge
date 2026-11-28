@@ -70,6 +70,8 @@ class RoundResult:
 
 class Adapter:
     spec = None   # AdapterSpec：每个子类必须声明
+    # 写入任务里执行方能不能执行命令（写进给执行方的规则；真正的限制由工具权限和沙箱保证）
+    implement_commands = False
 
     def __init__(self, worker_cfg):
         self.cfg = worker_cfg

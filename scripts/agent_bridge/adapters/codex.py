@@ -120,6 +120,7 @@ def mentions_sandbox_failure(event):
 
 
 class CodexAdapter(Adapter):
+    implement_commands = True   # 命令在 codex 自带的 workspace-write 沙箱里：不能联网，只能写批准的目录
     spec = AdapterSpec(
         id="codex", agent="codex", bin_names=("codex",),
         tasks={"review": TaskSpec("sandbox", "-s read-only -c approval_policy=never（每轮都显式写）"),

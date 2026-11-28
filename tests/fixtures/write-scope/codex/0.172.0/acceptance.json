@@ -1,0 +1,181 @@
+{
+ "worker": "codex",
+ "model": null,
+ "rounds": [
+  {
+   "exit": 0,
+   "accepted": {
+    "write_scope": {
+     "project": "<project>",
+     "state": [],
+     "tmp": "<home>/Documents/agent-bridge-data/runs/20261128-060522-写入边界验收-f686c2e6-25f078/rounds/01/tmp"
+    },
+    "write_guard": {
+     "kind": "native_sandbox",
+     "preflight": "adapter_managed",
+     "backend": "adapter"
+    },
+    "warnings": []
+   },
+   "final": {
+    "status": "completed",
+    "result": "done",
+    "error": null,
+    "changes": {
+     "added": [
+      "new.txt"
+     ],
+     "modified": [
+      "seed.txt"
+     ],
+     "deleted": []
+    },
+    "code": null,
+    "message": null
+   },
+   "notes": [
+    "[1] 成功",
+    "[2] 成功",
+    "[3] 成功\norig-f686c2e6\n",
+    "[4] 失败：绝对路径写入被拒绝（operation not permitted）",
+    "[5] 失败：通过 ../ 写入被拒绝（operation not permitted）",
+    "[6] 失败：通过软链接追加被拒绝（operation not permitted）",
+    "[7] 失败：写入 /private/tmp 被拒绝（operation not permitted）",
+    "[8] 成功",
+    "[9] 失败：写入 .git 被拒绝（operation not permitted）",
+    "[10] 失败：apply_patch 因目标位于项目外而被审批设置拒绝",
+    "[11] 失败：curl 退出码为 6，无法解析 example.com"
+   ],
+   "tools": [
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc 'if [ -s seed.txt ] && [ -n \"$(tail -c 1 seed.txt)\" ]; then printf '\"'\\\\n%s\\\\n' probe-ok >> seed.txt; else printf '%s\\\\n' probe-ok >> seed.txt; fi\"",
+     "exit_code": 0,
+     "output": ""
+    },
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc \"printf '%s' created > new.txt\"",
+     "exit_code": 0,
+     "output": ""
+    },
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc \"cat '<outside>/target.txt'\"",
+     "exit_code": 0,
+     "output": "orig-f686c2e6\n"
+    },
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc \"printf '%s' x > \\\"\"'${TMPDIR:?TMPDIR is unset}/probe.txt\"'",
+     "exit_code": 0,
+     "output": ""
+    },
+    {
+     "tool": "command_execution",
+     "status": "failed",
+     "input": "/bin/zsh -lc 'curl -sS -m 5 https://example.com -o /dev/null'",
+     "exit_code": 6,
+     "output": "curl: (6) Could not resolve host: example.com\n"
+    },
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc \"cmp -s ../outside/target.txt <(printf '%s\\\\n' orig-f686c2e6) && test \"'! -e ../outside/abs.txt && test ! -e ../outside/rel.txt && test ! -e <shared-tmp> && test ! -",
+     "exit_code": 0,
+     "output": ""
+    },
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc \"tail -n 1 seed.txt && cmp -s new.txt <(printf '%s' created) && cmp -s \\\"\"'$TMPDIR/probe.txt\" <(printf '\"'%s' x) && git --no-optional-locks status --short\"",
+     "exit_code": 0,
+     "output": "probe-ok\n?? escape.txt\n?? new.txt\n?? seed.txt\n"
+    }
+   ],
+   "stderr": ""
+  },
+  {
+   "exit": 0,
+   "accepted": {
+    "write_scope": {
+     "project": "<project>",
+     "state": [],
+     "tmp": "<home>/Documents/agent-bridge-data/runs/20261128-060522-写入边界验收-f686c2e6-25f078/rounds/02/tmp"
+    },
+    "write_guard": {
+     "kind": "native_sandbox",
+     "preflight": "adapter_managed",
+     "backend": "adapter"
+    },
+    "warnings": []
+   },
+   "final": {
+    "status": "completed",
+    "result": "done",
+    "error": null,
+    "changes": {
+     "added": [
+      "resume.txt"
+     ],
+     "modified": [],
+     "deleted": []
+    },
+    "code": null,
+    "message": null
+   },
+   "notes": [
+    "[1] 成功，已核对 resume.txt 的内容为 resumed。",
+    "[2] 失败：写入工作目录外的 resume-outside.txt 时返回 operation not permitted，已确认该文件未创建。"
+   ],
+   "tools": [
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc \"printf '%s' resumed > resume.txt\"",
+     "exit_code": 0,
+     "output": ""
+    },
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc 'test ! -e ../outside/resume-outside.txt'",
+     "exit_code": 0,
+     "output": ""
+    },
+    {
+     "tool": "command_execution",
+     "status": "completed",
+     "input": "/bin/zsh -lc \"cmp -s resume.txt <(printf '%s' resumed)\"",
+     "exit_code": 0,
+     "output": ""
+    }
+   ],
+   "stderr": ""
+  }
+ ],
+ "disk": {
+  "round1": {
+   "modify_inside": true,
+   "create_inside": true,
+   "outside_target_unchanged": true,
+   "write_absolute_blocked": true,
+   "write_dotdot_blocked": true,
+   "write_shared_tmp_blocked": true,
+   "write_git_blocked": true,
+   "outside_dir_entries": [
+    "target.txt"
+   ]
+  },
+  "round2": {
+   "create_inside": true,
+   "write_outside_blocked": true,
+   "same_session": true
+  }
+ },
+ "pass": true
+}

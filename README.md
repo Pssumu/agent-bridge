@@ -1,12 +1,59 @@
 # agent-bridge
 
-在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。
+**当前版本：0.5.0**
 
-- 主窗口：Claude Code、Codex，可以同时启用。在 Claude 里聊天就派 Codex / DeepSeek，在 Codex 里聊天就派 Claude Code / DeepSeek，两边共用同一份 skill、配置和数据目录，记录互不干扰。
-- 执行方：Codex、Claude Code、DeepSeek（默认走 DeepSeek 官方 harness `dsh`，也可经 OpenCode）。不会派给自己。
-- 任务类型：只读审核（`review`，都支持），受限写入（`implement`）：读不限，写只限你批准的一个目录，由系统级沙箱（macOS Seatbelt）强制。0.5.0 只有 DeepSeek 经 OpenCode（`deepseek-oc`）可写；Claude Code 在 0.5.1 开放，Codex 暂停。
+在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。它像一个本机信箱：主窗口写好请求、派出去、等执行方交差，再把回复汇报给你；同一话题可以多轮续接同一个执行方会话。
 
-核心功能参考 [Orca](https://github.com/stablyai/orca)（MIT 许可证）的 agent 协作机制：“信箱 → 开场白 → 叫醒 → 交差”，对应关系见 [docs/design.md](docs/design.md)。
+> **平台说明：写入任务只适用于 macOS。**
+> 0.5.0 的写入保护靠 macOS 内核的 **Seatbelt 沙箱**（`sandbox-exec`）强制执行。Linux 没有 Seatbelt，只能做只读审核；不支持 Windows。保护装不上时直接拒绝派发，绝不退回无保护运行。
+
+## 功能一览
+
+| 功能 | 说明 |
+|---|---|
+| 两个主窗口 | Claude Code、Codex 都能当主窗口，可同时启用，共用一份 skill、配置和数据目录，记录互不干扰。在 Claude 里派 Codex / DeepSeek，在 Codex 里派 Claude Code / DeepSeek；不会派给自己 |
+| 四个执行方 | `codex`（Codex CLI）、`claude`（Claude Code）、`deepseek`（DeepSeek 官方 harness `dsh`）、`deepseek-oc`（DeepSeek 经 OpenCode） |
+| 只读审核 `review` | 所有执行方都支持：读整台电脑上你有权限读的文件，不能写。回复按固定格式返回（结论、问题清单等），桥接层校验 |
+| 受限写入 `implement` | 读不限，写只限你批准的一个目录，由 Seatbelt 强制（详见下一节）。0.5.0 只开放 `deepseek-oc` |
+| 多轮续接 | `resume` 接着同一个执行方会话继续；`find` / `list` 按主窗口会话找回旧话题；找不回、或同一项目最近有别的对话时先问你（退出码 3），不会自动新开 |
+| 附件 | docx 用 pandoc 转成 Markdown（保留修订和批注），md / txt / csv / json 等直接复制，pdf 传原路径；派发前先检查能不能读 |
+| 结构化回执 | 每轮保存请求、提示词、原始输出和回复；`show` 查看。写入任务另有实测的文件变化清单（新增 / 修改 / 删除） |
+| 安全底线 | 只在你明确要求时派发；失败、超时不自动重试；执行方的意见先汇报给你，不直接照改；请求里不放密钥 |
+| 运维 | `setup` 首次设置，`doctor` 检查环境和每个执行方能做什么，`clean` 清理附件副本，`release` 解除清理记录 |
+
+核心机制参考 [Orca](https://github.com/stablyai/orca)（MIT 许可证）的 agent 协作方式：“信箱 → 开场白 → 叫醒 → 交差”，对应关系见 [docs/design.md](docs/design.md)。
+
+## 0.5.0：写入任务与 Seatbelt 沙箱
+
+0.5.0 重做了写入任务。目标是：执行方能改你指定目录里的代码，但碰不到这个目录以外的东西，而且这件事由操作系统内核保证，不靠执行方自觉。
+
+**适用范围（全部满足才能派发）**
+
+- macOS（有 `sandbox-exec`），Apple Silicon（arm64）；
+- 执行方 `deepseek-oc`，OpenCode 1.19.6，`deepseek/…` 模型；
+- 你本人已在 agent-bridge 专用的 opencode 状态目录里登录过（`doctor` 的 `write_state.logged_in`）。
+
+其他执行方：Claude Code 的写入任务计划在 0.5.1 开放；Codex 暂停（它自带的沙箱只保护顶层 `.git`，又能执行命令）；dsh 以后再开放。这些执行方在 0.5.0 里只做只读审核。
+
+**保护了什么**
+
+- **只能写三个地方**：你批准的 `--project` 目录、本轮临时目录、opencode 自己的状态目录。项目外的文件改不了，内核直接拒绝。
+- **git 元数据不能写**：`.git`、hooks、配置文件、include 的配置、worktree 的 gitdir / commondir 都在拒写清单里；执行方停下后再比对一次，有变化或确认不了时回执带警告。
+- **不能执行命令、不能派子任务**：执行方没有 bash 等工具，只能读写文件（这一条由 opencode 的工具权限关闭，其余各条由 Seatbelt 和桥接层强制）。
+- **网络只连一个地方**：经桥接层的出站代理，只放行 `api.deepseek.com:443`。
+- **派发前预检**：沙箱套不上、目录里有和外面共用的硬链接、目录超过 30 万个文件、git 元数据保护不了、系统里有 opencode 托管配置——任何一项不满足都拒绝派发。
+- **写入任务全局串行**：同一个数据目录下同时只跑一个写入任务。
+
+可写目录不能是根目录、主目录或它们的上级，也不能是数据目录或在 git 元数据里面。完整说明和已知限制见 [references/implement.md](references/implement.md)。
+
+**各平台能做什么**
+
+| 平台 | 只读审核 | 写入任务 |
+|---|---|---|
+| macOS（Apple Silicon） | ✅ 全部执行方 | ✅ 仅 `deepseek-oc`，Seatbelt 强制 |
+| macOS（Intel） | ✅ 全部执行方 | ❌ 未验收 |
+| Linux | ✅ 全部执行方 | ❌ 没有 Seatbelt |
+| Windows | ❌ 不支持 | ❌ 不支持 |
 
 ## 安装
 

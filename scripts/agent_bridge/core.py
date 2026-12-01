@@ -70,8 +70,21 @@ def _diff_snapshots(before, after):
     }
 
 
-def _render(template_name, values):
-    with open(skill_file("templates", template_name), encoding="utf-8") as fh:
+def _test_review_template():
+    """测试用（只读隔离验收探针）：AGENT_BRIDGE_TESTING=1 且 AGENT_BRIDGE_TEST_REVIEW_TEMPLATE 指向一个文件时，
+    只读审核的开场白换成这个文件。只换给模型看的文字，执行方的启动参数、隔离预检、沙箱都不变——
+    探针要验证的正是“模型真去尝试时由系统拦住”，而正式开场白里的“只读”会让模型不去尝试。"""
+    path = os.environ.get("AGENT_BRIDGE_TEST_REVIEW_TEMPLATE")
+    if os.environ.get("AGENT_BRIDGE_TESTING") != "1" or not path or not os.path.isfile(path):
+        return None
+    # 只认系统临时目录里的文件（探针用 mkdtemp 建）：正式环境误继承了这两个变量、指向别处的文件时也不生效
+    import tempfile
+    real, tmp = os.path.realpath(path), os.path.realpath(tempfile.gettempdir())
+    return real if os.path.commonpath([real, tmp]) == tmp else None
+
+
+def _render(template_name, values, path=None):
+    with open(path or skill_file("templates", template_name), encoding="utf-8") as fh:
         text = fh.read()
     for key, value in values.items():
         text = text.replace("{{" + key + "}}", value)
@@ -455,6 +468,9 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
         rnd, rdir, n, task, schema_path, prompt, new_entries = _prepare_round(
             cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort)
         plan = _prepare_guard(data_dir, meta, rnd, rdir, adapter, model) if task == "implement" else None
+        review = adapter.prepare_review(meta["project_dir"]) if task == "review" else None
+        if review and review.isolation:
+            rnd["isolation"] = review.isolation
         rnd["status"] = "running"
         meta["status"] = "running"
         timeout_min = _timeout_minutes(cfg, args)
@@ -466,10 +482,12 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
             "event": "accepted", "run_id": meta["run_id"], "round": n, "worker": meta["worker"], "task": task,
             "model": model, "effort": effort, "run_dir": run_dir,
             "timeout_minutes": timeout_min,
-            "warnings": (list(warnings) + (plan.warnings if plan else []) +
+            "warnings": (list(warnings) + (plan.warnings if plan else []) + (review.warnings if review else []) +
                          [w for e in new_entries for w in e.get("warnings", [])])[:8],
             **({"write_scope": rnd["write_scope"]} if rnd.get("write_scope") else {}),
             **({"write_guard": rnd["write_guard"]} if rnd.get("write_guard") else {}),
+            **({"isolation": rnd["isolation"]} if rnd.get("isolation") else {}),
+            **({"test_template": True} if rnd.get("test_template") else {}),
         })
     except BaseException as exc:
         if plan is not None:
@@ -616,7 +634,10 @@ def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, ar
         "command_rule": ("可以在工作目录里执行命令（例如运行测试、编译），但不能联网。" if adapter.implement_commands
                          else "不能执行命令（没有 bash），也不能联网。"),
     }
-    prompt = _render(spec["first"] if n == 1 else spec["next"], values)
+    test_template = _test_review_template() if task == "review" else None
+    if test_template:
+        rnd["test_template"] = True
+    prompt = _render(spec["first"] if n == 1 else spec["next"], values, path=test_template)
     if not adapter.enforces_schema:
         with open(schema_path, encoding="utf-8") as fh:
             schema_text = fh.read().strip()

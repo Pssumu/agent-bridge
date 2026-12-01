@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from agent_bridge.adapters import REGISTRY                      # noqa: E402
 from agent_bridge.adapters.base import RoundRequest             # noqa: E402
 from agent_bridge.adapters.claude import ClaudeAdapter          # noqa: E402
-from agent_bridge.adapters.codex import CodexAdapter            # noqa: E402
+from agent_bridge.adapters.codex import CodexAdapter, isolation_args   # noqa: E402
 from agent_bridge.adapters.dsh import DshAdapter                # noqa: E402
 from agent_bridge.adapters.opencode import OpenCodeAdapter      # noqa: E402
 from agent_bridge.config import skill_file                      # noqa: E402
@@ -111,6 +111,9 @@ class Harness(unittest.TestCase):
     def run_adapter(self, adapter, native=None, timeout=30, limits=None, on_session_id=None, observed=None,
                     spawned=None):
         self.n += 1
+        if isinstance(adapter, CodexAdapter) and not getattr(adapter, "_review_args", None):
+            # 通用回放脚本答不了 `mcp list`：直接给上只读审核的关闭参数（prepare_review 本身由 test_bridge 覆盖）
+            adapter._review_args = isolation_args()
         rdir = os.path.join(self.tmp, f"r{self.n}")
         os.makedirs(rdir)
         seen = []

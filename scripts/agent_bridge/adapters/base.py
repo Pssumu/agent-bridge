@@ -50,6 +50,13 @@ class WritePrep:
 
 
 @dataclass
+class ReviewPrep:
+    """只读审核派发前 adapter 确认过的隔离（Adapter.prepare_review 返回）。"""
+    isolation: dict = field(default_factory=dict)   # 本轮实际关闭了什么（记进这一轮和 accepted 回执）
+    warnings: list = field(default_factory=list)
+
+
+@dataclass
 class RoundResult:
     exit_code: Optional[int]
     timed_out: bool
@@ -155,6 +162,11 @@ class Adapter:
         """写入任务派发前（本轮 tmp 已建好、写入保护预检之前）调用：准备专用状态目录、启动参数等。
         返回 WritePrep；不能安全派发时抛 BridgeError（在 accepted 之前，走派发前回滚）。默认什么都不做。"""
         return WritePrep()
+
+    def prepare_review(self, project_dir):
+        """只读审核派发前（每轮都调用，accepted 之前）：确认执行方的隔离能可靠生效，准备本轮启动参数。
+        返回 ReviewPrep；做不到可靠关闭时抛 BridgeError（走派发前回滚，不派发）。默认什么都不做。"""
+        return ReviewPrep()
 
     def base_env(self):
         """子进程环境：继承当前环境，移除上层宿主标记（认证、策略、沙箱提示保留）。"""

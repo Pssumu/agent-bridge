@@ -47,7 +47,7 @@ description: 把任务交给本机另一个 agent（Codex、Claude Code 或 Deep
 | 情况 | 文件 |
 |---|---|
 | 首次部署、改设置 | `references/setup.md` |
-| 怎么写请求、选模型、看回执 | `references/send-review.md` |
+| 怎么写请求、选模型、看回执、让执行方参考某个 skill | `references/send-review.md` |
 | 续接、`needs_user`、找回会话 | `references/sessions.md` |
 | docx / pdf 附件、读不到文件 | `references/attachments.md` |
 | 用户要求清理附件 | `references/cleanup.md` |

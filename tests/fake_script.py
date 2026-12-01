@@ -14,6 +14,7 @@ FAKE_SCRIPT 指向一个 JSON 文件：
    "exit": 0}
 会话 ID：续接参数（--resume / --session / --session-id / codex 的 `resume ... <id> -`）给了就用它，
 否则 FAKE_SCRIPT_SID，再否则 "sid-new"。FAKE_SCRIPT_LOG 有值时追加一行 argv。
+`mcp list --json`（codex 只读审核派发前的查询）输出 "mcp_list"（缺省 []），不记日志。
 """
 import json
 import os
@@ -25,6 +26,10 @@ with open(os.environ["FAKE_SCRIPT"], encoding="utf-8") as fh:
     script = json.load(fh)
 if argv == ["--version"]:
     print(script.get("version", os.environ.get("FAKE_SCRIPT_VERSION", "")))
+    sys.exit(0)
+if "mcp" in argv and "list" in argv:
+    # codex 只读审核派发前要读生效的 MCP（0.6.0）：报告“没有服务器”，不记进 FAKE_SCRIPT_LOG（调用次数不变）
+    print(script.get("mcp_list", "[]"))
     sys.exit(0)
 sys.stdin.read()
 log = os.environ.get("FAKE_SCRIPT_LOG")

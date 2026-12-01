@@ -40,6 +40,7 @@ final 里还有三段说明本轮怎么结束的：`status` 是主结果；`stop
 | `marker_not_found` | `release` 的标记 ID 不对；用回执里 `markers[].marker` 的值 |
 | `unsupported_task` / `unknown_task` | 这个执行方不支持该任务类型 |
 | `write_guard_unavailable` | 写入任务装不上系统级写入保护，不派发（只读审核不受影响）。两类：执行方在这个版本不开放写入（0.5.0 只有 deepseek-oc 可写；codex 暂停、claude 0.5.1、dsh 以后），在建 run 之前就拒绝；或准备 / 预检没通过（不是 macOS、版本或平台没验收、模型不是 `deepseek/…`、有 opencode 托管配置、硬链接、目录太大、目录在 git 元数据里、git 元数据保护不了、代理起不来等，看 message 和附带字段），这时可能留下一条 `not_dispatched` 的 run（见下文）。**不要绕过**，把原因告诉用户 |
+| `review_isolation_unavailable` | 只读审核派发前确认不了执行方的隔离（目前是 Codex：读不出生效的 MCP 配置，或有 MCP 服务器关不掉，`servers` 列出名字；或本机有 Codex 托管配置，`managed` 列出路径，托管层优先于桥接层的关闭参数），不派发，可能留下一条 `not_dispatched` 的 run。**不要绕过**，把原因告诉用户；可以换别的执行方 |
 | `opencode_login_required` | opencode 写入任务的专用状态目录还没登录 DeepSeek。把回执里的 `command` 给用户，让用户本人在终端运行并粘贴 API key；不要代填密钥 |
 | `project_not_allowed` | 这个目录不能作为写入任务的 `--project`（根目录、主目录或它们的上级、数据目录、路径有控制字符等）。请用户指定一个具体的项目目录。目录在 git 元数据里（`.git` 里面、裸仓库、gitdir）报的是 `write_guard_unavailable` |
 | `proxy_config_invalid` | 读到的本机 http 代理设置（环境变量或系统代理）不合法，出站代理接不上。告诉用户检查代理设置 |

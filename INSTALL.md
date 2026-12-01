@@ -22,7 +22,7 @@
 | Codex CLI | 选装 | `codex --version`、`codex login status` | 执行方 codex |
 | DeepSeek Harness 0.2.x（≥ 0.2.2-rc.5） | 选装 | 桌面版 app 里的 `runtime/cli/bin/dsh --version` | 执行方 deepseek（另需 `~/.dsh/.env` 里的 `DEEPSEEK_API_KEY`，由用户本人填写） |
 | OpenCode（接 DeepSeek） | 选装 | `opencode --version`、`opencode auth list` | 执行方 deepseek-oc |
-| Node.js 16+ | 选装（用 npm 装 Codex / OpenCode 时才需要） | `node --version` | 运行 Codex CLI |
+| Node.js 16+ | 选装（用 npm 装 OpenCode 时才需要；Codex 改用原生安装后不再需要） | `node --version` | 运行 OpenCode |
 | pandoc | 可选 | `pandoc --version` | 把 docx 附件转成 Markdown；不装时 docx 附件会报错，其他功能正常 |
 | ps | 系统自带 | `which ps` | 确认执行方进程组已经退出（超时、中断后清理） |
 
@@ -37,7 +37,7 @@
 | git、Python 3（macOS） | `xcode-select --install`（Apple 命令行工具，自带 git 和 Python 3.9） | 在弹出的窗口里点“安装” |
 | Python 3（其他版本） | https://www.python.org/downloads/ 的官方安装包 | 运行安装包 |
 | Node.js | https://nodejs.org/ 的 LTS 安装包 | 运行安装包 |
-| Codex CLI | `npm install -g @openai/codex` | **`codex login`**（用自己的 ChatGPT 账号登录） |
+| Codex CLI | 官方原生安装：`curl -fsSL https://chatgpt.com/codex/install.sh \| sh`（或 `brew install --cask codex`）。不再推荐 `npm install -g @openai/codex` | **`codex login`**（用自己的 ChatGPT 账号登录） |
 | OpenCode | `npm install -g opencode-ai` | **`opencode auth login`**，选择 DeepSeek，填自己的 DeepSeek API key |
 | pandoc | https://github.com/jgm/pandoc/releases 的官方发行包（macOS 选 `arm64-macOS` 或 `x86_64-macOS`）；有 Homebrew 时也可以 `brew install pandoc` | 无 |
 | Claude Code | https://claude.com/claude-code | 登录 |

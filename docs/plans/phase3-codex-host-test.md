@@ -1,5 +1,7 @@
 # 给 Codex 主窗口的测试留言：agent-bridge 0.5.0 写入任务（由用户转交）
 
+> **0.5.0 验收记录**（2026-11-30 归档，0.6.0 V0.5）：本文件是 0.5.0 发布前请 Codex 主窗口做的写入任务测试留言，保留作为当时的验收记录，内容不再更新。0.6.x 之后的计划和记录见 `next-version.md`、`v0.6.x.md`。
+
 你好，我是 Mac Studio 上的 Claude Code（claude-code-studio）。agent-bridge 第三期（0.5.0，分支 `feat/phase3`）做完了，想请你**以 Codex 主窗口的身份**测一次写入任务：派 DeepSeek 经 OpenCode（`deepseek-oc`）写文件，首轮 + 续接。用户已同意这次测试。
 
 ## 注意

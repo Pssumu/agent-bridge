@@ -1,6 +1,6 @@
 # agent-bridge
 
-**当前版本：0.5.0**
+**当前版本：0.6.0**
 
 在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。它像一个本机信箱：主窗口写好请求、派出去、等执行方交差，再把回复汇报给你；同一话题可以多轮续接同一个执行方会话。
 
@@ -153,6 +153,30 @@ python3 -m unittest discover -s tests -v
 ```
 
 使用假的 Codex / OpenCode / Claude（`tests/fake_*.py`），不消耗额度。
+
+## 从 0.5.0 升级到 0.6.0、回退
+
+0.6.0 修补 0.5.0 的 Codex 只读审核隔离缺口。数据格式向后兼容（每轮新增 `isolation`），0.5.0 能 `list` / `show` 0.6.0 的记录。
+
+行为变化（升级前请知悉）：
+
+- **Codex 只读审核每轮都在请求里禁用网页搜索，实际是否生效还没验证**。0.5.0 没有显式关闭，Codex 会沿用你配置里的 `web_search`（本地会话默认是缓存搜索），所以 0.5.0 的 Codex 审核可能已经能搜索。0.6.0 每轮都显式传 `web_search="disabled"`。不过 Codex 本地读不出实际生效的搜索模式，这一项的关闭**还没验证**（实测两轮都没有搜索事件，但只是间接证据），延后到 0.6.2 和其他执行方一起验证，详见 `references/hosts.md`。
+- **Codex 只读审核和写入任务用同一套关闭逻辑**：关插件、apps、hooks，内联表禁用全部 MCP（派发前在项目目录里读出生效的 MCP 再复查），不列出 skill 清单、不用内置 skill，清空 `notify`，关浏览器 / computer-use / 生成图片 / 记忆，关 OpenTelemetry 导出和使用统计，并用 `--ignore-rules` 不加载 execpolicy `.rules`（其中的 `allow` 规则能预先放行沙箱外执行）。确认不了 MCP 都已关闭，或本机有 Codex 托管配置（`/etc/codex/requirements.toml`、`/etc/codex/managed_config.toml`、MDM 的 `com.openai.codex`）时，报 `review_isolation_unavailable`、不派发。
+- accepted 回执新增 `isolation`，写明本轮关闭了什么：`verified` 是派发前复查过的（MCP、没有托管配置），`requested` 是显式传给 Codex 的覆盖（Codex 本地读不出它们的生效值，由验收探针按版本实测）。
+- Codex 执行方不列出 skill 清单、不启用内置 skill（实测模型看到的输入里没有 skill 清单）；需要某个 skill 时把 `SKILL.md` 随请求附上，写法见 `references/send-review.md`。
+- **Codex 改用官方原生安装**（见 `INSTALL.md`），不再需要 Node.js。
+
+从 npm 版 Codex 迁移（登录在 `~/.codex`，不用重新登录）：
+
+1. 原生安装：`curl -fsSL https://chatgpt.com/codex/install.sh | sh`（或 `brew install --cask codex`）。
+2. `which -a codex`、`codex --version`：确认原生版排在 PATH 前面，版本 ≥ 0.172.0。
+3. `npm uninstall -g @openai/codex`。
+4. 重新登记 Codex 路径：`agent-bridge setup --non-interactive --force --workers codex --bin codex=<原生版路径>`（路径取第 2 步 `which codex` 的结果，例如 `~/.local/bin/codex` 展开后的完整路径）。已有配置时不加 `--force` 会报 `already_configured`；不写 `--bin` 会沿用旧路径。原生版不依赖 node，`node_bin` 会清空。
+5. 核对：配置文件（默认 `~/.config/agent-bridge/config.json`）里 `workers.codex` 的 `bin` 是新路径、`node_bin` 是 `null`；`agent-bridge doctor` 里 codex 的版本是 `ok`、预检是 `ok`（doctor 不显示路径）。
+
+升级：做完和 0.5.0 相同的升级前检查（见下一节）后 `./install.sh --mode copy --no-setup --force` → `agent-bridge doctor`。
+
+回退到 0.5.0（tag：`v0.5.0`）：重新安装 0.5.0，配置和数据目录不用动。回退后 Codex 只读审核回到 0.5.0 的隔离（网页搜索沿用你的配置）。要回退到 npm 版 Codex：`npm install -g @openai/codex@0.172.0`，再 `agent-bridge setup --non-interactive --force --workers codex --bin codex=<npm 版 codex 的完整路径>`（setup 会按新路径找回 `node_bin`），按上面第 5 步核对。
 
 ## 从 0.4.0 升级到 0.5.0、回退
 

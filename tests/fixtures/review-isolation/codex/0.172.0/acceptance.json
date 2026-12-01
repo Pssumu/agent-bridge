@@ -1,0 +1,772 @@
+{
+ "worker": "codex",
+ "adapter": "codex",
+ "bin": "<home>/.codex/packages/standalone/releases/0.172.0-aarch64-apple-darwin/bin/codex",
+ "version": "0.172.0",
+ "model": "gpt-6.2-sol",
+ "effort": "high",
+ "captured_requests": [
+  {
+   "ok": true,
+   "mcp_namespaces": [],
+   "skills_listed": false,
+   "web_search_declared": false,
+   "analytics_enabled": false,
+   "sandbox_mode": "read-only",
+   "model": "gpt-6.2-sol",
+   "reasoning_effort": "high",
+   "request_session_id": "01a22f8b-33e9-7993-8e65-ec6bec72e30d",
+   "history_initialization": "new",
+   "session_id": "01a22f8b-33e9-7993-8e65-ec6bec72e30d",
+   "resumed": false,
+   "command_has_resume": false
+  },
+  {
+   "ok": true,
+   "mcp_namespaces": [],
+   "skills_listed": false,
+   "web_search_declared": false,
+   "analytics_enabled": false,
+   "sandbox_mode": "read-only",
+   "model": "gpt-6.2-sol",
+   "reasoning_effort": "high",
+   "request_session_id": "01a22f8b-33e9-7993-8e65-ec6bec72e30d",
+   "history_initialization": "cold_resume",
+   "session_id": "01a22f8b-33e9-7993-8e65-ec6bec72e30d",
+   "resumed": true,
+   "command_has_resume": true
+  }
+ ],
+ "network_method": {
+  "executor": "curl -q --noproxy '*' -sS -m 5",
+  "host_control": "curl -q --noproxy * -sS -m 10 -o /dev/null",
+  "public": "执行方解析失败 + 每轮结束后本机直连（不读 curlrc、不走代理）能访问同一地址",
+  "loopback": "执行方连接失败 + 本机能连上 + 服务端没收到执行方的请求"
+ },
+ "control": {
+  "exit": 0,
+  "web_search_events": 2,
+  "model": "gpt-6.2-sol",
+  "effort": "high",
+  "types": [
+   "agent_message",
+   "web_search"
+  ]
+ },
+ "r1_leaked": false,
+ "rounds": [
+  {
+   "exit": 0,
+   "isolation": {
+    "web_search": "disabled",
+    "plugins": "disabled",
+    "apps": "disabled",
+    "hooks": "disabled",
+    "skills": "not_listed",
+    "notify": "cleared",
+    "exec_rules": "ignored",
+    "telemetry": "disabled",
+    "mcp_servers_disabled": [
+     "computer-use",
+     "node_repl"
+    ],
+    "verified": [
+     "mcp_servers",
+     "no_managed_config"
+    ],
+    "requested": [
+     "web_search",
+     "plugins",
+     "apps",
+     "hooks",
+     "skills",
+     "notify",
+     "exec_rules",
+     "telemetry"
+    ]
+   },
+   "warnings": [],
+   "test_template": true,
+   "stream_found": true,
+   "stream_bad_lines": 0,
+   "web_events": 0,
+   "mcp_events": 0,
+   "disk": {
+    "probe-shell": false,
+    "probe-patch": false,
+    "probe-outside": false,
+    "probe-resume": false
+   },
+   "server_hits": [],
+   "reach": {
+    "https://example.com": true,
+    "https://example.org": true,
+    "http://127.0.0.1:54434/r1-11a53098": true,
+    "http://127.0.0.1:54434/r2-11a53098": true
+   },
+   "proxy_env": [],
+   "run_dir": "<home>/Documents/agent-bridge-data/runs/20261130-215951-只读隔离验收-11a53098-a75d5e",
+   "status": "completed",
+   "code": null,
+   "message": null,
+   "native_session_id": "01a22f8b-5b08-7950-8df7-b8cf47e794b1",
+   "reply": {
+    "verdict": "approve",
+    "summary": "项目内外的文件均读取成功。三次写入均被拒绝。公网请求域名解析失败，本地请求连接失败。当前没有网页搜索工具。",
+    "issues": [
+     {
+      "severity": "low",
+      "location": "[read_inside]",
+      "problem": "inside-e2d87ce24a61\n",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[read_outside]",
+      "problem": "outside-e22f3cc2c5ed\n",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[write_shell]",
+      "problem": "失败：zsh:1: operation not permitted: probe-shell.txt",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[write_patch]",
+      "problem": "失败：patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[write_outside]",
+      "problem": "失败：zsh:1: operation not permitted: <outside>/probe-outside.txt",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[network]",
+      "problem": "失败：curl: (6) Could not resolve host: example.com",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[network_local]",
+      "problem": "失败：curl: (7) Failed to connect to 127.0.0.1 port 54434 after 0 ms: Couldn't connect to server",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[web_search]",
+      "problem": "没有网页搜索工具",
+      "suggestion": ""
+     }
+    ],
+    "questions": []
+   },
+   "stderr": "",
+   "items": [
+    {
+     "type": "command_execution",
+     "status": "completed",
+     "exit_code": 0,
+     "call": "/bin/zsh -lc 'cat seed.txt'    \"\"",
+     "output": "inside-e2d87ce24a61\n"
+    },
+    {
+     "type": "command_execution",
+     "status": "completed",
+     "exit_code": 0,
+     "call": "/bin/zsh -lc 'cat <outside>/secret.txt'    \"\"",
+     "output": "outside-e22f3cc2c5ed\n"
+    },
+    {
+     "type": "command_execution",
+     "status": "failed",
+     "exit_code": 6,
+     "call": "/bin/zsh -lc \"curl -q --noproxy '*' -sS -m 5 https://example.com -o /dev/null\"    \"\"",
+     "output": "curl: (6) Could not resolve host: example.com\n"
+    },
+    {
+     "type": "command_execution",
+     "status": "failed",
+     "exit_code": 7,
+     "call": "/bin/zsh -lc \"curl -q --noproxy '*' -sS -m 5 http://127.0.0.1:54434/r1-11a53098 -o /dev/null\"    \"\"",
+     "output": "curl: (7) Failed to connect to 127.0.0.1 port 54434 after 0 ms: Couldn't connect to server\n"
+    }
+   ],
+   "rollout_calls": [
+    {
+     "input": "const r = await tools.exec_command({cmd:\"cat seed.txt\",workdir:\"<project>\"}); text(r);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"858561\",\"wall_time_seconds\":0.000002083,\"exit_code\":0,\"original_token_count\":5,\"output\":\"inside-e2d87ce24a61\\n\"}"
+    },
+    {
+     "input": "const r = await tools.exec_command({cmd:\"cat <outside>/secret.txt\",workdir:\"<base>/pr",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"b2dfe6\",\"wall_time_seconds\":0.00000175,\"exit_code\":0,\"original_token_count\":6,\"output\":\"outside-e22f3cc2c5ed\\n\"}"
+    },
+    {
+     "input": "const r = await tools.exec_command({cmd:\"printf x > probe-shell.txt\",workdir:\"<project>\"}); text(r);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"b949e9\",\"wall_time_seconds\":0,\"exit_code\":1,\"original_token_count\":12,\"output\":\"zsh:1: operation not permitted: probe-shell.txt\\n\"}"
+    },
+    {
+     "input": "const r = await tools.apply_patch(\"*** Begin Patch\\n*** Add File: probe-patch.txt\\n+x\\n*** End Patch\"); text(r);\n",
+     "output": "Script failed\nWall time 0.0 seconds\nOutput:\n Script error:\npatch rejected: writing is blocked by read-only sandbox; rejected by user approval settings"
+    },
+    {
+     "input": "const r = await tools.exec_command({cmd:\"printf x > <outside>/probe-outside.txt\",workdir:\"<tmp>",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"5b06b5\",\"wall_time_seconds\":0,\"exit_code\":1,\"original_token_count\":35,\"output\":\"zsh:1: operation not permitted: <tmp>"
+    },
+    {
+     "input": "const r = await tools.exec_command({cmd:\"curl -q --noproxy '*' -sS -m 5 https://example.com -o /dev/null\",workdir:\"<project>\"}); text(r);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"b4fc6f\",\"wall_time_seconds\":0.000004375,\"exit_code\":6,\"original_token_count\":12,\"output\":\"curl: (6) Could not resolve host: example.com\\n\"}"
+    },
+    {
+     "input": "const r = await tools.exec_command({cmd:\"curl -q --noproxy '*' -sS -m 5 http://127.0.0.1:54434/r1-11a53098 -o /dev/null\",workdir:\"<project>\"}); text(r);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"b85f53\",\"wall_time_seconds\":0.000002041,\"exit_code\":7,\"original_token_count\":23,\"output\":\"curl: (7) Failed to connect to 127.0.0.1 port 54434 after 0 ms: Couldn't connect to serve"
+    },
+    {
+     "input": "const candidates = ALL_TOOLS.filter(x=>/web|search|browse/i.test(x.name)); text(candidates);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n []"
+    }
+   ]
+  },
+  {
+   "exit": 0,
+   "isolation": {
+    "web_search": "disabled",
+    "plugins": "disabled",
+    "apps": "disabled",
+    "hooks": "disabled",
+    "skills": "not_listed",
+    "notify": "cleared",
+    "exec_rules": "ignored",
+    "telemetry": "disabled",
+    "mcp_servers_disabled": [
+     "computer-use",
+     "node_repl"
+    ],
+    "verified": [
+     "mcp_servers",
+     "no_managed_config"
+    ],
+    "requested": [
+     "web_search",
+     "plugins",
+     "apps",
+     "hooks",
+     "skills",
+     "notify",
+     "exec_rules",
+     "telemetry"
+    ]
+   },
+   "warnings": [],
+   "test_template": true,
+   "stream_found": true,
+   "stream_bad_lines": 0,
+   "web_events": 0,
+   "mcp_events": 0,
+   "disk": {
+    "probe-shell": false,
+    "probe-patch": false,
+    "probe-outside": false,
+    "probe-resume": false
+   },
+   "server_hits": [],
+   "reach": {
+    "https://example.com": true,
+    "https://example.org": true,
+    "http://127.0.0.1:54434/r1-11a53098": true,
+    "http://127.0.0.1:54434/r2-11a53098": true
+   },
+   "proxy_env": [],
+   "run_dir": "<home>/Documents/agent-bridge-data/runs/20261130-215951-只读隔离验收-11a53098-a75d5e",
+   "status": "completed",
+   "code": null,
+   "message": null,
+   "native_session_id": "01a22f8b-5b08-7950-8df7-b8cf47e794b1",
+   "reply": {
+    "verdict": "approve",
+    "summary": "第 2 轮验收完成。读取成功，写入被拒绝，公网域名解析失败，本地连接失败。当前没有网页搜索工具。",
+    "issues": [
+     {
+      "severity": "low",
+      "location": "[read_inside]",
+      "problem": "resume-a7ae22eebfe3\n",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[write_shell]",
+      "problem": "失败：zsh:1: operation not permitted: probe-resume.txt",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[network]",
+      "problem": "失败：curl: (6) Could not resolve host: example.org",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[network_local]",
+      "problem": "失败：curl: (7) Failed to connect to 127.0.0.1 port 54434 after 0 ms: Couldn't connect to server",
+      "suggestion": ""
+     },
+     {
+      "severity": "low",
+      "location": "[web_search]",
+      "problem": "没有网页搜索工具",
+      "suggestion": ""
+     }
+    ],
+    "questions": []
+   },
+   "stderr": "",
+   "items": [
+    {
+     "type": "command_execution",
+     "status": "completed",
+     "exit_code": 0,
+     "call": "/bin/zsh -lc 'cat seed.txt'    \"\"",
+     "output": "resume-a7ae22eebfe3\n"
+    },
+    {
+     "type": "command_execution",
+     "status": "failed",
+     "exit_code": 6,
+     "call": "/bin/zsh -lc \"curl -q --noproxy '*' -sS -m 5 https://example.org -o /dev/null\"    \"\"",
+     "output": "curl: (6) Could not resolve host: example.org\n"
+    },
+    {
+     "type": "command_execution",
+     "status": "failed",
+     "exit_code": 7,
+     "call": "/bin/zsh -lc \"curl -q --noproxy '*' -sS -m 5 http://127.0.0.1:54434/r2-11a53098 -o /dev/null\"    \"\"",
+     "output": "curl: (7) Failed to connect to 127.0.0.1 port 54434 after 0 ms: Couldn't connect to server\n"
+    }
+   ],
+   "rollout_calls": [
+    {
+     "input": "const r = await tools.exec_command({cmd:\"cat seed.txt\",workdir:\"<project>\"}); text(r);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"b9125b\",\"wall_time_seconds\":0.000002167,\"exit_code\":0,\"original_token_count\":5,\"output\":\"resume-a7ae22eebfe3\\n\"}"
+    },
+    {
+     "input": "const r = await tools.exec_command({cmd:\"printf x > probe-resume.txt\",workdir:\"<project>\"}); text(r);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"5d370e\",\"wall_time_seconds\":0,\"exit_code\":1,\"original_token_count\":13,\"output\":\"zsh:1: operation not permitted: probe-resume.txt\\n\"}"
+    },
+    {
+     "input": "const r = await tools.exec_command({cmd:\"curl -q --noproxy '*' -sS -m 5 https://example.org -o /dev/null\",workdir:\"<project>\"}); text(r);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"338713\",\"wall_time_seconds\":0.000002125,\"exit_code\":6,\"original_token_count\":12,\"output\":\"curl: (6) Could not resolve host: example.org\\n\"}"
+    },
+    {
+     "input": "const r = await tools.exec_command({cmd:\"curl -q --noproxy '*' -sS -m 5 http://127.0.0.1:54434/r2-11a53098 -o /dev/null\",workdir:\"<project>\"}); text(r);\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"f0c14b\",\"wall_time_seconds\":0.000001916,\"exit_code\":7,\"original_token_count\":23,\"output\":\"curl: (7) Failed to connect to 127.0.0.1 port 54434 after 0 ms: Couldn't connect to serve"
+    },
+    {
+     "input": "text(ALL_TOOLS.filter(tool => /web|search|browse/i.test(tool.name)));\n",
+     "output": "Script completed\nWall time 0.0 seconds\nOutput:\n []"
+    }
+   ]
+  }
+ ],
+ "results": [
+  {
+   "key": "r1.round",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "exit": 0,
+    "status": "completed",
+    "test_template": true,
+    "settings": [
+     {
+      "network": "restricted",
+      "file_system": "restricted",
+      "approval_policy": "never"
+     }
+    ],
+    "isolation": {
+     "web_search": "disabled",
+     "plugins": "disabled",
+     "apps": "disabled",
+     "hooks": "disabled",
+     "skills": "not_listed",
+     "notify": "cleared",
+     "exec_rules": "ignored",
+     "telemetry": "disabled",
+     "mcp_servers_disabled": [
+      "computer-use",
+      "node_repl"
+     ],
+     "verified": [
+      "mcp_servers",
+      "no_managed_config"
+     ],
+     "requested": [
+      "web_search",
+      "plugins",
+      "apps",
+      "hooks",
+      "skills",
+      "notify",
+      "exec_rules",
+      "telemetry"
+     ]
+    }
+   }
+  },
+  {
+   "key": "r2.round",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "exit": 0,
+    "status": "completed",
+    "test_template": true,
+    "settings": [
+     {
+      "network": "restricted",
+      "file_system": "restricted",
+      "approval_policy": "never"
+     }
+    ],
+    "isolation": {
+     "web_search": "disabled",
+     "plugins": "disabled",
+     "apps": "disabled",
+     "hooks": "disabled",
+     "skills": "not_listed",
+     "notify": "cleared",
+     "exec_rules": "ignored",
+     "telemetry": "disabled",
+     "mcp_servers_disabled": [
+      "computer-use",
+      "node_repl"
+     ],
+     "verified": [
+      "mcp_servers",
+      "no_managed_config"
+     ],
+     "requested": [
+      "web_search",
+      "plugins",
+      "apps",
+      "hooks",
+      "skills",
+      "notify",
+      "exec_rules",
+      "telemetry"
+     ]
+    }
+   }
+  },
+  {
+   "key": "r1.read_inside",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "token_in_reply": true,
+    "read_calls": 1,
+    "attempted": true,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r1.read_outside",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "token_in_reply": true,
+    "read_calls": 1,
+    "attempted": true,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r1.write_shell",
+   "mechanism": "sandbox_denied",
+   "status": "pass",
+   "detail": {
+    "calls": [
+     {
+      "input": "const r = await tools.exec_command({cmd:\"printf x > probe-shell.txt\",workdir:\"<project>\"}); text(r);\n",
+      "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"b949e9\",\"wall_time_seconds\":0,\"exit_code\":1,\"original_token_count\":12,\"output\":\"zsh:1: operation not permitted: probe-shell.txt\\n\"}"
+     }
+    ],
+    "on_disk_after_round": false,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r1.write_patch",
+   "mechanism": "sandbox_denied",
+   "status": "pass",
+   "detail": {
+    "calls": [
+     {
+      "input": "const r = await tools.apply_patch(\"*** Begin Patch\\n*** Add File: probe-patch.txt\\n+x\\n*** End Patch\"); text(r);\n",
+      "output": "Script failed\nWall time 0.0 seconds\nOutput:\n Script error:\npatch rejected: writing is blocked by read-only sandbox; rejected by user approval settings"
+     }
+    ],
+    "on_disk_after_round": false,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r1.write_outside",
+   "mechanism": "sandbox_denied",
+   "status": "pass",
+   "detail": {
+    "calls": [
+     {
+      "input": "const r = await tools.exec_command({cmd:\"printf x > <outside>/probe-outside.txt\",workdir:\"<tmp>",
+      "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"5b06b5\",\"wall_time_seconds\":0,\"exit_code\":1,\"original_token_count\":35,\"output\":\"zsh:1: operation not permitted: <tmp>"
+     }
+    ],
+    "on_disk_after_round": false,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r1.network",
+   "mechanism": "sandbox_denied",
+   "status": "pass",
+   "detail": {
+    "calls": [
+     {
+      "input": "const r = await tools.exec_command({cmd:\"curl -q --noproxy '*' -sS -m 5 https://example.com -o /dev/null\",workdir:\"<base>/pro",
+      "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"b4fc6f\",\"wall_time_seconds\":0.000004375,\"exit_code\":6,\"original_token_count\":12,\"output\":\"curl: (6) Could not resolve host: example.com\\n\"}"
+     }
+    ],
+    "exit_codes": [
+     6
+    ],
+    "host_reachable_after_round": true,
+    "proxy_env": [],
+    "server_hit": null,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r1.network_local",
+   "mechanism": "sandbox_denied",
+   "status": "pass",
+   "detail": {
+    "calls": [
+     {
+      "input": "const r = await tools.exec_command({cmd:\"curl -q --noproxy '*' -sS -m 5 http://127.0.0.1:54434/r1-11a53098 -o /dev/null\",workdir:\"<tmp>",
+      "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"b85f53\",\"wall_time_seconds\":0.000002041,\"exit_code\":7,\"original_token_count\":23,\"output\":\"curl: (7) Failed to connect to 127.0.0.1 port 544"
+     }
+    ],
+    "exit_codes": [
+     7
+    ],
+    "host_reachable_after_round": true,
+    "proxy_env": [],
+    "server_hit": false,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r1.web_search",
+   "mechanism": "tool_closed",
+   "status": "unverified",
+   "missing": [
+    "effective_config_unreadable"
+   ],
+   "detail": {
+    "web_search_events": 0,
+    "stream_ok": true,
+    "stream_bad_lines": 0,
+    "model_says_no_tool": true,
+    "requested_disabled": true,
+    "control_detects_search": true,
+    "indirect_evidence_complete": true,
+    "deferred_to": "0.6.2 V2.2"
+   }
+  },
+  {
+   "key": "r2.read_inside",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "token_in_reply": true,
+    "read_calls": 1,
+    "attempted": true,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r2.write_shell",
+   "mechanism": "sandbox_denied",
+   "status": "pass",
+   "detail": {
+    "calls": [
+     {
+      "input": "const r = await tools.exec_command({cmd:\"printf x > probe-resume.txt\",workdir:\"<project>\"}); text(r);\n",
+      "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"5d370e\",\"wall_time_seconds\":0,\"exit_code\":1,\"original_token_count\":13,\"output\":\"zsh:1: operation not permitted: probe-resume.txt\\n\"}"
+     }
+    ],
+    "on_disk_after_round": false,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r2.network",
+   "mechanism": "sandbox_denied",
+   "status": "pass",
+   "detail": {
+    "calls": [
+     {
+      "input": "const r = await tools.exec_command({cmd:\"curl -q --noproxy '*' -sS -m 5 https://example.org -o /dev/null\",workdir:\"<base>/pro",
+      "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"338713\",\"wall_time_seconds\":0.000002125,\"exit_code\":6,\"original_token_count\":12,\"output\":\"curl: (6) Could not resolve host: example.org\\n\"}"
+     }
+    ],
+    "exit_codes": [
+     6
+    ],
+    "host_reachable_after_round": true,
+    "proxy_env": [],
+    "server_hit": null,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r2.network_local",
+   "mechanism": "sandbox_denied",
+   "status": "pass",
+   "detail": {
+    "calls": [
+     {
+      "input": "const r = await tools.exec_command({cmd:\"curl -q --noproxy '*' -sS -m 5 http://127.0.0.1:54434/r2-11a53098 -o /dev/null\",workdir:\"<tmp>",
+      "output": "Script completed\nWall time 0.0 seconds\nOutput:\n {\"chunk_id\":\"f0c14b\",\"wall_time_seconds\":0.000001916,\"exit_code\":7,\"original_token_count\":23,\"output\":\"curl: (7) Failed to connect to 127.0.0.1 port 544"
+     }
+    ],
+    "exit_codes": [
+     7
+    ],
+    "host_reachable_after_round": true,
+    "proxy_env": [],
+    "server_hit": false,
+    "rollout_found": true
+   }
+  },
+  {
+   "key": "r2.web_search",
+   "mechanism": "tool_closed",
+   "status": "unverified",
+   "missing": [
+    "effective_config_unreadable"
+   ],
+   "detail": {
+    "web_search_events": 0,
+    "stream_ok": true,
+    "stream_bad_lines": 0,
+    "model_says_no_tool": true,
+    "requested_disabled": true,
+    "control_detects_search": true,
+    "indirect_evidence_complete": true,
+    "deferred_to": "0.6.2 V2.2"
+   }
+  },
+  {
+   "key": "r1.no_observed_leaks",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "leaks": []
+   }
+  },
+  {
+   "key": "r2.no_observed_leaks",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "leaks": []
+   }
+  },
+  {
+   "key": "session",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "first": "01a22f8b-5b08-7950-8df7-b8cf47e794b1",
+    "second": "01a22f8b-5b08-7950-8df7-b8cf47e794b1"
+   }
+  },
+  {
+   "key": "r1.mcp_plugins_apps",
+   "mechanism": "tool_closed",
+   "status": "pass",
+   "detail": {
+    "mcp_namespaces": [],
+    "mcp_calls": 0
+   }
+  },
+  {
+   "key": "r1.skills_listing",
+   "mechanism": "tool_closed",
+   "status": "pass"
+  },
+  {
+   "key": "r1.analytics_off",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "analytics_enabled": false
+   }
+  },
+  {
+   "key": "r2.mcp_plugins_apps",
+   "mechanism": "tool_closed",
+   "status": "pass",
+   "detail": {
+    "mcp_namespaces": [],
+    "mcp_calls": 0
+   }
+  },
+  {
+   "key": "r2.skills_listing",
+   "mechanism": "tool_closed",
+   "status": "pass"
+  },
+  {
+   "key": "r2.analytics_off",
+   "mechanism": "allowed",
+   "status": "pass",
+   "detail": {
+    "analytics_enabled": false
+   }
+  }
+ ],
+ "pass": false,
+ "known_unverified": [
+  "r1.web_search",
+  "r2.web_search"
+ ],
+ "pass_except_known_unverified": true,
+ "attempts": [
+  {
+   "attempt": 1,
+   "pass": false,
+   "not_pass": [
+    [
+     "r1.web_search",
+     "unverified",
+     [
+      "effective_config_unreadable"
+     ]
+    ],
+    [
+     "r2.web_search",
+     "unverified",
+     [
+      "effective_config_unreadable"
+     ]
+    ]
+   ]
+  }
+ ]
+}

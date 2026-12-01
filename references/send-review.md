@@ -22,6 +22,27 @@
 - 要读的文件：放进 `--attach`（会转成副本），或写明项目里的路径。
 - 续接（resume）时只写这一轮的新内容：改了什么、回答它上轮的 questions、希望复查哪里。
 
+## 让执行方参考某个 skill
+
+执行方默认不会用上你的 skill，这是隔离的一部分，各执行方的做法不同：
+- Claude 用 `--safe-mode`；
+- DeepSeek（dsh）用 patch 关掉 skills；
+- OpenCode 用 `skill: deny`；
+- Codex 不列出 skill 清单（`skills.include_instructions=false`，实测模型看到的输入里没有 skill 清单），同时请求关闭内置 skill（`skills.bundled.enabled=false`）。
+
+需要它按某个 skill 的做法来时，把那个 skill 的 `SKILL.md` 当普通参考文件交给它：
+
+- 用 `--attach <skill 目录>/SKILL.md` 附上（会转成副本），或在请求里写明它的完整路径；
+- 在请求的“背景”或“重点看”里写一句：“请先读附件里的 SKILL.md，按里面的流程和标准完成本次任务”；
+- skill 还引用了别的文件（`references/…`）时，把用得上的一起附上或写明路径。
+
+局限：
+- skill 附带的脚本能不能跑看执行方：Claude、DeepSeek（dsh）、OpenCode 的只读审核没有命令工具，只能参考写法；Codex 的只读审核能执行命令，但在只读沙箱里，写文件和联网会被拒绝，只有只读的脚本能跑；
+- skill 里依赖 hooks、MCP、插件的部分不会生效；
+- 执行方只是“读后照做”，不会像原生 skill 那样被自动触发，每次需要时都要附上。
+
+某类任务（例如审核）总要用同一个 skill 时，可以每次派发都默认附上它的 `SKILL.md`。
+
 ## 参数
 
 | 参数 | 说明 |

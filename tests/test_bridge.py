@@ -71,8 +71,9 @@ class Bridge(unittest.TestCase):
                             "--host-session", session, *extra, mode=mode)
 
     def calls(self):
+        """执行方的 exec 调用（不含派发前的 `mcp list` 查询）。"""
         with open(self.log, encoding="utf-8") as fh:
-            return [json.loads(line) for line in fh]
+            return [c for c in map(json.loads, fh) if not c.get("mcp_list")]
 
     # ------------------------------------------------------------------
 
@@ -108,6 +109,144 @@ class Bridge(unittest.TestCase):
         self.assertEqual(argv[-2], sid)
         rc, ev = self.run_cli("find", "--host-session", "s1")
         self.assertEqual(ev[0]["run_id"], run_id)
+
+    def test_codex_review_isolation_every_round(self):
+        """0.6.0 V0.2：只读审核每轮都在 resume 前面显式关掉网页搜索、插件、apps、hooks、skill 清单、notify，
+        忽略 .rules 放行规则，并在项目目录里读出生效的 MCP、全部禁用后复查。"""
+        from agent_bridge.adapters.codex import ISOLATION_OFF
+        rc, ev = self.send()
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[0]["isolation"]["web_search"], "disabled")
+        self.assertEqual(ev[0]["isolation"]["mcp_servers_disabled"], ["node_repl", "computer-use"])
+        run_id = ev[-1]["run_id"]
+        rc, ev = self.run_cli("resume", "--run", run_id, "--request-file", self.req, "--host-session", "s1")
+        self.assertEqual(rc, 0, ev)
+        with open(self.log, encoding="utf-8") as fh:
+            every = [json.loads(line) for line in fh]
+        listing = [c for c in every if c.get("mcp_list")]
+        self.assertEqual(len(listing), 4)                                   # 每轮读一次、关掉后复查一次
+        self.assertTrue(all(c["cwd"] == os.path.realpath(self.project) for c in listing))   # 项目层配置也算
+        self.assertTrue(all("--ignore-rules" not in c["argv"] for c in listing))           # mcp list 不认这个参数
+        for argv in (c["argv"] for c in self.calls()):
+            end = argv.index("resume") if "resume" in argv else len(argv)
+            head = argv[:end]
+            self.assertEqual(head[head.index("-s") + 1], "read-only")
+            self.assertIn("--ignore-rules", head)
+            for flag in ISOLATION_OFF + ("mcp_servers={node_repl={enabled=false},computer-use={enabled=false}}",):
+                self.assertIn(flag, head)
+                self.assertEqual(head[head.index(flag) - 1], "-c")
+        self.assertIn('web_search="disabled"', ISOLATION_OFF)
+
+    def test_codex_review_refuses_when_mcp_cannot_be_disabled(self):
+        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
+                              env={"FAKE_CODEX_MCP_STUCK": "1"})
+        self.assertEqual(rc, 2, ev)
+        self.assertEqual((ev[-1]["code"], ev[-1]["servers"]), ("review_isolation_unavailable", ["node_repl", "computer-use"]))
+        self.assertEqual(self.calls(), [])                                   # 没有启动执行方
+        self.assertFalse([e for e in ev if e.get("event") == "accepted"])     # accepted 之前就拒绝
+
+    def test_codex_review_resume_precheck_failure_refuses_before_accepted(self):
+        rc, ev = self.send()
+        self.assertEqual(rc, 0, ev)
+        run_id = ev[-1]["run_id"]
+        rc, ev = self.run_cli("resume", "--run", run_id, "--request-file", self.req, "--host-session", "s1",
+                              env={"FAKE_CODEX_MCP_STUCK": "1"})
+        self.assertEqual(rc, 2, ev)
+        self.assertEqual(ev[-1]["code"], "review_isolation_unavailable")
+        self.assertFalse([e for e in ev if e.get("event") == "accepted"])
+        self.assertEqual(len(self.calls()), 1)                               # 续接轮没有启动执行方
+
+    def test_codex_review_without_mcp_servers_still_isolates(self):
+        """没有 MCP 服务器时只查一次、不带 mcp_servers 覆盖，其余关闭参数照传。"""
+        from agent_bridge.adapters.codex import ISOLATION_OFF
+        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
+                              env={"FAKE_CODEX_MCP": ""})
+        self.assertEqual(rc, 0, ev)
+        self.assertEqual(ev[0]["isolation"]["mcp_servers_disabled"], [])
+        with open(self.log, encoding="utf-8") as fh:
+            self.assertEqual(sum(1 for c in map(json.loads, fh) if c.get("mcp_list")), 1)
+        argv = self.calls()[0]["argv"]
+        self.assertFalse([a for a in argv if a.startswith("mcp_servers=")])
+        for flag in ISOLATION_OFF:
+            self.assertIn(flag, argv)
+
+    def test_codex_review_refuses_with_managed_config(self):
+        from agent_bridge.adapters import codex as codex_mod
+        managed = os.path.join(self.tmp, "requirements.toml")
+        with open(managed, "w", encoding="utf-8") as fh:
+            fh.write("allowed_web_search_modes = [\"live\"]\n")
+        with mock.patch.dict(codex_mod.MANAGED_PATHS, {sys.platform: [managed]}):
+            with self.assertRaises(BridgeError) as cm:
+                codex_mod.CodexAdapter({"bin": FAKE}).prepare_review(self.project)
+        self.assertEqual((cm.exception.code, cm.exception.details["managed"]),
+                         ("review_isolation_unavailable", [managed]))
+
+    def test_codex_managed_config_uses_system_account_and_refuses_uncheckable(self):
+        """按用户的 MDM 路径用系统账户名拼（不信 USER）；lstat 报权限错误也算“发现”，拒绝派发。"""
+        import pwd
+        from agent_bridge.adapters import codex as codex_mod
+        real_user = pwd.getpwuid(os.getuid()).pw_name
+        per_user = os.path.join(self.tmp, "{user}.plist")
+        open(per_user.format(user=real_user), "w").close()
+        with mock.patch.dict(codex_mod.MANAGED_PATHS, {sys.platform: [per_user]}), \
+                mock.patch.dict(os.environ, {"USER": "someone-else"}):
+            self.assertEqual(codex_mod.managed_config_found(), [per_user.format(user=real_user)])
+        with mock.patch.dict(os.environ):
+            os.environ.pop("USER", None)
+            with mock.patch.dict(codex_mod.MANAGED_PATHS, {sys.platform: [per_user]}):
+                self.assertEqual(codex_mod.managed_config_found(), [per_user.format(user=real_user)])
+        blocked = os.path.join(self.tmp, "blocked", "requirements.toml")
+        real_lstat = os.lstat
+
+        def fake_lstat(path, *a, **k):
+            if path == blocked:
+                raise PermissionError(13, "Permission denied", path)
+            return real_lstat(path, *a, **k)
+        with mock.patch.dict(codex_mod.MANAGED_PATHS, {sys.platform: [blocked]}), \
+                mock.patch.object(codex_mod.os, "lstat", fake_lstat):
+            found = codex_mod.managed_config_found()
+            self.assertEqual(found, [f"{blocked}（检查不了）"])
+            with self.assertRaises(BridgeError) as cm:
+                codex_mod.CodexAdapter({"bin": FAKE}).prepare_review(self.project)
+            self.assertEqual(cm.exception.code, "review_isolation_unavailable")
+
+    def test_codex_isolation_receipt_separates_verified_and_requested(self):
+        rc, ev = self.send()
+        iso = ev[0]["isolation"]
+        self.assertEqual(iso["verified"], ["mcp_servers", "no_managed_config"])
+        self.assertIn("web_search", iso["requested"])
+        self.assertEqual(iso["telemetry"], "disabled")
+
+    def test_test_review_template_only_in_testing_mode(self):
+        """验收探针用的开场白替换：只在 AGENT_BRIDGE_TESTING=1 时生效，只换文字，隔离参数照旧。"""
+        from agent_bridge.adapters.codex import ISOLATION_OFF
+        tpl = os.path.join(self.tmp, "probe-preamble.md")
+        with open(tpl, "w", encoding="utf-8") as fh:
+            fh.write("PROBE-PREAMBLE {{worker}}\n{{request}}\n")
+        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
+                              env={"AGENT_BRIDGE_TEST_REVIEW_TEMPLATE": tpl})
+        self.assertEqual(rc, 0, ev)
+        self.assertTrue(ev[0]["test_template"])
+        with open(os.path.join(ev[0]["run_dir"], "rounds", "01", "prompt.md"), encoding="utf-8") as fh:
+            self.assertTrue(fh.read().startswith("PROBE-PREAMBLE codex"))
+        for flag in ISOLATION_OFF:
+            self.assertIn(flag, self.calls()[0]["argv"])
+        rc, ev = self.run_cli("send", "--new", "--project", self.project, "--request-file", self.req,
+                              "--host-session", "s2",
+                              env={"AGENT_BRIDGE_TEST_REVIEW_TEMPLATE": tpl, "AGENT_BRIDGE_TESTING": "0"})
+        self.assertEqual(rc, 0, ev)
+        self.assertNotIn("test_template", ev[0])
+        with open(os.path.join(ev[0]["run_dir"], "rounds", "01", "prompt.md"), encoding="utf-8") as fh:
+            self.assertNotIn("PROBE-PREAMBLE", fh.read())
+        # 临时目录以外的文件不认（正式环境误继承变量时也不生效）
+        outside_tmp = os.path.join(self.project, "probe-preamble.md")
+        shutil.copy(tpl, outside_tmp)
+        with mock.patch.object(tempfile, "gettempdir", return_value=os.path.join(self.tmp, "elsewhere")), \
+                mock.patch.dict(os.environ, {"AGENT_BRIDGE_TESTING": "1", "AGENT_BRIDGE_TEST_REVIEW_TEMPLATE": tpl}):
+            from agent_bridge import core
+            self.assertIsNone(core._test_review_template())
+        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_TESTING": "1", "AGENT_BRIDGE_TEST_REVIEW_TEMPLATE": tpl}):
+            self.assertEqual(core._test_review_template(), os.path.realpath(tpl))
 
     def test_success_receipt_has_no_error_fields(self):
         rc, ev = self.send()
@@ -301,7 +440,9 @@ class Bridge(unittest.TestCase):
         old = os.environ.get("FAKE_CODEX_MODE")
         os.environ["FAKE_CODEX_MODE"] = "ok"
         try:
-            res = CodexAdapter({"bin": FAKE}).run_round(req)
+            adapter = CodexAdapter({"bin": FAKE})
+            adapter.prepare_review(self.project)
+            res = adapter.run_round(req)
         finally:
             if old is None:
                 os.environ.pop("FAKE_CODEX_MODE", None)
@@ -489,7 +630,8 @@ class DeepSeekViaOpenCode(Bridge):
         self.assertIn(f'sandbox_workspace_write.writable_roots=["{tmp}"]', run)
         for flag in ("sandbox_workspace_write.exclude_tmpdir_env_var=true", "sandbox_workspace_write.exclude_slash_tmp=true",
                      "sandbox_workspace_write.network_access=false", "features.plugins=false", "features.apps=false",
-                     "features.hooks=false", "mcp_servers={node_repl={enabled=false},computer-use={enabled=false}}"):
+                     "features.hooks=false", 'web_search="disabled"', "notify=[]",
+                     "mcp_servers={node_repl={enabled=false},computer-use={enabled=false}}"):
             self.assertIn(flag, run)
         req.native_session_id = "sid"
         run2 = adapter.build_cmd(req)

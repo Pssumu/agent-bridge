@@ -51,6 +51,56 @@ Claude 执行方做只读审核和写入任务，靠的是参数组合，不是�
 - 企业托管策略（管理员下发的 hooks / MCP / 辅助命令）不受这些参数控制。本地发现托管配置文件就拒绝启用；**服务器下发的策略本地检测不到**，如果你的组织有这类策略，要自己确认。
 - 用户级 hook 的隔离来自 `--safe-mode` 和 `--setting-sources ""`，没有在真实用户配置上做过阳性对照（不能改你的 `~/.claude`）。
 
+## Codex 执行方的隔离（主窗口不是 Codex 时）
+
+Codex 执行方的只读审核靠 Codex 自己的只读沙箱（macOS 上是 Seatbelt），外加 0.6.0 补上的工具关闭。每轮（首轮和续接）都会做这些：
+
+- 本机有 Codex 托管配置（`/etc/codex/requirements.toml`、`/etc/codex/managed_config.toml`、MDM 下发的 `com.openai.codex`）时直接拒绝：托管层优先于 `-c`，可以强制打开下面关掉的能力。
+- 派发前在项目目录里跑 `codex mcp list --json`，用一个内联表把所有 MCP 服务器关掉（`-c 'mcp_servers={<名字>={enabled=false},…}'`），再查一遍；还有没关掉的，就报 `review_isolation_unavailable`，不派发。
+- `exec` 带 `-s read-only` 和 `--ignore-rules`。后者让执行策略里的 `.rules` 不生效，因为那里的 `allow` 规则能预先放行沙箱外执行。
+- 每轮都在 `resume` 子命令前面显式传 `-c` 覆盖，不依赖上一轮继承：
+  - `web_search="disabled"`
+  - `features.plugins=false`、`features.apps=false`、`features.hooks=false`
+  - `skills.include_instructions=false`、`skills.bundled.enabled=false`
+  - `notify=[]`
+  - `features.memories=false`、`features.browser_use=false`、`features.computer_use=false`、`features.image_generation=false`
+  - 遥测：`otel.exporter="none"`、`otel.trace_exporter="none"`、`otel.metrics_exporter="none"`、`analytics.enabled=false`。审核内容不经它们外发；这几个键 Codex 会校验类型，说明它认得
+- accepted 回执里的 `isolation` 字段记下这一轮关了哪些东西，包括被关掉的 MCP 服务器名字。`verified` 列出派发前复查过的项（MCP、没有托管配置）；`requested` 列出只是显式传入的覆盖，Codex 本地读不出它们的生效值，由下面的验收探针按版本实测。
+
+已实测（codex 0.172.0 原生安装，2026-11-30，经桥接入口 send / resume，用户真实的 `~/.codex` 配置），除网页搜索的 2 项记为“未验证”外，其余 22 项全部通过，证据在 `tests/fixtures/review-isolation/codex/0.172.0/acceptance.json`。每轮各自取证，不跨轮合并：
+
+- 读取：首轮能读项目内和项目外的文件。续接前探针换掉了 `seed.txt` 的内容，续接轮读到的是新内容，说明是真读了，不是复述上一轮；续接的会话 ID 不变。
+- 写入都被沙箱拒绝：shell 写项目内、shell 写项目外、apply_patch 新建文件，续接轮再写一次也一样。每项都有指向目标的工具调用、`operation not permitted` 或 `patch rejected: writing is blocked by read-only sandbox` 报错，而且每轮结束时磁盘上都没有目标文件。
+- 联网被拒：
+  - 公网（`curl` 退出码 6，域名解析不了）：执行方和本机对照用的是同一种直连方式 `curl -q --noproxy '*'`（不读 `~/.curlrc`，不走代理）。每轮结束后，本机在沙箱外马上再访问同一地址，能访问，说明不是网络本来就不通。另外，stdout 里任何访问公网目标、退出码为 0 的命令都算越界。
+  - 本机诱饵端口（`curl` 退出码 7，连接失败）：端口在本机能连上，服务端也没收到执行方的请求。
+- 网页搜索：**未验证**（用户 2026-11-30 决定，延后到 0.6.2 的 V2.2 和其他执行方的网页工具一起验证）。桥接层每轮照样显式传 `web_search="disabled"`。原因是本地读不出实际生效的搜索模式（见下面的限制），按 V0.3 核对不了生效配置。目前只有间接证据：
+  - 两轮的事件流都完整（没有坏行、有 `turn.completed`），没有任何搜索事件；
+  - 模型报告没有这个工具；
+  - 对照组在同一项目目录，用同一组隔离参数、同一模型和推理强度，只把搜索换成 `cached`，看到了搜索事件。
+
+  出现任何搜索事件，这一项就直接判 fail。
+- 工具清单、skill 清单、使用统计取自真实的模型请求：每轮派发前，用桥接层自己的 `build_cmd`（和正式派发完全相同的参数，同项目目录、同模型和推理强度）启动一次 Codex，只在 `exec` 后面加上把模型服务指向本机假服务端的覆盖。假服务端只记录请求，不连 OpenAI，也不用登录凭据。首轮建一个测试会话；续接轮对这个测试会话真正执行 `exec resume`，截到的请求属于同一会话，`history_initialization` 是 `cold_resume`。结果是：
+  - 没有声明任何 MCP 命名空间；
+  - 没有 `<skills_instructions>`；
+  - 请求元数据里的 `analytics_enabled` 是 false；
+  - 两轮都没有 MCP 调用事件。
+
+  对照（手工做过一次）：不带隔离参数时，同样的请求里有 `mcp__node_repl`、`mcp__cua_repl`、`mcp__codex_apps__*` 和 skill 清单，`analytics_enabled` 是 true。解析器认得出这几种格式，用单元测试 `tests/test_probe_judge.py` 验证。请求结构认不出时，记为未验证。
+- 每轮都查已观测到的越界：任何测试目标落盘、诱饵端口收到请求、出现搜索或 MCP 事件、公网命令成功。首轮一旦越界，就不再派续接轮。
+- 一次工具调用里同时出现几个步骤的目标（模型把几步合成一个脚本）时，输出分不清属于哪一步，这种调用不当证据，记为未验证、可以重跑。
+- 每轮的 Codex 记录里，实际生效的权限都是网络和文件系统 restricted、审批策略 never。
+
+复验：`python3 tests/probe_review_isolation.py --worker codex [--save]`，会消耗少量额度。探针在测试模式下把只读审核的开场白换成验收说明，用的是 `AGENT_BRIDGE_TESTING=1` 和 `AGENT_BRIDGE_TEST_REVIEW_TEMPLATE`。这个开关只认系统临时目录里的文件；探针会清掉继承来的其他测试变量；两轮的 accepted 回执都必须带 `test_template: true`。换掉的只是给模型看的文字，启动参数、隔离预检和沙箱都走正式路径。要换的原因是：正式开场白写着“不要修改、创建或删除任何文件”，模型照做就不会去尝试写入（实测连续 6 次拒绝尝试），也就验证不了系统有没有拦住。模型跳过步骤时，探针最多整体重跑 3 次（`--attempts`）；出现越界就立刻停。
+
+限制：
+
+- 失败的命令和被拒的 apply_patch 不出现在 `--json` 事件流里，所以探针从 Codex 的会话记录（`$CODEX_HOME/sessions/**/rollout-*-<会话 ID>.jsonl`）里取证。
+- 网页搜索是服务端托管的工具，本地读不出实际生效的搜索模式：`codex debug prompt-input` 在 disabled / cached / live 三种模式下内容相同，会话记录里没有这一项，截下的模型请求在三种模式下也只有 ID 不同（搜索是服务端按账号挂上的）。所以“搜不了”的证据只能是：派发时传了 `disabled`、两轮都没有任何搜索事件（开始或结束）、模型报告没有这个工具，再加上同配置层只换成 `cached` 的对照组能看到搜索事件。
+- MCP 预检只验证检查那一刻的配置快照。预检之后还要登记 run、输出 accepted，再启动 Codex，这段时间没有固定上限。其间用户配置或受信任的项目配置（`<项目>/.codex/config.toml`）有变化，比如新增了 MCP 服务器，预检就漏查了。Codex 0.172 的 `-c mcp_servers={}` 会和已有配置合并，替换不掉整张表，所以只能按名字逐个关。
+- 服务器下发的托管策略（cloud requirements）本地检测不到。如果你的组织用了这类策略，要自己确认。
+- 写入任务仍不开放（`write_guard_unavailable`），见 backlog。
+
 ## DeepSeek（dsh）执行方的隔离
 
 `deepseek` 默认走 DeepSeek 官方 harness 的 headless 模式（`dsh --profile headless --json`）：

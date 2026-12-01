@@ -94,7 +94,7 @@ class Phase1(unittest.TestCase):
         if not os.path.exists(log):
             return []
         with open(log, encoding="utf-8") as fh:
-            return [json.loads(line) for line in fh]
+            return [c for c in map(json.loads, fh) if not c.get("mcp_list")]   # 不含派发前的 `mcp list` 查询
 
     def sessions(self):
         path = os.path.join(self.data, "sessions.json")

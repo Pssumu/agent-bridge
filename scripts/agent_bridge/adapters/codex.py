@@ -13,14 +13,21 @@ import subprocess
 import sys
 
 from ..errors import BridgeError
-from .base import Adapter, RoundRequest, RoundResult, WritePrep
+from .base import Adapter, ReviewPrep, RoundRequest, RoundResult
 from .runner import run_stream
 from .spec import AdapterSpec, TaskSpec, VersionPolicy
 
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+SANDBOX_EXEC_EXIT = 71   # sandbox-exec 套不上沙箱时的退出码（EX_OSERR）
+SANDBOX_APPLY_FAILED = "sandbox_apply: Operation not permitted"
+# 只给测试用：AGENT_BRIDGE_TESTING=1 时才允许把 sandbox-exec 换成假的，避免继承来的变量改变生产行为
+TEST_SANDBOX_ENV = "AGENT_BRIDGE_SANDBOX_EXEC"
 
-# sandbox-exec 的位置、退出码和测试替换规则与写入保护共用（见 seatbelt.py）
-from ..seatbelt import (SANDBOX_APPLY_FAILED, SANDBOX_EXEC, SANDBOX_EXEC_EXIT, TEST_SANDBOX_ENV,  # noqa: E402,F401
-                        sandbox_exec_path)
+
+def sandbox_exec_path():
+    if os.environ.get("AGENT_BRIDGE_TESTING") == "1" and os.environ.get(TEST_SANDBOX_ENV):
+        return os.environ[TEST_SANDBOX_ENV]
+    return SANDBOX_EXEC
 
 
 def probe_nested_sandbox():
@@ -96,9 +103,8 @@ def codex_models():
     return models, default_model, default_effort
 
 
-WRITE_FEATURES_OFF = ("features.plugins=false", "features.apps=false", "features.hooks=false")
 
-# 只读审核和写入任务共用的隔离参数（0.6.0 V0.2，在 codex-cli 0.172.0 上核对）。每轮都显式写在 resume 前面，
+# 只读审核的隔离参数（0.6.0 V0.2，在 codex-cli 0.172.0 上核对）。每轮都显式写在 resume 前面，
 # 不依赖用户配置或上一轮继承：
 # - 网页搜索：本地会话默认是缓存搜索，用户配置还可能是 indexed / live → 一律 disabled；
 # - 插件 / apps / hooks：插件里带浏览器、computer-use 等不受只读沙箱约束的工具；
@@ -107,7 +113,10 @@ WRITE_FEATURES_OFF = ("features.plugins=false", "features.apps=false", "features
 # - 浏览器 / computer-use / 生成图片 / 记忆：同样不在只读沙箱里，一并关闭；
 # - 遥测：OpenTelemetry 的日志 / trace / metrics 导出和使用统计都关掉，审核内容不经它们外发
 #   （0.172 会校验这几个键的类型，写错会启动失败，说明键名是它认的）。
-ISOLATION_OFF = WRITE_FEATURES_OFF + (
+ISOLATION_OFF = (
+    "features.plugins=false",
+    "features.apps=false",
+    "features.hooks=false",
     'web_search="disabled"',
     "skills.include_instructions=false",
     "skills.bundled.enabled=false",
@@ -122,13 +131,16 @@ ISOLATION_OFF = WRITE_FEATURES_OFF + (
     "analytics.enabled=false",
 )
 # 管理员下发的托管配置层（requirements.toml 的限制、托管 config、MDM）优先级高于 -c，可以强制打开上面关掉的能力。
-# 本地发现任意一个就拒绝只读审核和写入任务；服务器下发的 cloud requirements 本地检测不到（见 references/hosts.md）。
+# 本地发现任意一个就拒绝只读审核；服务器下发的 cloud requirements 本地检测不到（见 references/hosts.md）。
 MANAGED_PATHS = {
     "darwin": ["/etc/codex/requirements.toml", "/etc/codex/managed_config.toml",
                "/Library/Managed Preferences/com.openai.codex.plist",
                "/Library/Managed Preferences/{user}/com.openai.codex.plist"],
     "linux": ["/etc/codex/requirements.toml", "/etc/codex/managed_config.toml"],
 }
+
+
+REVIEW_REFUSED = "review_isolation_unavailable"
 
 
 def managed_config_found():
@@ -193,18 +205,10 @@ def mentions_sandbox_failure(event):
 
 
 class CodexAdapter(Adapter):
-    implement_commands = True   # 命令在 codex 自带的 workspace-write 沙箱里：不能联网，只能写批准的目录
     spec = AdapterSpec(
         id="codex", agent="codex", bin_names=("codex",),
         tasks={"review": TaskSpec("sandbox", "-s read-only -c approval_policy=never，--ignore-rules，关网页搜索 / 插件 / apps / "
-                                             "hooks / skill 清单 / notify / 遥测，内联表禁用全部 MCP（每轮都显式写，派发前复查）；有托管配置时拒绝"),
-               # 0.5.0 暂停（用户选方案 C，2026-11-28）：codex 0.172 自带的 workspace-write 只保护项目顶层 .git，
-               # 子目录仓库和项目内的 hooks 目录（如 .husky/）实测都能写，而且它能执行命令（git init 后写 hooks）。
-               # 下面的启动参数和 MCP 关闭逻辑保留并有测试，等能在运行时禁止写 git 元数据的后端验收后再开放。
-               "implement": TaskSpec("sandbox",
-                                     "（0.5.0 暂停）-s workspace-write -C <project>，writable_roots 只放本轮 tmp，"
-                                     "排除 TMPDIR 和 /tmp，关网络；关插件 / apps / hooks，内联表禁用全部 MCP（派发前复查）",
-                                     write_guard=None)},
+                                             "hooks / skill 清单 / notify / 遥测，内联表禁用全部 MCP（每轮都显式写，派发前复查）；有托管配置时拒绝")},
         reply_protocol="enforced_schema",
         # 低于 0.172.0（参数核对过的版本）拒绝，覆盖也放行不了；更新的发行线放行并提醒：
         # 只读来自 OS 沙箱，派发前还有嵌套沙箱预检（仅 macOS）
@@ -231,9 +235,9 @@ class CodexAdapter(Adapter):
 
     # ------------------------------------------------------------------ 隔离
 
-    def _mcp_servers(self, extra, cwd, code, what):
+    def _mcp_servers(self, extra, cwd):
         """用派发时的同一组参数、在项目目录里（项目层配置也算）读出生效的 MCP 服务器 [(名字, 是否启用)]。
-        读不出 → code（写入任务 write_guard_unavailable，只读审核 review_isolation_unavailable）。"""
+        读不出 → review_isolation_unavailable。"""
         try:
             p = subprocess.run([self.bin, *extra, "mcp", "list", "--json"], capture_output=True, text=True,
                                timeout=60, env=self.env(), stdin=subprocess.DEVNULL, cwd=cwd)
@@ -241,62 +245,36 @@ class CodexAdapter(Adapter):
         except (OSError, subprocess.SubprocessError, ValueError):
             data = None
         if not isinstance(data, list) or not all(isinstance(x, dict) and isinstance(x.get("name"), str) for x in data):
-            raise BridgeError(code, f"读不出 codex 生效的 MCP 配置，确认不了它们都已关闭，不派发{what}",
+            raise BridgeError(REVIEW_REFUSED, "读不出 codex 生效的 MCP 配置，确认不了它们都已关闭，不派发只读审核",
                               worker=self.name)
         return [(x["name"], x.get("enabled") is not False) for x in data]
 
-    def _isolate(self, cwd, code, what):
-        """关掉 ISOLATION_OFF 列出的能力之后读出生效的 MCP，用 TOML 内联表全部禁用（保留字面服务器名），
-        再用同一组参数复查一次都已禁用；任何一步确认不了就拒绝。返回 (参数, 被禁用的服务器名)。"""
+    def prepare_review(self, project_dir):
+        """只读审核（0.6.0 V0.2）：每轮重新确认。关掉 ISOLATION_OFF 列出的能力之后读出生效的 MCP，用 TOML 内联表
+        全部禁用（保留字面服务器名），再用同一组参数复查一次都已禁用；任何一步确认不了就报告该组合不可用、不派发。"""
         managed = managed_config_found()
         if managed:
-            raise BridgeError(code, f"发现 Codex 托管配置，托管层优先于桥接层的关闭参数，不派发{what}",
+            raise BridgeError(REVIEW_REFUSED, "发现 Codex 托管配置，托管层优先于桥接层的关闭参数，不派发只读审核",
                               worker=self.name, managed=managed)
         extra = isolation_args()
-        names = [name for name, _enabled in self._mcp_servers(extra, cwd, code, what)]
+        names = [name for name, _enabled in self._mcp_servers(extra, project_dir)]
         if names:
             extra += ["-c", "mcp_servers={" + ",".join(f"{toml_key(n)}={{enabled=false}}" for n in names) + "}"]
-            still = [name for name, enabled in self._mcp_servers(extra, cwd, code, what) if enabled]
+            still = [name for name, enabled in self._mcp_servers(extra, project_dir) if enabled]
             if still:
-                raise BridgeError(code, f"codex 还有 MCP 服务器关不掉，不派发{what}", worker=self.name, servers=still)
-        return extra, names
-
-    def prepare_review(self, project_dir):
-        """只读审核（0.6.0 V0.2）：与写入任务相同的关闭逻辑，每轮重新确认；关不掉就报告该组合不可用、不派发。"""
-        extra, names = self._isolate(project_dir, "review_isolation_unavailable", "只读审核")
+                raise BridgeError(REVIEW_REFUSED, "codex 还有 MCP 服务器关不掉，不派发只读审核", worker=self.name,
+                                  servers=still)
         self._review_args = extra
-        from .base import ReviewPrep
         return ReviewPrep(isolation=describe_isolation(names))
 
-    # ------------------------------------------------------------------ 写入任务
-
-    def prepare_write(self, data_dir, model, scope):
-        """写入任务：同一套关闭逻辑（见 _isolate），再加 workspace-write 的写入范围参数。"""
-        extra, _names = self._isolate(scope.get("project"), "write_guard_unavailable", "写入任务")
-        self._write_args = [
-            "-s", "workspace-write",
-            "-c", f"sandbox_workspace_write.writable_roots=[{toml_string(scope['tmp'])}]",   # 只放本轮 tmp（整体替换）
-            "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-            "-c", "sandbox_workspace_write.network_access=false",
-            *extra,
-        ]
-        return WritePrep()
-
     def build_cmd(self, req: RoundRequest):
-        if req.task == "implement":
-            mode = getattr(self, "_write_args", None)
-            if not mode:
-                raise RuntimeError("写入任务没有经过 prepare_write")
-        else:
-            extra = getattr(self, "_review_args", None)
-            if not extra:
-                raise RuntimeError("只读审核没有经过 prepare_review")
-            mode = ["-s", "read-only", *extra]
+        extra = getattr(self, "_review_args", None)
+        if not extra:
+            raise RuntimeError("只读审核没有经过 prepare_review")
         cmd = [
             self.bin, "exec",
             *ISOLATION_FLAGS,
-            *mode,
+            "-s", "read-only", *extra,
             "-C", req.project_dir,
             "-c", 'approval_policy="never"',
             "-c", 'approvals_reviewer="user"',

@@ -2,7 +2,7 @@
 """用真实 CLI 采集事件流样本（首轮 + 续接），脱敏后存进 tests/fixtures/<adapter>/<版本>/。
 
 会消耗少量额度，只在执行方升级、或需要新样本时手动运行：
-    python3 tests/capture_fixtures.py codex claude deepseek deepseek-oc
+    python3 tests/capture_fixtures.py codex claude deepseek
     python3 tests/capture_fixtures.py --smoke codex ...   # 只跑一遍确认能用，不保存样本
 
 参数是配置里的执行方名（读 ~/.config/agent-bridge/config.json，或 AGENT_BRIDGE_CONFIG）。

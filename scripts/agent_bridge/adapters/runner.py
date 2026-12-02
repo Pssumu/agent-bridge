@@ -136,10 +136,6 @@ def run_stream(req, cmd, env, on_event):
     """启动执行方并跑完一轮，返回 StreamRun。父进程被中断时，停止执行方、记好终止状态后原样抛出
     （终止状态同时写进 req.observed，供调用方在中断路径里记录）。"""
     run = StreamRun(req)
-    guard = getattr(req, "guard", None)
-    if guard is not None:   # 写入保护：命令外面套一层（如 sandbox-exec），TMPDIR 等指向本轮私有 tmp
-        cmd = guard.wrap(cmd)
-        env = guard.env(env)
     limits = dict(DEFAULT_LIMITS, **(getattr(req, "limits", None) or {}))
     events = queue.Queue(maxsize=QUEUE_MAX)
     done = {"stdout": threading.Event(), "stderr": threading.Event()}
@@ -161,13 +157,10 @@ def run_stream(req, cmd, env, on_event):
     out = open(req.stdout_path, "wb")
     err = open(req.stderr_path, "wb")
     try:
-        pre_spawn = getattr(req, "pre_spawn", None)
-        if pre_spawn:
-            pre_spawn()   # 例如写入任务最后复核可写目录：抛异常 → 不启动
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=req.project_dir, env=env, start_new_session=True,
-            close_fds=True,   # 系统沙箱管不到已经打开的描述符：除了三个管道，什么都不传给执行方
+            close_fds=True,   # 除了三个管道，什么描述符都不传给执行方
         )
     except BaseException:
         out.close()

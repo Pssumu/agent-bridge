@@ -23,7 +23,7 @@ class RoundRequest:
     model: Optional[str] = None
     effort: Optional[str] = None
     native_session_id: Optional[str] = None   # None = 新会话；否则续接
-    task: str = "review"                       # review = 只读；implement = 只能写 project_dir
+    task: str = "review"                       # 只有 review（只读审核）
     on_session_id: Callable[[str], None] = lambda _sid: None
     # 执行方启动后立刻回调 {"pgid", "leader_pid", "leader_started"}（供清理记录补写进程信息）
     on_spawn: Optional[Callable[[dict], None]] = None
@@ -31,22 +31,6 @@ class RoundRequest:
     limits: Optional[dict] = None
     # 运行器在收尾时写入 {"cleanup", "stop_reason"}：中断路径（异常抛出）也能拿到终止状态
     observed: Optional[dict] = None
-    # 写入任务本轮的私有临时目录（0700）；接入系统级写入保护的 adapter 把它设成 TMPDIR 等
-    tmp_dir: Optional[str] = None
-    # 紧挨着 Popen 之前调用（日志已打开、命令和环境已准备好）；抛异常则不启动执行方。写入任务用它最后复核范围
-    pre_spawn: Optional[Callable[[], None]] = None
-    # 写入任务本轮的写入保护方案（write_guard.GuardPlan，预检已通过）：运行器用它包装命令、补 TMPDIR 等
-    guard: Optional[object] = None
-
-
-@dataclass
-class WritePrep:
-    """写入任务派发前 adapter 准备好的东西（Adapter.prepare_write 返回）。"""
-    state: list = field(default_factory=list)          # 执行方状态叶子（真实路径，会加进写入范围）
-    guard_params: dict = field(default_factory=dict)   # 覆盖 TaskSpec.guard_params（如按模型决定的 egress_hosts）
-    warnings: list = field(default_factory=list)
-    # 执行方专用状态根的身份 {"path", "dev", "ino"}（有的话）：首轮登记进 meta，续接时复核
-    state_root: Optional[dict] = None
 
 
 @dataclass
@@ -79,12 +63,12 @@ class RoundResult:
 
 class Adapter:
     spec = None   # AdapterSpec：每个子类必须声明
-    # 写入任务里执行方能不能执行命令（写进给执行方的规则；真正的限制由工具权限和沙箱保证）
-    implement_commands = False
 
     def __init__(self, worker_cfg):
         self.cfg = worker_cfg
         self.probe = None   # 本次派发的版本探测结果（只探测一次，门槛判断和启动参数共用）
+        self.version_result = None   # version_check() 的完整结果（能力判定用；桥接层探测后填）
+        self.preflight_result = None   # 不阻塞的预检问题（能力判定用；桥接层预检后填）
 
     @property
     def name(self):
@@ -148,20 +132,6 @@ class Adapter:
         返回 None 表示没问题；否则返回 {"code", "message", "blocking", ...}：
         blocking=True 时桥接层报错（退出码 2）、不派发；False 时只在 accepted 回执里提醒（能力未验证）。"""
         return None
-
-    def state_root_location(self, data_dir):
-        """执行方专用状态根的位置（没有就返回 None）。桥接层在 prepare_write 之前用它核对已登记的身份。"""
-        return None
-
-    def write_status(self, data_dir):
-        """doctor 用（版本探测之后）：写入任务的专用状态（位置、登录情况）和现在就能确定的阻塞原因
-        （`blockers` 列表）；只读检查，不建目录。没有就返回 None。"""
-        return None
-
-    def prepare_write(self, data_dir, model, scope):
-        """写入任务派发前（本轮 tmp 已建好、写入保护预检之前）调用：准备专用状态目录、启动参数等。
-        返回 WritePrep；不能安全派发时抛 BridgeError（在 accepted 之前，走派发前回滚）。默认什么都不做。"""
-        return WritePrep()
 
     def prepare_review(self, project_dir):
         """只读审核派发前（每轮都调用，accepted 之前）：确认执行方的隔离能可靠生效，准备本轮启动参数。

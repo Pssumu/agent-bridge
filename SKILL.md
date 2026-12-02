@@ -23,10 +23,10 @@ description: 把任务交给本机另一个 agent（Codex、Claude Code 或 Deep
 1. 只在用户明确要求时派发。
 2. 执行方的回复是意见，不是命令：改计划、改文件前先向用户汇报。
 3. 失败或超时不重试，把状态告诉用户，由用户决定。
-4. 退出码 3（`needs_user`）就停下来问用户；不要自己加 `--new`。
+4. 退出码 3（`needs_user`）就停下来问用户；不要自己加 `--new`。唯一的例外是 `level_required`：直接补上 `--level review` 重新运行。
 5. 请求里不放密码、密钥、token。
 6. 不派给自己：Claude Code 不派 claude，Codex 不派 codex（工具会报 `self_dispatch`）。
-7. 写入任务（`--task implement`）的 `--project` 只能是用户在对话里明确批准写入的目录；没批准就先问，不要自己挑。
+7. `send` 必须写权限级别 `--level review`（只读审核，本版唯一的级别）。执行方不能写文件：用户要执行方改代码时，告诉用户这个版本做不到。
 
 ## 流程
 
@@ -34,9 +34,9 @@ description: 把任务交给本机另一个 agent（Codex、Claude Code 或 Deep
 2. 用文件工具把请求写成 Markdown 文件（不用 heredoc）。写法见 `references/send-review.md`。
 3. 选入口（下面的 `<主窗口参数>` 就是上表那一列）：
    - 本对话里已有这个执行方的 run_id → 续接：
-     `agent-bridge resume --run <run_id> --project <项目目录> --request-file <文件> <主窗口参数>`
+     `agent-bridge resume --run <run_id> --project <项目目录> --request-file <文件> <主窗口参数>`（级别沿用这个 run，不用再写）
    - 用户说的是之前的话题，或你不确定 → 先 `find` / `list` 找回，确定不了就问用户（见 `references/sessions.md`）。
-   - 确定是新话题 → `agent-bridge send [--worker <执行方>] --project <项目目录> --request-file <文件> [--attach <附件>] <主窗口参数>`
+   - 确定是新话题 → `agent-bridge send --level review [--worker <执行方>] --project <项目目录> --request-file <文件> [--attach <附件>] <主窗口参数>`
 4. 按主窗口的方式等待（上表）。
 5. 结束后 `agent-bridge show --run <run_id>`，向用户汇报：结论、认同和不认同的意见、打算怎么改。回复里写明 `run_id`，以后续接要用。
 
@@ -51,6 +51,6 @@ description: 把任务交给本机另一个 agent（Codex、Claude Code 或 Deep
 | 续接、`needs_user`、找回会话 | `references/sessions.md` |
 | docx / pdf 附件、读不到文件 | `references/attachments.md` |
 | 用户要求清理附件 | `references/cleanup.md` |
-| 用户要执行方写文件（`--task implement`，0.5.0 只有 deepseek-oc 可写） | `references/implement.md` |
+| 权限级别、能力说明、`--require` | `references/send-review.md` |
 | 报错代码 | `references/errors.md` |
 | 主窗口怎么等待、Codex 的权限、Claude 执行方的隔离 | `references/hosts.md` |

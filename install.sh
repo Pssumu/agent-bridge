@@ -48,14 +48,20 @@ check_tools() {
       printf '%s' "$detected" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-names = {"ok": "已验证", "unverified": "未验证的版本", "probe_failed": "读不到版本"}
+# 版本门槛（能不能派发）和能力证据（doctor 的能力说明，只认验收时的确切版本）分开写，免得两边说法对不上
+names = {"ok": "版本可用", "unverified": "未验证的版本，默认不派发", "probe_failed": "读不到版本"}
 for kind in d.get("workers_supported_now", []):
     info = d["agents"].get(kind)
     if not info:
         print("%-8s %-12s %s" % ("agent", kind, "未安装（选装）"))
         continue
     v = info.get("version") or {}
-    state = "比已验证的版本新" if v.get("newer") else names.get(v.get("status"), "")
+    state = "比已验证的发行线新，派发时会提醒" if v.get("newer") else names.get(v.get("status"), "")
+    ev = info.get("capability_evidence") or {}
+    if v.get("status") == "ok" and ev.get("verified_on"):
+        where = "%s %s / %s" % (ev["verified_on"], "、".join(ev.get("platforms") or []), "、".join(ev.get("arches") or []))
+        state += "；能力证据：" + ("与验收环境一致（按 %s 验收；沙箱预检以 doctor 为准）" % where if ev.get("current") else
+                                   "和验收环境不一致（按 %s 验收），doctor 里显示未验证" % where)
     print("%-8s %-12s %s（%s） %s" % ("agent", kind, v.get("version") or "?", state, info["bin"]))
 '
     else
@@ -64,7 +70,7 @@ for kind in d.get("workers_supported_now", []):
   else
     row skip agents "需要 Python 3.9+ 才能列出执行方"
   fi
-  if command -v node >/dev/null; then row agent node "$(node --version)"; else row agent node "未安装（用 npm 装 Codex / OpenCode 时才需要）"; fi
+  if command -v node >/dev/null; then row agent node "$(node --version)"; else row agent node "未安装（用 npm 装 Codex / Claude Code 时才需要）"; fi
   [ $missing -eq 0 ] && echo "总结：必需项齐全，可以运行 ./install.sh" || echo "总结：有必需项缺失，见上面的 missing"
   return $missing
 }

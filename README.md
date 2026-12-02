@@ -1,63 +1,30 @@
 # agent-bridge
 
-**当前版本：0.6.0**
+**当前版本：0.6.1**
 
 在一个 agent（**主窗口**）里聊天时，把任务交给本机另一个 agent（**执行方**），并在同一对话里拿回结构化结果。它像一个本机信箱：主窗口写好请求、派出去、等执行方交差，再把回复汇报给你；同一话题可以多轮续接同一个执行方会话。
 
-> **平台说明：写入任务只适用于 macOS。**
-> 0.5.0 的写入保护靠 macOS 内核的 **Seatbelt 沙箱**（`sandbox-exec`）强制执行。Linux 没有 Seatbelt，只能做只读审核；不支持 Windows。保护装不上时直接拒绝派发，绝不退回无保护运行。
+> **0.6.1 起只有只读审核。** 执行方能读你有权限读的文件，不能写。0.4.0–0.6.0 的写入任务（经 OpenCode）已经移除，以后改由 DeepSeek 官方 harness（dsh）自己的沙箱承担写入，验收通过后再开放。
 
 ## 功能一览
 
 | 功能 | 说明 |
 |---|---|
 | 两个主窗口 | Claude Code、Codex 都能当主窗口，可同时启用，共用一份 skill、配置和数据目录，记录互不干扰。在 Claude 里派 Codex / DeepSeek，在 Codex 里派 Claude Code / DeepSeek；不会派给自己 |
-| 四个执行方 | `codex`（Codex CLI）、`claude`（Claude Code）、`deepseek`（DeepSeek 官方 harness `dsh`）、`deepseek-oc`（DeepSeek 经 OpenCode） |
-| 只读审核 `review` | 所有执行方都支持：读整台电脑上你有权限读的文件，不能写。回复按固定格式返回（结论、问题清单等），桥接层校验 |
-| 受限写入 `implement` | 读不限，写只限你批准的一个目录，由 Seatbelt 强制（详见下一节）。0.5.0 只开放 `deepseek-oc` |
+| 三个执行方 | `codex`（Codex CLI）、`claude`（Claude Code）、`deepseek`（DeepSeek 官方 harness `dsh`） |
+| 只读审核 `--level review` | 读整台电脑上你有权限读的文件，不能写。回复按固定格式返回（结论、问题清单等），桥接层校验 |
+| 能力说明 | `doctor` 和每轮回执都给出一行能力说明（能读什么、哪些工具关闭、哪些还没验证），同一套判定；用 `--require` 提出的能力要求不满足就拒绝，不悄悄降级 |
 | 多轮续接 | `resume` 接着同一个执行方会话继续；`find` / `list` 按主窗口会话找回旧话题；找不回、或同一项目最近有别的对话时先问你（退出码 3），不会自动新开 |
 | 附件 | docx 用 pandoc 转成 Markdown（保留修订和批注），md / txt / csv / json 等直接复制，pdf 传原路径；派发前先检查能不能读 |
-| 结构化回执 | 每轮保存请求、提示词、原始输出和回复；`show` 查看。写入任务另有实测的文件变化清单（新增 / 修改 / 删除） |
+| 结构化回执 | 每轮保存请求、提示词、原始输出和回复；`show` 查看 |
 | 安全底线 | 只在你明确要求时派发；失败、超时不自动重试；执行方的意见先汇报给你，不直接照改；请求里不放密钥 |
 | 运维 | `setup` 首次设置，`doctor` 检查环境和每个执行方能做什么，`clean` 清理附件副本，`release` 解除清理记录 |
 
 核心机制参考 [Orca](https://github.com/stablyai/orca)（MIT 许可证）的 agent 协作方式：“信箱 → 开场白 → 叫醒 → 交差”，对应关系见 [docs/design.md](docs/design.md)。
 
-## 0.5.0：写入任务与 Seatbelt 沙箱
-
-0.5.0 重做了写入任务。目标是：执行方能改你指定目录里的代码，但碰不到这个目录以外的东西，而且这件事由操作系统内核保证，不靠执行方自觉。
-
-**适用范围（全部满足才能派发）**
-
-- macOS（有 `sandbox-exec`），Apple Silicon（arm64）；
-- 执行方 `deepseek-oc`，OpenCode 1.19.6，`deepseek/…` 模型；
-- 你本人已在 agent-bridge 专用的 opencode 状态目录里登录过（`doctor` 的 `write_state.logged_in`）。
-
-其他执行方：Claude Code 的写入任务计划在 0.5.1 开放；Codex 暂停（它自带的沙箱只保护顶层 `.git`，又能执行命令）；dsh 以后再开放。这些执行方在 0.5.0 里只做只读审核。
-
-**保护了什么**
-
-- **只能写三个地方**：你批准的 `--project` 目录、本轮临时目录、opencode 自己的状态目录。项目外的文件改不了，内核直接拒绝。
-- **git 元数据不能写**：`.git`、hooks、配置文件、include 的配置、worktree 的 gitdir / commondir 都在拒写清单里；执行方停下后再比对一次，有变化或确认不了时回执带警告。
-- **不能执行命令、不能派子任务**：执行方没有 bash 等工具，只能读写文件（这一条由 opencode 的工具权限关闭，其余各条由 Seatbelt 和桥接层强制）。
-- **网络只连一个地方**：经桥接层的出站代理，只放行 `api.deepseek.com:443`。
-- **派发前预检**：沙箱套不上、目录里有和外面共用的硬链接、目录超过 30 万个文件、git 元数据保护不了、系统里有 opencode 托管配置——任何一项不满足都拒绝派发。
-- **写入任务全局串行**：同一个数据目录下同时只跑一个写入任务。
-
-可写目录不能是根目录、主目录或它们的上级，也不能是数据目录或在 git 元数据里面。完整说明和已知限制见 [references/implement.md](references/implement.md)。
-
-**各平台能做什么**
-
-| 平台 | 只读审核 | 写入任务 |
-|---|---|---|
-| macOS（Apple Silicon） | ✅ 全部执行方 | ✅ 仅 `deepseek-oc`，Seatbelt 强制 |
-| macOS（Intel） | ✅ 全部执行方 | ❌ 未验收 |
-| Linux | ✅ 全部执行方 | ❌ 没有 Seatbelt |
-| Windows | ❌ 不支持 | ❌ 不支持 |
-
 ## 安装
 
-必需：git、Python 3.9+，仅支持 macOS / Linux（写入任务只支持 macOS；不支持 Windows）。选装：各类 agent（Claude Code、Codex CLI、接 DeepSeek 的 [OpenCode](https://opencode.ai)），按需要装；docx 附件需要 [pandoc](https://pandoc.org)。
+必需：git、Python 3.9+，仅支持 macOS / Linux（不支持 Windows）。选装：各类 agent（Claude Code、Codex CLI、DeepSeek Harness），按需要装；docx 附件需要 [pandoc](https://pandoc.org)。能力说明里的实测证据来自 macOS / Apple Silicon，其他平台上显示为“未验证”。
 
 > **新设备部署：** 先读 [INSTALL.md](INSTALL.md)（所需工具清单、检查命令、官方安装方式，以及哪些步骤必须由用户本人完成）。agent 代为部署时，应先运行 `./install.sh --check`，把缺失的工具告诉用户并征得同意后再安装。
 
@@ -105,11 +72,13 @@
 在主窗口里直接说，例如“让 Codex 审一下这个计划”。agent 会写好请求、在后台派发、结束后汇报。也可以手动：
 
 ```bash
-agent-bridge send --project ~/proj --request-file plan.md --attach 大纲.docx
+agent-bridge send --level review --project ~/proj --request-file plan.md --attach 大纲.docx
 agent-bridge resume --run <run_id> --request-file round2.md
 agent-bridge show --run <run_id>
 agent-bridge list
 ```
+
+`send` 必须写权限级别 `--level review`（本版唯一的级别），不写会退出码 3；续接沿用 run 的级别。`agent-bridge doctor` 列出每个执行方能做什么。
 
 单次换模型：`--model gpt-6.2-sol --effort xhigh`。指定执行方：`--worker deepseek`（默认用这个主窗口的 `default_worker_by_host`，再退到全局 `default_worker`）。主窗口：`--host claude|codex`（见 SKILL.md）。
 
@@ -117,20 +86,29 @@ agent-bridge list
 |---|---|---|---|
 | codex | codex | Codex 系统级只读沙箱（`-s read-only`） | Codex 按 schema 强制输出 |
 | deepseek | dsh | DeepSeek 官方 harness 的 read-only 预设（macOS 上是 Seatbelt 系统沙箱，禁止一切写入）；另用 patch 关掉命令、联网、子 agent | 格式要求写进请求，桥接层校验，不合格记为失败 |
-| deepseek-oc | opencode | 临时只读 agent：默认全部拒绝，只放开 read/grep/glob/list；不是系统沙箱 | 同上 |
 | claude | claude | `--safe-mode` 等参数关闭 hooks / MCP / CLAUDE.md，只给 Read/Grep/Glob，`dontAsk` 拒绝其余；不是系统沙箱，见 `references/hosts.md` | `--json-schema` 强制输出 |
-
-写入任务（`--task implement`）只有 deepseek-oc 可用：桥接层给 opencode 套 Seatbelt，只能写 `--project`、本轮临时目录和它自己的状态目录，不能写 git 元数据，不能执行命令，网络只能经桥接层的出站代理连 `api.deepseek.com`。见 `references/implement.md`。
 
 ## 规则
 
 - 只在你明确要求时派发。
 - 只读：执行方可以读整台电脑上你有权限读的文件，但不能写。
-- 同一对话里，同一执行方 + 同一任务类型续接同一个执行方会话；找不回时先问你，不会自动新开。
+- 同一对话里，同一执行方续接同一个执行方会话；找不回时先问你，不会自动新开。
 - 每个话题属于发起它的主窗口，不能从另一个主窗口续接。
-- 写入任务（`--task implement`）只能写你批准的 `--project` 目录，由系统沙箱强制；保护装不上就拒绝，不会退回无保护运行。改了什么由 agent-bridge 实测核对。
 - 失败、超时不自动重试，由你决定。
 - 执行方的意见先汇报给你，不会直接照改。
+
+## 已知限制（0.6.1）
+
+| 限制 | 影响 | 安排 |
+|---|---|---|
+| 执行方不能写文件 | 只能做审核、复查、讨论；要执行方改代码时这个版本做不到 | 写入改由 dsh 自己的沙箱承担，验收后再开放（`docs/plans/backlog.md` L12） |
+| 能力证据只认验收时的确切版本、macOS、Apple Silicon | 执行方自动更新（例如 Claude Code）、或在 Intel Mac / Linux 上，能力说明全部显示“未验证”，`--require` 被拒；普通派发照常 | 0.6.2 用 `verify-worker` 让你自己复验新版本（V2.1）；其他平台见 backlog L17 |
+| Codex 只读审核的“网页工具”未验证 | 每轮都显式关闭网页搜索，但本地读不出是否真的生效 | 0.6.2 验证（V2.2）；在那之前需要查资料时，由主窗口查好再作为附件交给审核 |
+| Codex 只读审核的“执行命令”未验证 | 只读沙箱里命令工具还在：写文件和联网被沙箱拒绝，只读命令能跑，但还没作为一项能力验收，不能用 `--require exec` | 0.6.2 单独验收（V2.3） |
+| Codex 的 MCP 预检只看检查那一刻的配置 | 预检之后、Codex 启动之前改了配置（新增 MCP 服务器）会漏查 | 见 `references/hosts.md`；随 V2.1 的派发前复核一起看 |
+| 服务器下发的托管策略（Claude、Codex）本地查不到 | 组织下发的 hooks / MCP 等可能不受桥接层的关闭参数控制 | 有这类策略时你要自己确认；本地托管配置文件存在时直接拒绝 |
+| 按轮联网（`--network-rounds`）不支持 | 一律拒绝 | 0.6.3（V3.1、V3.2），有执行方通过读取边界验收才开放 |
+| 客户端审批弹窗没有接入 | 联网这类需要你单独授权的派发，目前没有由客户端弹窗把关的入口 | 0.6.3 的联网授权入口一起设计，并实测 Claude Code / Codex 的审批行为（V3.1） |
 
 ## 数据目录
 
@@ -141,7 +119,7 @@ agent-bridge list
     meta.json                     状态、执行方会话 ID、模型、轮次
     inputs/                       附件 Markdown 副本（可清理）
     rounds/NN/                    request.md prompt.md stdout.jsonl stderr.log reply.json reply.md
-  agent-state/opencode/           opencode 写入任务的专用状态（登录、会话数据库、日志），0700
+  agent-state/opencode/           （0.6.0 及更早）opencode 写入任务的专用状态；0.6.1 不再使用，可以自己删掉
 ```
 
 清理附件副本：`agent-bridge clean [--older-than 30d] [--run <id>] [--dry-run]`。只删 `inputs/`，记录和回执保留。
@@ -152,7 +130,28 @@ agent-bridge list
 python3 -m unittest discover -s tests -v
 ```
 
-使用假的 Codex / OpenCode / Claude（`tests/fake_*.py`），不消耗额度。
+使用假的 Codex / Claude / dsh（`tests/fake_*.py`），不消耗额度。
+
+## 从 0.6.0 升级到 0.6.1、回退
+
+0.6.1 做两件事：**移除写入任务和 OpenCode 执行方**，加上**权限级别和能力登记**。数据格式向后兼容（run 记录新增 `level`、`requirements`，每轮新增 `capabilities`），0.6.0 能 `list` / `show` 0.6.1 的记录。
+
+行为变化（升级前请知悉）：
+
+- **写入任务移除**：`--task implement`、OpenCode（`deepseek-oc`）执行方、外层 Seatbelt 写入沙箱和出站代理都删掉了。以后改由 DeepSeek 官方 harness（dsh）自己的沙箱承担写入，验收通过后再开放。
+- **旧记录只能查看**：之前的写入 run 和 OpenCode 的审核 run 仍能 `list` / `show` / `find`（`find` 里标为不可续接，也不会挡住新话题）；`resume` 报 `unsupported_task`，什么都不改。遗留的清理记录仍可 `release`。
+- **配置里的 OpenCode 执行方要处理**：`doctor` 会报出来，`send` 选到它时报 `unknown_adapter`，`setup --force` 也会拒绝并给出办法。二选一，都是一条命令：删掉（`agent-bridge setup --non-interactive --force --remove-worker deepseek-oc`，它是全局默认执行方时同一条命令里加 `--default-worker <另一个执行方>`）；或保留名字、改绑到 dsh（`agent-bridge setup --non-interactive --force --workers <原执行方名> --adapter <原执行方名>=dsh --bin <原执行方名>=<dsh 路径>`，三处写同一个名字；配置里只有这一个执行方时用这个）。详见 `references/setup.md`。改之前建议备份配置文件。
+- OpenCode 专用状态目录 `<数据目录>/agent-state/opencode` 里有你在那里登录时存的 DeepSeek API key，agent-bridge 不再使用它，也不会替你删；不需要就自己删掉。
+- **`send` 不写 `--level` 会退出码 3（`level_required`），什么都不派发**。本版只有 `--level review`。只写 `--task review` 不够。主窗口用的 skill（`SKILL.md`、`references/`）已同步，自己写的脚本要补上。`resume` 沿用 run 的级别，可以不写。
+- accepted 回执新增 `level` 和 `capabilities`（一行能力说明 + 每项状态）；`doctor` 的每个执行方新增 `levels`，和派发用同一套判定。能力状态是“可用 / 关闭 / 不支持 / 未验证”。
+- 能力要求用结构化参数提出：`--require <能力>`、`--network-rounds <N>`；不满足就退出码 3（`capability_unavailable`），不悄悄降级。要求记在 run 里，之后每轮续接都复核，续接去不掉。`--network-rounds` 本版一律不支持（0.6.3 开放）。
+- 能力证据按验收时的**确切版本**、平台（macOS）和架构（arm64）登记：执行方更新到同一发行线的新版本（例如 Claude Code 会自动更新）后，版本门槛照常放行，但能力说明里原本“可用”“关闭”的项都会显示“未验证”，用 `--require` 提出的要求会被拒绝；0.6.2 的 `verify-worker` 复验后恢复。
+- Codex 只读审核的能力说明里，“执行命令”和“网页工具”是“未验证”：Codex 的只读沙箱里命令工具仍在（写入和联网被沙箱拒绝），作为能力的验收在 0.6.2；网页搜索关闭的验证也在 0.6.2。
+- 安装不再需要 OpenCode；Node.js 只有 npm 装的旧版 Codex / Claude Code 启动器才需要。
+
+升级：做完和 0.5.0 相同的升级前检查（见下文，尤其确认没有正在运行的写入任务、没有未解除的清理记录）后 `./install.sh --mode copy --no-setup --force` → 按上面删掉配置里的 OpenCode 执行方 → `agent-bridge doctor`。
+
+回退到 0.6.0（tag：`v0.6.0`）：先做同样的检查，重新安装 0.6.0，再恢复备份的配置文件（要用回 deepseek-oc 写入的话，还要保留 `agent-state/opencode`）。0.6.0 不认 `--level`，要去掉这个参数；0.6.1 登记的能力要求（`requirements`）0.6.0 不会执行。
 
 ## 从 0.5.0 升级到 0.6.0、回退
 
@@ -192,7 +191,7 @@ python3 -m unittest discover -s tests -v
 - 新的派发前拒绝：目录里有和外面共用的硬链接、目录超过 30 万个文件、git 元数据保护不了、系统里有 opencode 托管配置。
 - 执行方停下后比对 git 元数据，有变化或确认不了时 final 带 `git_metadata_changed` / `git_metadata_unverified` 警告。
 - `doctor` 显示每个执行方的 `write_guard`（声明的保护后端）和 `implement`：`unavailable`（这个版本不开放）、`blocked`（现在就能确定派不出去，原因在 `write_state.blockers` 和 notes 里，例如不是 macOS、没登录）、`needs_project_check`（已知条件都满足，派发时还要按模型和可写目录预检，预检没过会留下 `not_dispatched` 的 run）。只有 `needs_project_check` 才把 implement 列进 `available_tasks`。
-- 已知限制见 `references/implement.md` 末尾。
+- 已知限制见 0.5.0 版的 `references/implement.md`（0.6.1 起这个文件随写入任务一起移除，看 tag `v0.5.0`）。
 
 升级前检查（升级和回退都要做）：
 

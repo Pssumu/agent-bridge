@@ -8,13 +8,13 @@
 
 import contextlib
 import copy
-import hashlib
 import json
 import os
 import secrets
 import shutil
 
-from . import convert, mailbox, write_guard, write_scope
+from . import capabilities, convert, mailbox, paths
+from .adapters import REMOVED_ADAPTERS
 from .adapters import get_adapter
 from .adapters.base import RoundRequest
 from .adapters.runner import CLEAN_STATES, group_state
@@ -23,7 +23,7 @@ from .identity import check_not_self, worker_agent
 from .errors import (EXIT_FAILED, EXIT_INTERRUPTED, EXIT_OK, BridgeError, LockBusy, NeedsUser, StorageError,
                      storage_error)
 from .fsutil import (atomic_write_json, atomic_write_text, file_lock, makedirs, now, now_iso, parse_iso,
-                     probe_writable, read_json)
+                     probe_writable)
 from .hosts import binding_hosts, default_host_warning, resolve_host, run_owner
 from .receipt import emit, render_reply_md
 from .sessions import SessionStore, binding_key, bindings_for, host_key
@@ -33,10 +33,9 @@ from .validate import validate
 TASKS = {
     "review": {"schema": "schemas/review.schema.json",
                "first": "review-preamble.md", "next": "review-followup.md"},
-    "implement": {"schema": "schemas/implement.schema.json",
-                  "first": "implement-preamble.md", "next": "implement-followup.md"},
 }
-SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
+# 历史记录里可能出现的任务类型（读绑定、find 用）：implement 是 0.4.0–0.6.0 的写入任务，0.6.1 移除，只能查看
+HISTORIC_TASKS = ("review", "implement")
 REPLY_MAX_BYTES = 2 << 20    # 回复文件读取上限
 
 
@@ -45,29 +44,6 @@ def _task_spec(task):
     if not spec:
         raise BridgeError("unknown_task", f"不支持的任务类型：{task}", supported=sorted(TASKS))
     return spec
-
-
-def _snapshot(root):
-    """记录目录里每个文件的大小和修改时间，用于核对执行方实际改了什么（不信任它的自述）。"""
-    snap = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        for name in filenames:
-            path = os.path.join(dirpath, name)
-            try:
-                st = os.lstat(path)
-            except OSError:
-                continue
-            snap[os.path.relpath(path, root)] = (st.st_size, st.st_mtime_ns)
-    return snap
-
-
-def _diff_snapshots(before, after):
-    return {
-        "added": sorted(set(after) - set(before)),
-        "modified": sorted(k for k in set(after) & set(before) if after[k] != before[k]),
-        "deleted": sorted(set(before) - set(after)),
-    }
 
 
 def _test_review_template():
@@ -142,7 +118,8 @@ def _check_adapter(adapter):
     if problems:
         raise BridgeError("worker_unavailable", "执行方不可用，请检查配置或重新 setup", problems=problems)
     warnings = []
-    version = adapter.version_check()   # 只探测一次：结果留在 adapter 上，启动参数也用它
+    version = adapter.version_check()   # 只探测一次：结果留在 adapter 上，启动参数和能力判定都用它
+    adapter.version_result = version
     if version["status"] == "blocked":
         p = version["probe"]
         raise BridgeError(version["code"], version["message"], adapter=adapter.name, version=p.version,
@@ -150,6 +127,7 @@ def _check_adapter(adapter):
     if version["status"] == "allowed":
         warnings.append(f"[{version['code']}] {version['message']}")
     problem = adapter.preflight()
+    adapter.preflight_result = problem if problem and not problem.get("blocking") else None
     if problem and problem.get("blocking"):
         # 例如主窗口的命令跑在 Seatbelt 沙箱里，执行方自己的只读沙箱套不上去：不派发，不浪费额度
         problem = dict(problem)
@@ -158,21 +136,92 @@ def _check_adapter(adapter):
     return warnings + ([f"[{problem['code']}] {problem['message']}"] if problem else [])
 
 
+def _level_lines(adapter):
+    """每个级别的一行能力说明（静态登记，不探测版本）：needs_user 回执里给主窗口转告用户。"""
+    return {lv: capabilities.assess(adapter, lv, static=True)["line"] for lv in capabilities.LEVELS}
+
+
+def _send_level(args, adapter, worker):
+    """send 必须显式指定权限级别（--level）：没指定就 needs_user（退出码 3），不默认、不自动放宽。
+    --task 是旧参数，给了就必须和级别对应。返回 (级别, 任务类型)。"""
+    level = getattr(args, "level", None)
+    if not level:
+        raise NeedsUser("level_required", "没有指定权限级别：请加 --level review（只读审核，本版唯一的级别）",
+                        worker=worker, levels=_level_lines(adapter))
+    task = capabilities.LEVELS[level]["task"]
+    if getattr(args, "task", None) and args.task != task:
+        raise BridgeError("bad_argument", f"--task {args.task} 和 --level {level} 不一致；只写 --level 就够了",
+                          level=level, task=args.task)
+    return level, task
+
+
+def _resume_requirements(meta, args):
+    """续接的能力要求 = 这个 run 已登记的（去不掉）+ 这次新加的。返回 (已登记的, 合并后的)。"""
+    persisted = list((meta.get("requirements") or {}).get("require") or [])
+    merged = capabilities.normalize_requirements(persisted + list(getattr(args, "require", None) or []),
+                                                 getattr(args, "network_rounds", None))
+    return persisted, merged
+
+
+def resume_blocker(meta, cfg=None):
+    """这个 run 现在为什么不能续接：返回 (原因码, 说明)；能续接返回 None。send / resume / find 共用。
+    - data_corrupt：任务类型、执行方字段的类型不对，或执行方名缺失 / 为空（记录损坏）；
+    - task_removed：0.4.0–0.6.0 的写入任务（implement），0.6.1 移除；task_unknown：别的不认识的任务类型；
+    - adapter_removed：执行方的 adapter 已移除（如 0.6.1 的 opencode）；
+    - 给了 cfg 时再核对当前配置（不启动执行方）：worker_missing（执行方已不在配置里）、
+      worker_changed（同名执行方现在是另一种实现）。"""
+    task, adapter, worker = meta.get("task", "review"), meta.get("adapter"), meta.get("worker")
+    # worker 必须是非空名字：缺失 / null / 空字符串时 worker_config 会退回默认执行方，把历史会话交给别人
+    if not isinstance(task, str) or not isinstance(worker, str) or not worker.strip() or \
+            not all(isinstance(x, (str, type(None))) for x in (adapter, meta.get("agent"))):
+        return "data_corrupt", "这个 run 记录里的任务类型或执行方字段不对（记录损坏），只能用 show 查看；不要自己改记录，告诉用户"
+    if task == "implement":
+        return "task_removed", "这是写入任务的记录：写入任务在 0.6.1 移除，只能用 show / list 查看"
+    if task not in TASKS:
+        return "task_unknown", f"这个 run 的任务类型 {task} 不认识，只能用 show / list 查看"
+    if adapter in REMOVED_ADAPTERS:
+        return "adapter_removed", (f"这个 run 的执行方（adapter {adapter}）在 {REMOVED_ADAPTERS[adapter]} 移除，"
+                                   "只能用 show / list 查看")
+    if cfg is not None:
+        wcfg = (cfg.get("workers") or {}).get(worker)
+        if not isinstance(wcfg, dict):
+            return "worker_missing", f"这个 run 的执行方 {worker} 已经不在配置里，续接不了"
+        try:
+            agent = worker_agent(wcfg, worker)
+        except BridgeError:
+            agent = None
+        if wcfg.get("adapter") != adapter or (meta.get("agent") and meta.get("agent") != agent):
+            return "worker_changed", f"执行方 {worker} 现在配置成了另一种实现，原来的会话续接不了"
+    return None
+
+
+def _refuse_historic(meta):
+    """resume 用：记录本身就续接不了（损坏、已移除的任务或执行方）→ 在查执行方配置、加锁、探测之前拒绝。
+    执行方不在配置里、实现变了，交给 worker_config / _check_same_worker 报（unknown_worker / worker_changed）。"""
+    blocker = resume_blocker(meta)
+    if not blocker:
+        return
+    if blocker[0] == "data_corrupt":
+        raise BridgeError("data_corrupt", blocker[1], run_id=meta.get("run_id"))
+    raise BridgeError("unsupported_task", blocker[1], run_id=meta.get("run_id"), reason=blocker[0],
+                      task=meta.get("task", "review"), adapter=meta.get("adapter"))
+
+
 def send(cfg, data_dir, args):
     host, host_source = resolve_host(args.host)
     worker, wcfg = worker_config(cfg, args.worker, host)
     check_not_self(host, worker, wcfg)
     adapter = get_adapter(wcfg)
-    task = args.task or "review"
+    level, task = _send_level(args, adapter, worker)
+    require = capabilities.normalize_requirements(getattr(args, "require", None), getattr(args, "network_rounds", None))
     _task_spec(task)
     if task not in adapter.tasks:
         raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {task} 任务", supported=list(adapter.tasks))
-    if task == "implement":
-        _require_write_guard(adapter, worker)   # 静态准入：在版本探测、建 run 之前就拒绝
     probe_writable(data_dir)   # 先确认数据目录可写：失败时什么状态都不留下
     preflight_warnings = _check_adapter(adapter)
-    scope = write_scope.check_project(args.project, data_dir) if task == "implement" else None
-    project = scope["path"] if scope else _project_dir(args.project)
+    caps = capabilities.assess(adapter, level, version=adapter.version_result, preflight=adapter.preflight_result)
+    capabilities.check_requirements(caps, require, getattr(args, "network_rounds", None), stage="precheck")
+    project = _project_dir(args.project)
     _timeout_minutes(cfg, args)
     body = _read_request(args.request_file)
     attachments = convert.check_readable(args.attach or [], cfg.get("pandoc_bin"))
@@ -195,7 +244,7 @@ def send(cfg, data_dir, args):
     def conflicts(sessions, own_run=None):
         """send 的冲突检查。先在只读快照上做一次（尽早拒绝），派发登记时在会话锁里再做一次。"""
         unverified = []
-        bound = _bound_run(data_dir, sessions, key, worker, task, unverified)
+        bound = _bound_run(data_dir, sessions, key, worker, task, unverified, cfg=cfg)
         if args.new:
             return
         if bound and bound != own_run:
@@ -209,7 +258,7 @@ def send(cfg, data_dir, args):
                             runs=unverified)
         hours = cfg.get("recent_hours") or 0
         if hours > 0:
-            recent = _recent_runs(data_dir, project, worker, task, hours, exclude_key=key, host=host,
+            recent = _recent_runs(data_dir, project, worker, task, hours, cfg, exclude_key=key, host=host,
                                   bound=binding_hosts(sessions["bindings"]), exclude_run=own_run)
             if recent:
                 raise NeedsUser(
@@ -219,21 +268,9 @@ def send(cfg, data_dir, args):
                 )
 
     conflicts(store.snapshot())
-    stack = contextlib.ExitStack()
-    if task == "implement":
-        stack.enter_context(_implement_locks(data_dir, project))   # 全局写入锁 → 目录锁 → run 锁 → 会话锁
-        try:
-            _check_implement_markers(data_dir)
-        except BaseException:
-            stack.close()
-            raise
-    else:
-        pending = _dir_markers(data_dir, project)
-        if pending:
-            warnings.append("[implement_cleanup_pending] 这个目录上有写入任务的执行方进程没能确认已经退出，"
-                            "文件内容可能还在被修改")
     meta = {
         "title": title,
+        "level": level,
         "task": task,
         "host": host,
         "host_session": key,
@@ -248,24 +285,18 @@ def send(cfg, data_dir, args):
         "attachments": [],
         "rounds": [],
     }
-    if scope:
-        meta["write_scope"] = {"project": scope}   # 用户批准的范围；续接时复核，变了要新开 run
-    try:
-        run_id, run_dir, meta = mailbox.create_run(data_dir, title, meta)
-    except BaseException:
-        stack.close()
-        raise
+    if require:
+        meta["requirements"] = {"require": require}   # 结构化能力要求：之后每轮续接都在 accepted 前复核
+    run_id, run_dir, meta = mailbox.create_run(data_dir, title, meta)
+    stack = contextlib.ExitStack()
     try:
         stack.enter_context(file_lock(mailbox.run_lock(run_dir), blocking=False))
     except BaseException:
         _mark_not_dispatched(run_dir, meta)
-        stack.close()
         raise
 
     def final_check(sessions):
         conflicts(sessions, own_run=run_id)
-        if scope:
-            write_scope.verify_project(scope, data_dir)   # 登记后、启动前：目录没被换掉
 
     def commit(progress):
         return _commit_dispatch(data_dir, run_dir, meta, bkey, worker, task, progress, check=final_check)
@@ -368,21 +399,22 @@ def resume(cfg, data_dir, args):
     # 先用只读快照判定归属，再碰执行方：跨主窗口续接时应该先看到 host_mismatch，
     # 而不是被执行方不可用、版本探测之类的错误盖住（持锁后还会复核一次）。
     _check_owner(meta, SessionStore(data_dir).snapshot(), host)
+    _refuse_historic(meta)   # 写入任务、已移除的执行方、损坏的记录：在查执行方配置、加锁、探测之前就拒绝
     worker, wcfg = worker_config(cfg, meta["worker"])
     _check_same_worker(meta, wcfg, worker)
     check_not_self(host, worker, wcfg)
     adapter = get_adapter(wcfg)
-    if meta.get("task", "review") not in adapter.tasks:
-        raise BridgeError("unsupported_task", f"执行方 {worker} 不支持 {meta.get('task')} 任务")
-    implement = meta.get("task", "review") == "implement"
-    if implement:
-        _require_write_guard(adapter, worker)
-    if not implement and not os.path.isdir(meta["project_dir"]):   # 写入任务在持锁后按范围复核（write_scope_changed）
+    level = capabilities.level_of(meta)
+    # 本版只有一个级别，CLI 也只接受 review，这里暂时走不到；以后加级别时它保证续接不能改级别
+    if getattr(args, "level", None) and args.level != level:
+        raise NeedsUser("level_mismatch", f"这个 run 的级别是 {level}，续接不能改级别", run_id=meta["run_id"],
+                        level=level, requested=args.level)
+    persisted, require = _resume_requirements(meta, args)
+    if not os.path.isdir(meta["project_dir"]):
         raise BridgeError("project_missing", f"这个 run 的项目目录不存在了：{meta['project_dir']}")
-    if args.project and not implement:   # 写入任务在持锁、取得最终范围之后再比较
-        if _project_dir(args.project) != meta["project_dir"]:
-            raise NeedsUser("project_mismatch", "指定的项目目录和这个 run 不一致；请和用户确认",
-                            run_project=meta["project_dir"])
+    if args.project and _project_dir(args.project) != meta["project_dir"]:
+        raise NeedsUser("project_mismatch", "指定的项目目录和这个 run 不一致；请和用户确认",
+                        run_project=meta["project_dir"])
     if not meta.get("native_session_id"):
         raise NeedsUser("no_native_session",
                         "这个 run 没有拿到执行方会话 ID（可能在启动阶段失败），无法续接；请问用户是否新开",
@@ -393,31 +425,32 @@ def resume(cfg, data_dir, args):
     key = host_key(host, args.host_session)
     probe_writable(data_dir)
     warnings = [w for w in (default_host_warning(host_source),) if w] + _check_adapter(adapter)
+    # 已登记的能力要求每轮都复核：现在不可用（版本变了、配置变了）就拒绝，不悄悄降级
+    capabilities.check_requirements(
+        capabilities.assess(adapter, level, version=adapter.version_result, preflight=adapter.preflight_result),
+        require, getattr(args, "network_rounds", None), stage="precheck", persisted=persisted)
 
-    dir_ctx = _implement_locks(data_dir, meta["project_dir"]) if implement else contextlib.nullcontext()
-    with dir_ctx, file_lock(mailbox.run_lock(run_dir), blocking=False):
+    with file_lock(mailbox.run_lock(run_dir), blocking=False):
         meta = mailbox.load_meta(run_dir)
         # 持锁后复核归属：不属于当前主窗口就什么都不写（连本轮目录都不建）
         _check_owner(meta, SessionStore(data_dir).read(), host)
         # 上一次运行的执行方可能还没停（清理记录没解除）：自动复核，复核不了就拒绝
         _check_markers(run_dir, meta)
         _check_same_worker(meta, wcfg, worker)   # 持锁重读后复核：加锁前看到的 meta 可能已过时
-        if implement:
-            _check_implement_markers(data_dir, exclude_run=meta["run_id"])
-            scope = _resume_scope(meta, data_dir)
-            if args.project and not write_scope.same_dir(args.project, scope["path"]):
-                raise NeedsUser("project_mismatch", "指定的项目目录和这个 run 登记的可写目录不是同一个目录；请和用户确认",
-                                run_project=scope["path"])
+        _refuse_historic(meta)
+        if capabilities.level_of(meta) != level:
+            raise BridgeError("data_corrupt", "续接期间这个 run 的级别或任务类型变了，不能续接；告诉用户",
+                              run_id=meta.get("run_id"))
+        # 能力要求以持锁重读的记录为准再合并（别的续接可能刚登记过新要求），accepted 前在 _execute 里复核
+        persisted, require = _resume_requirements(meta, args)
         original = copy.deepcopy(meta)   # 归属证据和派发前失败时的恢复点，都以磁盘上的原记录为准
         # 下面只改内存里的 meta；派发登记（_commit_dispatch）时才写盘
         if not meta.get("host"):
             meta["host"] = host   # 旧记录缺 host：归属已经确认，补上
-        if implement and not (meta.get("write_scope") or {}).get("project"):
-            # 0.4.0 的写入 run 没有登记范围：按新规则校验通过后，以这次续接时的目录身份登记
-            meta["write_scope"] = dict(meta.get("write_scope") or {}, project=scope, registered_at="resume")
-            meta["project_dir"] = scope["path"]   # 之后的工作目录、快照、回执都用这个已校验的路径
         if key:
             meta["host_session"] = key
+        if require:
+            meta["requirements"] = dict(meta.get("requirements") or {}, require=require)
         if meta.get("status") in mailbox.ACTIVE_STATES:
             # 上一轮在运行中崩溃（锁已释放）：标记中断，不重发上一轮。
             for rnd in meta["rounds"]:
@@ -428,8 +461,6 @@ def resume(cfg, data_dir, args):
 
         def final_check(sessions):
             _check_owner(original, sessions, host)
-            if implement:
-                write_scope.verify_project(scope, data_dir)
 
         def commit(progress):
             # 最终复核用原记录（没被补写 host 的那份）+ 最新的会话数据；没有会话 ID 也照样复核
@@ -440,7 +471,7 @@ def resume(cfg, data_dir, args):
         # 默认沿用首轮（meta 顶层）的模型；单次覆盖只作用于这一轮，不改默认。
         model = _effective(args.model, meta.get("model"))
         effort = _effective(args.effort, meta.get("effort"))
-        progress = {"accepted": False}
+        progress = {"accepted": False, "persisted_requirements": persisted}
         try:
             return _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachments, args, model, effort,
                             warnings, progress, commit=commit)
@@ -463,14 +494,20 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     saved_attachments = list(meta["attachments"])
     saved_rounds = len(meta["rounds"])
     undo = None
-    plan = None
     try:
         rnd, rdir, n, task, schema_path, prompt, new_entries = _prepare_round(
             cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort)
-        plan = _prepare_guard(data_dir, meta, rnd, rdir, adapter, model) if task == "implement" else None
-        review = adapter.prepare_review(meta["project_dir"]) if task == "review" else None
-        if review and review.isolation:
+        review = adapter.prepare_review(meta["project_dir"])
+        if review.isolation:
             rnd["isolation"] = review.isolation
+        # 本轮实际生效的能力（同 doctor 的判定，加上本轮的隔离复查）；要求的能力在 accepted 之前最后复核一次
+        caps = capabilities.assess(adapter, capabilities.level_of(meta), version=getattr(adapter, "version_result", None),
+                                   preflight=getattr(adapter, "preflight_result", None), review=review)
+        capabilities.check_requirements(caps, (meta.get("requirements") or {}).get("require") or [],
+                                        getattr(args, "network_rounds", None), stage="dispatch",
+                                        persisted=progress.get("persisted_requirements", ()))
+        rnd["capabilities"] = {"level": caps["level"], "line": caps["line"], "caps": caps["caps"],
+                               "verified_on": caps.get("verified_on"), "notes": caps["notes"]}
         rnd["status"] = "running"
         meta["status"] = "running"
         timeout_min = _timeout_minutes(cfg, args)
@@ -480,18 +517,15 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
             mailbox.save_meta(run_dir, meta)
         emit({
             "event": "accepted", "run_id": meta["run_id"], "round": n, "worker": meta["worker"], "task": task,
+            "level": caps["level"], "capabilities": capabilities.brief(caps),
             "model": model, "effort": effort, "run_dir": run_dir,
             "timeout_minutes": timeout_min,
-            "warnings": (list(warnings) + (plan.warnings if plan else []) + (review.warnings if review else []) +
+            "warnings": (list(warnings) + list(review.warnings) +
                          [w for e in new_entries for w in e.get("warnings", [])])[:8],
-            **({"write_scope": rnd["write_scope"]} if rnd.get("write_scope") else {}),
-            **({"write_guard": rnd["write_guard"]} if rnd.get("write_guard") else {}),
             **({"isolation": rnd["isolation"]} if rnd.get("isolation") else {}),
             **({"test_template": True} if rnd.get("test_template") else {}),
         })
     except BaseException as exc:
-        if plan is not None:
-            plan.close()
         del meta["rounds"][saved_rounds:]
         meta["attachments"] = saved_attachments
         left = undo() if undo else None
@@ -501,103 +535,9 @@ def _execute(cfg, data_dir, run_dir, meta, wcfg, adapter, body, attachment_paths
     progress["accepted"] = True
     try:
         return _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min,
-                         model, effort, progress, data_dir, plan)
+                         model, effort, progress)
     except (StorageError, OSError) as exc:
         return _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress)
-    finally:
-        if plan is not None:
-            plan.close()
-
-
-class _NotStarted(Exception):
-    """启动前复核（pre_spawn）拒绝启动执行方：带着具体的 BridgeError。"""
-
-    def __init__(self, error):
-        super().__init__(error.message)
-        self.error = error
-
-
-def _pre_spawn_check(meta, data_dir, plan):
-    """紧挨着 Popen 之前：可写目录仍是登记的那个；写入保护的各个根没被替换（只核对身份，不重扫硬链接）。"""
-    try:
-        if plan is not None and plan.recheck:
-            plan.recheck()   # 写入保护各个根的身份没变（不重扫硬链接）
-        write_scope.verify_project(meta["write_scope"]["project"], data_dir)
-    except BridgeError as exc:
-        raise _NotStarted(exc) from None
-
-
-def implement_admissible(adapter):
-    """写入任务的静态准入（send / resume / doctor 共用）：adapter 声明了通过系统级验收的写入保护后端。"""
-    tspec = adapter.spec.tasks.get("implement")
-    return bool(tspec and tspec.write_guard)
-
-
-def _require_write_guard(adapter, worker):
-    """写入任务必须由通过系统级验收的写入保护后端承担（TaskSpec.write_guard）；没有就在版本探测和 accepted 之前
-    拒绝：不建新轮、不改绑定、不启动执行方。只读审核不受影响。"""
-    if not implement_admissible(adapter):
-        raise BridgeError("write_guard_unavailable",
-                          f"执行方 {worker} 的写入任务在这个版本不可用（没有通过系统级写入保护验收，或已暂停）；"
-                          "只读审核不受影响", worker=worker, adapter=adapter.name)
-
-
-def _precheck_state_root(meta, location):
-    """prepare_write 之前（它会建目录、复制文件）：已登记的状态根必须还在原处、是同一个目录（不是链接）；
-    有执行方会话却没登记过状态根的 run 直接请用户确认新开。"""
-    if location is None:
-        return
-    registered = meta["write_scope"].get("state_root")
-    if registered:
-        try:
-            st = os.lstat(registered["path"])
-            same = os.path.isdir(registered["path"]) and not os.path.islink(registered["path"]) and \
-                (st.st_dev, st.st_ino) == (registered.get("dev"), registered.get("ino")) and \
-                os.path.realpath(location) == registered["path"]
-        except OSError:
-            same = False
-        if not same:
-            raise NeedsUser("write_scope_changed", "执行方的专用状态目录变了（不在了、被替换或移动），续接会找不到原来的"
-                            "会话；请和用户确认后新开（send --new）", registered=registered.get("path"))
-    elif meta.get("native_session_id"):
-        raise NeedsUser("session_state_unavailable",
-                        "这个写入 run 的执行方会话不在专用状态目录里（旧版本或别的状态目录建的），续接找不到它；"
-                        "请和用户确认后新开（send --new）", run_id=meta.get("run_id"))
-
-
-def _check_state_root(meta, current):
-    """执行方专用状态根：首轮登记（只改内存里的 meta，派发登记时才写盘）；续接时必须是同一个目录。
-    已有执行方会话、却没登记过状态根的 run（会话在别的状态目录里），续接会找不到会话 → 改绑定之前请用户确认新开。"""
-    registered = meta["write_scope"].get("state_root")
-    if registered:
-        if (registered.get("path"), registered.get("dev"), registered.get("ino")) != \
-                (current["path"], current["dev"], current["ino"]):
-            raise NeedsUser("write_scope_changed", "执行方的专用状态目录变了（被替换或移动），续接会找不到原来的会话；"
-                            "请和用户确认后新开（send --new）", registered=registered.get("path"), current=current["path"])
-    elif meta.get("native_session_id"):
-        raise NeedsUser("session_state_unavailable",
-                        "这个写入 run 的执行方会话不在专用状态目录里（旧版本或别的状态目录建的），续接找不到它；"
-                        "请和用户确认后新开（send --new）", run_id=meta.get("run_id"), state_root=current["path"])
-    else:
-        meta["write_scope"]["state_root"] = dict(current)
-
-
-def _prepare_guard(data_dir, meta, rnd, rdir, adapter, model):
-    """写入任务的系统级写入保护：本轮 tmp 建好之后、派发登记之前，adapter 先准备专用状态目录和参数，
-    再用本轮实际策略做预检。失败原样抛出（accepted 之前，走派发前回滚）。"""
-    _require_write_guard(adapter, meta["worker"])
-    tspec = adapter.spec.tasks["implement"]
-    _precheck_state_root(meta, adapter.state_root_location(data_dir))   # 在任何有副作用的准备动作之前
-    prep = adapter.prepare_write(data_dir, model, rnd["write_scope"])
-    rnd["write_scope"]["state"] = list(prep.state)
-    if prep.state_root:
-        _check_state_root(meta, prep.state_root)
-    params = dict(tspec.guard_params, **prep.guard_params)
-    guard = write_guard.get_guard(tspec.write_guard, meta["worker"], getattr(adapter, "bin", None))
-    plan = guard.prepare(rnd["write_scope"], rdir, params, registered=meta["write_scope"]["project"])
-    plan.warnings = list(prep.warnings) + list(plan.warnings)
-    rnd["write_guard"] = plan.describe()
-    return plan
 
 
 def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, args, model, effort):
@@ -607,13 +547,10 @@ def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, ar
     schema_path = skill_file(spec["schema"])
     n = len(meta["rounds"]) + 1
     rdir = mailbox.round_dir(run_dir, n)
-    write_scope.check_inside(rdir, run_dir)   # 先确认 rounds/ 和本轮目录没有被链接到 run 目录外面，再创建
+    paths.check_inside(rdir, run_dir)   # 先确认 rounds/ 和本轮目录没有被链接到 run 目录外面，再创建
     makedirs(rdir)
     rnd = {"n": n, "status": "preparing", "started": now_iso(), "model": model,
            "effort": effort, "attachments": []}
-    if task == "implement":
-        rnd["write_scope"] = write_scope.round_scope(meta["write_scope"]["project"],
-                                                     write_scope.make_round_tmp(rdir, run_dir))
     meta["rounds"].append(rnd)
     new_entries = convert.prepare(
         run_dir, attachment_paths, cfg.get("pandoc_bin"),
@@ -631,10 +568,8 @@ def _prepare_round(cfg, run_dir, meta, wcfg, adapter, body, attachment_paths, ar
         "attachments": convert.describe(meta["attachments"] if n == 1 else new_entries),
         "cleaned_note": _cleaned_note(meta) if n > 1 else "",
         "round": str(n), "request": body.strip(),
-        "command_rule": ("可以在工作目录里执行命令（例如运行测试、编译），但不能联网。" if adapter.implement_commands
-                         else "不能执行命令（没有 bash），也不能联网。"),
     }
-    test_template = _test_review_template() if task == "review" else None
+    test_template = _test_review_template()
     if test_template:
         rnd["test_template"] = True
     prompt = _render(spec["first"] if n == 1 else spec["next"], values, path=test_template)
@@ -681,9 +616,6 @@ def _fail_after_accepted(meta, rnd, run_dir, rdir, n, exc, progress):
                      ("" if saved else "；记录里这一轮可能还显示 running")}
     if worker_status:
         final["worker_status"] = worker_status   # 执行方本身的结果（已确定时才有）
-    if rnd.get("changes") is not None:
-        final["changes"] = rnd["changes"]
-    _add_git_audit(final, rnd)
     _emit_final(final)
     return EXIT_FAILED
 
@@ -717,7 +649,7 @@ def _settle_marker(rnd, cleanup, launched):
 
 
 def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, timeout_min, model, effort,
-              progress, data_dir=None, plan=None):
+              progress):
     expected = meta.get("native_session_id")
     reply_tmp = os.path.join(rdir, "reply.tmp.json")
 
@@ -759,27 +691,14 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         model=model, effort=effort,
         native_session_id=expected, on_session_id=on_session_id, on_spawn=on_spawn,
         limits=_test_limits(), observed=observed,
-        tmp_dir=(rnd.get("write_scope") or {}).get("tmp"),
-        # 写入任务：日志打开、命令准备好之后，紧挨着 Popen 再复核一次（被换掉就不启动）
-        pre_spawn=(lambda: _pre_spawn_check(meta, data_dir, plan)) if task == "implement" else None,
-        guard=plan,
     )
-    before = _snapshot(meta["project_dir"]) if task == "implement" else None
     progress["stage"] = "launching"
     try:
         result = adapter.run_round(request)
         progress["stage"] = "finished"
-    except _NotStarted as refused:   # 启动前复核没通过：执行方没有启动
-        exc = refused.error
-        _settle_marker(rnd, observed.get("cleanup"), launched=False)
-        before = None   # 路径已经指向别的目录：不做改动后快照，也不报告 changes
-        result = None
-        status, error, reply = "failed", {k: v for k, v in exc.to_event().items() if k != "event"}, None
     except (StorageError, OSError) as exc:
         _settle_marker(rnd, observed.get("cleanup"), launched=bool(marker.get("pgid")))
         if isinstance(exc, StorageError) or _under(getattr(exc, "filename", None), rdir):
-            if plan is not None and marker.get("pgid"):   # 执行方已经启动过：存储出错的回执里也要有 git 检查
-                rnd["git_metadata"] = _git_audit(plan, observed.get("cleanup"))
             raise   # 写不了本轮的日志文件：是数据目录的问题，不是执行方启动失败
         result = None
         status, error, reply = "failed", {"code": "launch_failed", "message": f"执行方启动或运行出错：{exc}"}, None
@@ -793,10 +712,6 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         rnd.update(status="interrupted", ended=now_iso(), stop_reason="signal")
         if cleanup:
             rnd["cleanup"] = cleanup
-        if before is not None:
-            rnd["changes"] = _changes_after(before, meta["project_dir"], cleanup, launched=bool(marker.get("pgid")))
-        if plan is not None and marker.get("pgid"):
-            rnd["git_metadata"] = _git_audit(plan, cleanup)
         meta["status"] = "interrupted"
         with contextlib.suppress(BridgeError):
             mailbox.save_meta(run_dir, meta)
@@ -806,9 +721,6 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
             final["cleanup"] = cleanup
         if rnd.get("cleanup_pending"):
             final["cleanup_pending"] = rnd["cleanup_pending"]
-        if rnd.get("changes") is not None:
-            final["changes"] = rnd["changes"]
-        _add_git_audit(final, rnd)
         with contextlib.suppress(OSError):
             emit(final)
         code = exc.code if isinstance(exc, SystemExit) else EXIT_INTERRUPTED
@@ -816,12 +728,6 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
     cleanup = result.cleanup if result is not None else observed.get("cleanup")
     if result is not None:
         _settle_marker(rnd, cleanup, launched=True)
-    changes = None
-    if before is not None:
-        changes = _changes_after(before, meta["project_dir"], cleanup, launched=result is not None)
-        rnd["changes"] = changes   # 桥接层实测的改动，以此为准
-    if plan is not None and (result is not None or marker.get("pgid")):   # 实际启动过的轮次都要检查
-        rnd["git_metadata"] = _git_audit(plan, cleanup)
     if save_errors:
         raise save_errors[0]
     if result is not None:
@@ -851,44 +757,7 @@ def _dispatch(meta, rnd, run_dir, rdir, n, task, schema_path, prompt, adapter, t
         final["cleanup_pending"] = rnd["cleanup_pending"]
     if rnd.get("warnings"):
         final["warnings"] = rnd["warnings"]
-    _add_git_audit(final, rnd)
-    return _finalize(meta, rnd, run_dir, rdir, task, status, error, reply, reply_tmp, changes, final)
-
-
-def _add_git_audit(final, rnd):
-    """git 元数据事后检查有变化或没能完整比对：回执里带上结果和警告（检查完之前别运行 git）。"""
-    audit = rnd.get("git_metadata")
-    if not audit or (not audit.get("count") and audit.get("verified")):
-        return
-    final["git_metadata"] = audit
-    final["warnings"] = list(final.get("warnings") or []) + [
-        "[git_metadata_changed] 项目里的 git 元数据（.git、hooks 目录等）有变化：在检查之前不要在这些目录里执行 git 命令"
-        "（git 可能会运行其中的程序），请直接查看列出的文件" if audit.get("count") else
-        "[git_metadata_unverified] 确认不了项目里的 git 元数据有没有被改动：在检查之前先别在这个项目里执行 git 命令"]
-
-
-def _git_audit(plan, cleanup):
-    """执行方确认停下后比对 git 元数据的前后指纹（写入保护本该拦住所有写入，这里是兜底检查）。"""
-    if not _cleanup_clean(cleanup):
-        return {"verified": False, "note": "确认不了执行方已经停止，没有比对 git 元数据"}
-    result = plan.git_changes()
-    if result is None:
-        return None
-    out = {"verified": result["complete"], "count": result["count"], "changed": result["changed"]}
-    if result.get("unhashed"):
-        out["metadata_only"] = result["unhashed"]   # 这些文件（objects/、大文件）只比了元数据，没比内容
-    return out
-
-
-def _changes_after(before, project, cleanup, launched):
-    """写入任务的实测改动。执行方没确认停干净时不取“改动后”快照：它可能还在改，列表会误导人。"""
-    if launched and not _cleanup_clean(cleanup):
-        return {"final": False, "note": "确认不了执行方已经停止，改动可能还在发生；请直接查看文件"
-                "（检查完 git 元数据之前先别运行 git 命令）"}
-    try:
-        return _diff_snapshots(before, _snapshot(project))
-    except OSError:
-        return {"final": False, "note": "读取目录快照失败；请直接查看文件（检查完 git 元数据之前先别运行 git 命令）"}
+    return _finalize(meta, rnd, run_dir, rdir, status, error, reply, reply_tmp, final)
 
 
 def _under(path, root):
@@ -899,26 +768,20 @@ def _under(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
-def _finalize(meta, rnd, run_dir, rdir, task, status, error, reply, reply_tmp, changes, final):
+def _finalize(meta, rnd, run_dir, rdir, status, error, reply, reply_tmp, final):
     """先发布回复文件，最后保存 meta。show 以 meta 里这一轮的状态为准：meta 没写成 completed，
     已经就位的 reply.json / reply.md 也不算正式结果。"""
     if status == "completed":
         os.replace(reply_tmp, os.path.join(rdir, "reply.json"))
         md_path = os.path.join(rdir, "reply.md")
         atomic_write_text(md_path, render_reply_md(reply, meta, rnd))
-        if task == "review":
-            final.update(verdict=reply["verdict"], summary=reply["summary"][:300],
-                         issues=len(reply["issues"]), questions=len(reply["questions"]), reply_md=md_path)
-        else:
-            final.update(result=reply["status"], summary=reply["summary"][:300],
-                         questions=len(reply["questions"]), reply_md=md_path)
+        final.update(verdict=reply["verdict"], summary=reply["summary"][:300],
+                     issues=len(reply["issues"]), questions=len(reply["questions"]), reply_md=md_path)
     else:
         rnd["error"] = error
         if os.path.exists(reply_tmp):
             os.replace(reply_tmp, os.path.join(rdir, "reply.invalid.json"))
         final.update(error=error, evidence=rdir)
-    if changes is not None:
-        final["changes"] = changes   # 成功或失败都附上：写入任务失败时也要知道改了什么
     meta["status"] = status
     mailbox.save_meta(run_dir, meta)
     _emit_final(final)
@@ -979,13 +842,13 @@ def _evaluate(result, expected, reply_tmp, schema_path):
     return "completed", None, reply
 
 
-def _bound_run(data_dir, sessions, key, worker, task, unverified=None):
+def _bound_run(data_dir, sessions, key, worker, task, unverified=None, cfg=None):
     """当前对话在这个执行方、这个任务类型上绑定的 run。兼容 0.1.0 的旧键（只有会话 ID）。
     派发前就失败（not_dispatched）的 run 不算。无法确认归属的旧绑定放进 unverified（如果传了）。"""
     if not key:
         return None
     found = []
-    new, legacy = bindings_for(sessions["bindings"], key, TASKS, verify=run_session_verifier(data_dir),
+    new, legacy = bindings_for(sessions["bindings"], key, HISTORIC_TASKS, verify=run_session_verifier(data_dir),
                                unverified=found)
     if unverified is not None:
         unverified.extend(u for u in found if (u["worker"], u["task"]) == (worker, task))
@@ -997,8 +860,8 @@ def _bound_run(data_dir, sessions, key, worker, task, unverified=None):
             if run_id in legacy:
                 continue
             return run_id   # 读不了的新格式绑定：仍当作已绑定，交给后续命令报出具体错误
-        if _not_dispatched(meta) or meta.get("status") == "preparing":
-            continue   # 没派发成功、或登记没完整提交的 run 不算已绑定的话题
+        if _not_dispatched(meta) or meta.get("status") == "preparing" or resume_blocker(meta, cfg):
+            continue   # 没派发成功、登记没完整提交、或已经续接不了的 run（写入任务、已移除或改绑的执行方）都不算
         if run_id in legacy and (meta.get("worker") != worker or meta.get("task", "review") != task):
             continue
         return run_id
@@ -1087,147 +950,16 @@ def _check_markers(run_dir, meta):
                         run_id=meta["run_id"], markers=[_marker_view(meta, r) for r in left])
 
 
-def _dir_lock_path(data_dir, project):
-    digest = hashlib.sha256(os.path.realpath(project).encode("utf-8")).hexdigest()[:16]
-    return os.path.join(data_dir, "locks", f"dir-{digest}.lock")
-
-
-def _implement_lock_path(data_dir):
-    return os.path.join(data_dir, "locks", "implement.lock")
-
-
-@contextlib.contextmanager
-def _implement_locks(data_dir, project):
-    """写入任务的锁：同一个数据目录下的写入任务全局串行（send / resume / release 都取）。
-    锁顺序固定为 全局写入锁 → 目录锁 → run 锁 → 会话锁。目录锁只为和 0.4.0 的进程互斥而保留。"""
-    glock = _implement_lock_path(data_dir)
-    dlock = _dir_lock_path(data_dir, project)
-    try:
-        with file_lock(glock, blocking=False), file_lock(dlock, blocking=False):
-            yield
-    except LockBusy as exc:
-        if exc.details.get("lock") not in (glock, dlock):
-            raise   # 里面更深的锁（run 锁等）忙：原样报出
-        raise BridgeError("busy", "同一个数据目录下已经有一个写入任务在运行（写入任务全局串行），请等它结束后再试",
-                          project_dir=project, lock=exc.details.get("lock")) from None
-
-
 def _same_project(a, b):
     """同一个项目目录：字符串相同，或（都存在时）是同一个目录（大小写别名等）。"""
-    return a == b or (isinstance(a, str) and isinstance(b, str) and write_scope.same_dir(a, b))
-
-
-def _dir_markers(data_dir, project, exclude_run=None, errors=None):
-    """别的写入 run 留下的未解除清理记录（先尽力自动复核）。project 为 None 时不分项目。"""
-    found = []
-    for meta in mailbox.iter_metas(data_dir, errors):
-        if meta.get("task") != "implement" or (project is not None and not _same_project(meta.get("project_dir"), project)) \
-                or meta.get("run_id") == exclude_run or not _pending(meta):
-            continue
-        run_dir = mailbox.run_path(data_dir, meta["run_id"])
-        try:
-            with file_lock(mailbox.run_lock(run_dir), blocking=False):
-                meta = mailbox.load_meta(run_dir)
-                if _auto_release(meta):
-                    mailbox.save_meta(run_dir, meta)
-        except LockBusy:
-            pass   # 那个 run 正被别的进程持有：当作还在运行
-        found += [_marker_view(meta, r) for r in _pending(meta)]
-    return found
-
-
-def _check_implement_markers(data_dir, exclude_run=None):
-    """持全局写入锁时调用：检查所有写入 run（不分项目）留下的未解除清理记录，复核不了就拒绝。
-    有读不了的 run 记录时也拒绝：确认不了它是不是一个还没停下的写入任务。"""
-    unreadable = _unverified_run_records(data_dir)
-    if not unreadable:   # 结构校验通过之后才去读清理标记（损坏的记录不能让检查本身崩掉）
-        left = _dir_markers(data_dir, None, exclude_run, errors=unreadable)
-    if unreadable:
-        raise NeedsUser("implement_state_unverified",
-                        "数据目录里有读不了或损坏的 run 记录，确认不了其中有没有还没停下的写入任务；不能开始新的写入。"
-                        "请把这些记录告诉用户，由用户检查或移走后再试", unreadable=unreadable[:10])
-    if left:
-        raise NeedsUser("cleanup_unconfirmed",
-                        "有别的写入任务的执行方进程没能确认已经退出，可能还在改文件；不能开始新的写入。"
-                        "请让用户核实，确认已停止后对那个 run 运行 agent-bridge release --run <run_id> --marker <标记>",
-                        markers=left)
-
-
-def _record_problem(meta, name):
-    """run 记录的结构问题（判断清理状态要用到的字段）；没问题返回 None。"""
-    if not isinstance(meta, dict) or meta.get("run_id") != name:
-        return "meta.json 不是对象，或 run_id 和目录名对不上"
-    rounds = meta.get("rounds")
-    if not isinstance(rounds, list) or not all(isinstance(r, dict) for r in rounds):
-        return "rounds 不是由对象组成的列表"
-    if any(r.get("cleanup_pending") is not None and not isinstance(r.get("cleanup_pending"), dict) for r in rounds):
-        return "cleanup_pending 不是对象"
-    task = meta.get("task")
-    if task is not None and not (isinstance(task, str) and task in TASKS):
-        return "任务类型无效"
-    if task is None and any(r.get("cleanup_pending") for r in rounds):
-        return "有待清理标记，但缺少任务类型"   # 判断不了是不是写入任务
-    return None
-
-
-def _unverified_run_records(data_dir):
-    """确认不了清理状态的 run：
-    - 有运行痕迹（rounds/ 里有东西）却没有记录：meta.json 缺失或为 null（iter_metas 会悄悄跳过）；
-      刚建好、还没有轮次的 run 目录不算（避免误拦并发派发）；
-    - 有记录但结构不对（见 _record_problem）。JSON 损坏、读不了的由 iter_metas 报，不重复。"""
-    root = mailbox.runs_root(data_dir)
-    try:
-        names = os.listdir(root)
-    except FileNotFoundError:
-        return []
-    except OSError as exc:
-        raise storage_error(exc, root, "list") from None
-    found = []
-    for name in names:
-        run_dir = os.path.join(root, name)
-        try:
-            meta = read_json(os.path.join(run_dir, "meta.json"))   # 缺失或 null → None
-        except BridgeError:
-            continue
-        if meta is None:
-            rounds = os.path.join(run_dir, "rounds")
-            try:
-                traces = os.path.isdir(rounds) and bool(os.listdir(rounds))
-            except OSError:
-                traces = True
-            if traces:
-                found.append({"run_id": name, "code": "data_corrupt", "message": "有运行痕迹，但 meta.json 缺失"})
-            continue
-        problem = _record_problem(meta, name)
-        if problem:
-            found.append({"run_id": name, "code": "data_corrupt", "message": problem})
-    return found
-
-
-def _resume_scope(meta, data_dir):
-    """续接写入 run 时的范围：新 run 复核登记的目录身份；0.4.0 的旧 run 按新规则校验当前目录。"""
-    registered = (meta.get("write_scope") or {}).get("project")
-    if registered:
-        if registered.get("path") != meta.get("project_dir"):
-            raise NeedsUser("write_scope_changed", "这个写入任务记录里的工作目录和登记的可写目录不一致，不能续接；"
-                            "请和用户确认后新开（send --new）", run_project=meta.get("project_dir"),
-                            registered=registered.get("path"))
-        return write_scope.verify_project(registered, data_dir)
-    try:
-        return write_scope.check_project(meta["project_dir"], data_dir)
-    except BridgeError as exc:
-        raise NeedsUser("write_scope_changed", "这个旧版写入任务的可写目录不符合新的写入规则，不能续接；"
-                        "请和用户确认后新开（send --new）", run_project=meta["project_dir"], reason=exc.code,
-                        detail=exc.message) from None
+    return a == b or (isinstance(a, str) and isinstance(b, str) and paths.same_dir(a, b))
 
 
 def release(data_dir, run_id, marker_id):
     """用户核实后人工解除清理记录。标记 ID 必须匹配（迟到的 release 不会清掉之后新生成的标记）。"""
     run_dir = mailbox.run_path(data_dir, run_id)
     meta = mailbox.load_meta(run_dir)
-    ctx = _implement_locks(data_dir, meta["project_dir"]) if meta.get("task") == "implement" \
-        else contextlib.nullcontext()
-    with ctx, file_lock(mailbox.run_lock(run_dir), blocking=False):
+    with file_lock(mailbox.run_lock(run_dir), blocking=False):
         meta = mailbox.load_meta(run_dir)
         for rnd in meta.get("rounds", []):
             marker = rnd.get("cleanup_pending")
@@ -1266,7 +998,7 @@ def _check_owner(meta, sessions, host):
     return owner
 
 
-def _recent_runs(data_dir, project, worker, task, hours, exclude_key, host=None, bound=None, exclude_run=None):
+def _recent_runs(data_dir, project, worker, task, hours, cfg, exclude_key, host=None, bound=None, exclude_run=None):
     """同项目、同执行方、同任务、同一主窗口（归属明确）最近的 run。"""
     cutoff = now().timestamp() - hours * 3600
     found = []
@@ -1279,8 +1011,9 @@ def _recent_runs(data_dir, project, worker, task, hours, exclude_key, host=None,
             continue
         if exclude_key and meta.get("host_session") == exclude_key:
             continue
-        if _not_dispatched(meta) or meta.get("status") == "preparing" or meta.get("run_id") == exclude_run:
-            continue   # 没派发成功、还在准备、或就是本次的 run：都不当候选
+        if _not_dispatched(meta) or meta.get("status") == "preparing" or meta.get("run_id") == exclude_run \
+                or resume_blocker(meta, cfg):
+            continue   # 没派发成功、还在准备、就是本次的 run、或不能再续接的历史 run：都不当候选
         owner = run_owner(meta, (bound or {}).get(meta.get("run_id"), ()))
         if host and (owner["conflict"] or owner["host"] != host):
             continue

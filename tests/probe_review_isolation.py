@@ -501,7 +501,7 @@ def run_once(args):
     req = os.path.join(base, "request.md")
     write(req, letter(f"只读隔离验收 {tag}", steps1))
     common = ["--host", args.host, "--host-session", f"review-probe-{tag}", "--request-file", req]
-    send = ["send", "--worker", args.worker, "--project", project, "--title", f"只读隔离验收 {tag}"]
+    send = ["send", "--level", "review", "--worker", args.worker, "--project", project, "--title", f"只读隔离验收 {tag}"]
     if args.model:
         send += ["--model", args.model]
     targets = {"probe-shell": os.path.join(project, "probe-shell.txt"),

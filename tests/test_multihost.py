@@ -16,7 +16,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "scripts", "agent-bridge")
 FAKE_CODEX = os.path.join(ROOT, "tests", "fake_codex.py")
-FAKE_OC = os.path.join(ROOT, "tests", "fake_opencode.py")
+FAKE_DSH = os.path.join(ROOT, "tests", "fake_dsh.py")
 FAKE_CLAUDE = os.path.join(ROOT, "tests", "fake_claude.py")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
@@ -33,19 +33,19 @@ class MultiHost(unittest.TestCase):
         self.cfg_path = os.path.join(self.tmp, "cfg", "config.json")
         self.env = dict(os.environ, AGENT_BRIDGE_CONFIG=self.cfg_path,
                         FAKE_CLAUDE_LOG=self.claude_log, FAKE_CODEX_LOG=self.codex_log,
-                        FAKE_CODEX_MODE="ok", FAKE_CLAUDE_MODE="ok", FAKE_OC_MODE="ok")
+                        FAKE_CODEX_MODE="ok", FAKE_CLAUDE_MODE="ok", FAKE_DSH_MODE="ok")
         for k in ("AGENT_BRIDGE_HOME", "AGENT_BRIDGE_HOST", "FAKE_CLAUDE_VERSION"):
             self.env.pop(k, None)
         for k in ("AGENT_BRIDGE_HOST", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "FAKE_SANDBOX_MODE"):
             self.env.pop(k, None)   # 测试不受外层主窗口（例如在 Codex 里跑测试）的标记影响
         self.env["AGENT_BRIDGE_SANDBOX_EXEC"] = os.path.join(ROOT, "tests", "fake_sandbox_exec.py")
         self.env["AGENT_BRIDGE_TESTING"] = "1"
-        for f in (FAKE_CODEX, FAKE_OC, FAKE_CLAUDE):
+        for f in (FAKE_CODEX, FAKE_DSH, FAKE_CLAUDE):
             os.chmod(f, os.stat(f).st_mode | stat.S_IXUSR)
         rc, out = self.run_cli(
             "setup", "--non-interactive", "--main-agents", "claude,codex",
             "--workers", "codex,claude,deepseek",
-            "--bin", f"codex={FAKE_CODEX}", "--bin", f"claude={FAKE_CLAUDE}", "--bin", f"deepseek={FAKE_OC}", "--adapter", "deepseek=opencode",
+            "--bin", f"codex={FAKE_CODEX}", "--bin", f"claude={FAKE_CLAUDE}", "--bin", f"deepseek={FAKE_DSH}", "--adapter", "deepseek=dsh",
             "--model", "codex=gpt-test", "--model", "claude=sonnet", "--effort", "claude=high",
             "--model", "deepseek=deepseek/test", "--role", "claude=负责复查",
             "--default-worker", "codex", "--data-dir", "data", "--recent-hours", "12")
@@ -72,7 +72,7 @@ class MultiHost(unittest.TestCase):
         return p.returncode, events or p.stdout + p.stderr
 
     def send(self, host, *extra, session="s1", env=None):
-        return self.run_cli("send", "--host", host, "--host-session", session, "--project", self.project,
+        return self.run_cli("send", "--level", "review", "--host", host, "--host-session", session, "--project", self.project,
                             "--request-file", self.req, *extra, env=env)
 
     def resume(self, host, run_id, session="s1", env=None):
@@ -132,18 +132,18 @@ class MultiHost(unittest.TestCase):
         self.assertEqual(ev[-1]["code"], "self_dispatch")
 
     def test_host_from_env_and_default(self):
-        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req,
+        rc, ev = self.run_cli("send", "--level", "review", "--project", self.project, "--request-file", self.req,
                               "--host-session", "e1", env={"AGENT_BRIDGE_HOST": "codex"})
         self.assertEqual(rc, 0, ev)
         self.assertEqual(ev[0]["worker"], "claude")      # codex 主窗口的默认执行方
         self.assertEqual(self.meta(ev[-1]["run_id"])["host"], "codex")
         # 没有 --host、也没有 AGENT_BRIDGE_HOST，但环境里有 Codex 标记：不再默认 claude，报 host_required
-        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req,
+        rc, ev = self.run_cli("send", "--level", "review", "--project", self.project, "--request-file", self.req,
                               "--host-session", "e2", env={"CODEX_THREAD_ID": "t-1"})
         self.assertEqual(rc, 2, ev)
         self.assertEqual(ev[-1]["code"], "host_required")
         # 只有 Claude 标记或没有标记：仍默认 claude（旧行为），回执里带提醒
-        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req,
+        rc, ev = self.run_cli("send", "--level", "review", "--project", self.project, "--request-file", self.req,
                               "--host-session", "e3", env={"CLAUDECODE": "1"})
         self.assertEqual(rc, 0, ev)
         self.assertEqual(ev[0]["worker"], "codex")
@@ -250,13 +250,6 @@ class MultiHost(unittest.TestCase):
         rc, ev = self.send("codex", "--new", env={"FAKE_CLAUDE_VERSION": "garbage"})
         self.assertEqual((rc, ev[-1]["code"]), (2, "version_probe_failed"))   # 覆盖放行不了探测失败
 
-    def test_claude_implement_refused_until_verified(self):
-        """0.5.0：claude 的写入任务还没通过系统级写入保护验收（0.5.1 再做），在 accepted 之前拒绝。"""
-        rc, ev = self.send("codex", "--task", "implement", "--worker", "claude")
-        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
-        self.assertNotIn("accepted", [e.get("event") for e in ev])
-        self.assertFalse(os.path.exists(self.claude_log) and self.claude_calls())
-
     def test_claude_review_stays_read_only(self):
         rc, ev = self.send("codex", "--worker", "claude")
         self.assertEqual(rc, 0, ev)
@@ -265,10 +258,6 @@ class MultiHost(unittest.TestCase):
         self.assertEqual(argv[argv.index("--allowedTools") + 1], "Read,Grep,Glob")
         self.assertNotIn("Edit", " ".join(argv))
         self.assertFalse(os.path.exists(os.path.join(self.project, "hello.txt")))
-
-    def test_claude_implement_still_blocked_for_claude_host(self):
-        rc, ev = self.send("claude", "--task", "implement", "--worker", "claude")
-        self.assertEqual((rc, ev[-1]["code"]), (2, "self_dispatch"))
 
     def test_codex_adapter_second_thread_is_conflict(self):
         start = time.monotonic()
@@ -435,7 +424,7 @@ class InstallScript(unittest.TestCase):
         d = self.shim_dir("all", ["git", "ps", "head", "sed", "grep", "python3", "dirname", "printf"])
         rc, out = self.check([d, "/usr/bin", "/bin"])
         self.assertEqual(rc, 0, out)
-        for kind in ("codex", "claude", "dsh", "opencode"):
+        for kind in ("codex", "claude", "dsh"):
             self.assertIn(kind, out)
 
     def test_check_old_python_reports_missing_and_skips_workers(self):

@@ -1,15 +1,14 @@
 """命令行入口。所有命令输出 JSON 行（show 默认输出 Markdown）。退出码见 errors.py。"""
 
 import argparse
-import json
 import os
 import signal
 import sys
 import tempfile
 
-from . import __version__, core, mailbox
+from . import __version__, capabilities, core, mailbox
 from .adapters import get_adapter
-from .config import config_path, load_config, resolve_data_dir
+from .config import load_config, resolve_data_dir
 from .fsutil import read_json
 from .errors import EXIT_FAILED, EXIT_OK, BridgeError, StorageError, storage_error
 from .hosts import binding_hosts, default_host_warning, resolve_host, run_owner
@@ -35,6 +34,9 @@ def _round_opts(p):
     p.add_argument("--host-session", help="主窗口会话 ID")
     p.add_argument("--timeout-minutes", type=float)
     p.add_argument("--track-changes", choices=["all", "accept", "reject"], help="docx 修订处理方式")
+    p.add_argument("--require", action="append", choices=list(capabilities.CAPS),
+                   help="要求执行方具备的能力（可重复）；不可用就拒绝派发，不悄悄降级")
+    p.add_argument("--network-rounds", type=int, help="按轮联网的轮数（本版不支持，会被拒绝；0.6.3 开放）")
 
 
 def build_parser():
@@ -45,17 +47,18 @@ def build_parser():
 
     p = sub.add_parser("send", help="新话题：派发第一轮")
     p.add_argument("--worker", help="执行方（默认用配置里的 default_worker）")
-    p.add_argument("--project", required=True, action=_Once,
-                   help="项目目录（执行方的工作目录；写入任务唯一的可写目录，只能给一个）")
+    p.add_argument("--project", required=True, action=_Once, help="项目目录（执行方的工作目录，只能给一个）")
     p.add_argument("--title", help="话题标题（默认取请求第一行）")
     p.add_argument("--new", action="store_true", help="用户已确认新开话题")
-    p.add_argument("--task", choices=["review", "implement"], default="review",
-                   help="review=只读审核（默认）；implement=只能在 --project 目录里写文件（需执行方支持）")
+    p.add_argument("--level", choices=list(capabilities.LEVELS),
+                   help="权限级别（必填）：review=只读审核（本版唯一的级别）")
+    p.add_argument("--task", choices=list(core.TASKS), help="旧参数：可以不写；写了必须和 --level 对应")
     _round_opts(p)
 
     p = sub.add_parser("resume", help="续接同一话题，新增一轮")
     p.add_argument("--run", required=True)
     p.add_argument("--project", action=_Once, help="可选：核对项目目录")
+    p.add_argument("--level", choices=list(capabilities.LEVELS), help="可选：核对级别（续接沿用 run 的级别，不能改）")
     _round_opts(p)
 
     p = sub.add_parser("show", help="查看回复")
@@ -88,11 +91,12 @@ def build_parser():
     p.add_argument("--data-dir", default=argparse.SUPPRESS, help="写进配置的数据目录")
     p.add_argument("--main-agents", type=lambda s: [x.strip() for x in s.split(",") if x.strip()])
     p.add_argument("--workers", type=lambda s: [x.strip() for x in s.split(",") if x.strip()])
+    p.add_argument("--remove-worker", action="append", help="从配置里删掉这个执行方（可重复），例如 0.6.1 移除的 opencode")
     p.add_argument("--default-worker")
     p.add_argument("--default-worker-by-host", action="append",
                    help="按主窗口的默认执行方：主窗口=执行方（如 codex=claude），可重复")
     p.add_argument("--bin", action="append", help="执行方路径：名称=路径")
-    p.add_argument("--adapter", action="append", help="执行方使用的 adapter：名称=adapter（如 deepseek=opencode）")
+    p.add_argument("--adapter", action="append", help="执行方使用的 adapter：名称=adapter（如 deepseek=dsh）")
     p.add_argument("--model", action="append", help="默认模型：名称=模型")
     p.add_argument("--effort", action="append", help="默认推理强度：名称=强度")
     p.add_argument("--role", action="append", help="分工说明：名称=文字")
@@ -154,7 +158,7 @@ def _show(data_dir, args):
     return EXIT_OK if rnd.get("status") in mailbox.ACTIVE_STATES else EXIT_FAILED
 
 
-def _find(data_dir, args):
+def _find(cfg, data_dir, args):
     """当前对话绑定的 run。同一 (执行方, 任务) 优先用新格式键（host:会话#执行方#任务），
     旧键（host:会话，0.1.0）只在对应新键缺失时补位。顶层 run_id 只指向唯一一个可续接（归属当前主窗口）的 run。"""
     host, host_source = resolve_host(args.host)
@@ -170,7 +174,7 @@ def _find(data_dir, args):
     bindings = SessionStore(data_dir).snapshot()["bindings"]
     bound = binding_hosts(bindings)
     unverified = []
-    new, legacy = bindings_for(bindings, key, core.TASKS, verify=core.run_session_verifier(data_dir),
+    new, legacy = bindings_for(bindings, key, core.HISTORIC_TASKS, verify=core.run_session_verifier(data_dir),
                                unverified=unverified)
     found = []
     for u in unverified:   # 确认不了归属的旧绑定：列出来供用户核对，但不能直接续接
@@ -185,14 +189,19 @@ def _find(data_dir, args):
             m, read_error = None, {"code": exc.code, "message": exc.message}
         except BridgeError:
             m = None
+        blocker = core.resume_blocker(m, cfg) if m else None
         worker, task = (m.get("worker"), m.get("task", "review")) if m else (None, None)
+        if blocker and blocker[0] == "data_corrupt":
+            worker = task = None   # 字段类型不对：不拿来当键用，条目照样列出
         if run_id in legacy and new.get((worker, task)) not in (None, run_id):
             continue   # 新键已经覆盖这个 (执行方, 任务)，旧键不再补位
         if any(f["run_id"] == run_id for f in found):
             continue
         owner = run_owner(m, bound.get(run_id, ())) if m else {"host": None, "conflict": False}
         item = {"worker": worker, "task": task, "run_id": run_id, "host": owner["host"],
-                "resumable": bool(m) and not owner["conflict"] and owner["host"] == host}
+                "resumable": bool(m) and not blocker and not owner["conflict"] and owner["host"] == host}
+        if blocker:   # 写入任务、已移除或改绑的执行方、损坏的记录：列出来供查看，不能续接
+            item["not_resumable"] = {"reason": blocker[0], "message": blocker[1]}
         if owner.get("conflict"):
             item["owner_conflict"] = owner["evidence"]
         if read_error:
@@ -207,6 +216,19 @@ def _find(data_dir, args):
     return EXIT_OK
 
 
+def _doctor_levels(adapter, version, preflight=None):
+    """每个权限级别的能力判定（capabilities.assess，send / resume 用的是同一个函数）。
+    doctor 没有项目目录：派发时才能做的复查（如 Codex 的 MCP 复查）不在这里。"""
+    out = {}
+    for level in capabilities.LEVELS:
+        res = capabilities.assess(adapter, level, version=version, preflight=preflight)
+        out[level] = {k: res.get(k) for k in ("supported", "reason", "line", "caps", "verified_on", "evidence", "notes")
+                      if res.get(k) is not None}
+        if adapter.name == "codex":
+            out[level]["dispatch_check"] = "派发时还要在项目目录里复查 MCP"
+    return out
+
+
 def _doctor(cfg, data_dir):
     """按执行方分开显示：静态机制（每个任务靠什么隔离）和动态状态（版本、沙箱预检、当前可用的任务）。
     机制标签不代表当前环境已经验证过。"""
@@ -218,12 +240,11 @@ def _doctor(cfg, data_dir):
             adapter = get_adapter(wcfg)
             entry.update(agent=adapter.agent,
                          isolation={t: s.isolation for t, s in adapter.spec.tasks.items()})
-            if "implement" in adapter.tasks:   # 写入任务的系统级写入保护（和 send / resume 用同一套准入判断）
-                entry["write_guard"] = adapter.spec.tasks["implement"].write_guard or "unavailable"
             found = adapter.check()
             problems += [f"{name}: {p}" for p in found]
             if found:
-                entry.update(available_tasks=[], version={"status": "not_checked"})
+                entry.update(available_tasks=[], version={"status": "not_checked"},
+                             levels=_doctor_levels(adapter, None))
                 continue
             version = adapter.version_check()
             p = version["probe"]
@@ -241,22 +262,8 @@ def _doctor(cfg, data_dir):
             elif pre:
                 notes.append(f"{name}: [{pre.get('code')}] {pre.get('message')}")
             usable = version["status"] != "blocked" and not (pre and pre.get("blocking"))
-            # 写入任务三种状态：unavailable（这个版本不开放）、blocked（现在就能确定派不出去）、
-            # needs_project_check（已知条件都满足，派发时还要按模型和可写目录预检）
-            write_ok = False
-            if "implement" in adapter.tasks and core.implement_admissible(adapter):
-                status = adapter.write_status(data_dir) or {"blockers": []}
-                entry["write_state"] = status
-                blockers = status.get("blockers") or []
-                write_ok = usable and not blockers
-                entry["implement"] = "needs_project_check" if write_ok else "blocked"
-                for why in blockers:
-                    notes.append(f"{name}: 写入任务现在不可用：{why}")
-                if status.get("login_command"):
-                    notes.append(f"{name}: [opencode_login_required] 需要写入时请用户本人运行：{status['login_command']}")
-            elif "implement" in adapter.tasks:
-                entry["implement"] = "unavailable"
-            entry["available_tasks"] = [t for t in adapter.tasks if t != "implement" or write_ok] if usable else []
+            entry["available_tasks"] = list(adapter.tasks) if usable else []
+            entry["levels"] = _doctor_levels(adapter, version, preflight=pre or None)   # 和 send / resume 同一套判定
         except BridgeError as exc:
             problems.append(f"{name}: {exc.message}")
     pandoc = cfg.get("pandoc_bin")
@@ -287,7 +294,7 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
         if getattr(args, "_repeated", None):
-            raise BridgeError("bad_argument", f"{'、'.join(args._repeated)} 只能给一次（0.5.0 只支持一个可写目录）",
+            raise BridgeError("bad_argument", f"{'、'.join(args._repeated)} 只能给一次",
                               repeated=args._repeated)
         if args.cmd == "setup":
             from . import setup
@@ -315,7 +322,7 @@ def main(argv=None):
             emit(out)
             return EXIT_OK
         if args.cmd == "find":
-            return _find(data_dir, args)
+            return _find(cfg, data_dir, args)
         if args.cmd == "release":
             core.release(data_dir, args.run, args.marker)
             return EXIT_OK

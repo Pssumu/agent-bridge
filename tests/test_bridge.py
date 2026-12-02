@@ -19,7 +19,6 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "scripts", "agent-bridge")
 FAKE = os.path.join(ROOT, "tests", "fake_codex.py")
-FAKE_OC = os.path.join(ROOT, "tests", "fake_opencode.py")
 PANDOC = shutil.which("pandoc") or os.path.expanduser("~/.local/bin/pandoc")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 from agent_bridge.errors import BridgeError  # noqa: E402
@@ -67,7 +66,7 @@ class Bridge(unittest.TestCase):
         return p.returncode, events or p.stdout + p.stderr
 
     def send(self, *extra, session="s1", mode=None):
-        return self.run_cli("send", "--project", self.project, "--request-file", self.req,
+        return self.run_cli("send", "--level", "review", "--project", self.project, "--request-file", self.req,
                             "--host-session", session, *extra, mode=mode)
 
     def calls(self):
@@ -138,7 +137,7 @@ class Bridge(unittest.TestCase):
         self.assertIn('web_search="disabled"', ISOLATION_OFF)
 
     def test_codex_review_refuses_when_mcp_cannot_be_disabled(self):
-        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
+        rc, ev = self.run_cli("send", "--level", "review", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
                               env={"FAKE_CODEX_MCP_STUCK": "1"})
         self.assertEqual(rc, 2, ev)
         self.assertEqual((ev[-1]["code"], ev[-1]["servers"]), ("review_isolation_unavailable", ["node_repl", "computer-use"]))
@@ -159,7 +158,7 @@ class Bridge(unittest.TestCase):
     def test_codex_review_without_mcp_servers_still_isolates(self):
         """没有 MCP 服务器时只查一次、不带 mcp_servers 覆盖，其余关闭参数照传。"""
         from agent_bridge.adapters.codex import ISOLATION_OFF
-        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
+        rc, ev = self.run_cli("send", "--level", "review", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
                               env={"FAKE_CODEX_MCP": ""})
         self.assertEqual(rc, 0, ev)
         self.assertEqual(ev[0]["isolation"]["mcp_servers_disabled"], [])
@@ -223,7 +222,7 @@ class Bridge(unittest.TestCase):
         tpl = os.path.join(self.tmp, "probe-preamble.md")
         with open(tpl, "w", encoding="utf-8") as fh:
             fh.write("PROBE-PREAMBLE {{worker}}\n{{request}}\n")
-        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
+        rc, ev = self.run_cli("send", "--level", "review", "--project", self.project, "--request-file", self.req, "--host-session", "s1",
                               env={"AGENT_BRIDGE_TEST_REVIEW_TEMPLATE": tpl})
         self.assertEqual(rc, 0, ev)
         self.assertTrue(ev[0]["test_template"])
@@ -231,7 +230,7 @@ class Bridge(unittest.TestCase):
             self.assertTrue(fh.read().startswith("PROBE-PREAMBLE codex"))
         for flag in ISOLATION_OFF:
             self.assertIn(flag, self.calls()[0]["argv"])
-        rc, ev = self.run_cli("send", "--new", "--project", self.project, "--request-file", self.req,
+        rc, ev = self.run_cli("send", "--level", "review", "--new", "--project", self.project, "--request-file", self.req,
                               "--host-session", "s2",
                               env={"AGENT_BRIDGE_TEST_REVIEW_TEMPLATE": tpl, "AGENT_BRIDGE_TESTING": "0"})
         self.assertEqual(rc, 0, ev)
@@ -374,7 +373,7 @@ class Bridge(unittest.TestCase):
 
     def test_timeout_kills_whole_process_group(self):
         pidfile = os.path.join(self.tmp, "child.pid")
-        rc, ev = self.run_cli("send", "--project", self.project, "--request-file", self.req,
+        rc, ev = self.run_cli("send", "--level", "review", "--project", self.project, "--request-file", self.req,
                               "--timeout-minutes", "0.03", mode="orphan", env={"FAKE_CODEX_CHILD": pidfile})
         self.assertEqual(ev[-1]["status"], "timeout", ev)
         with open(pidfile) as fh:
@@ -400,7 +399,7 @@ class Bridge(unittest.TestCase):
 
     def test_sigterm_ends_with_final_interrupted(self):
         e = dict(self.env, FAKE_CODEX_MODE="timeout")
-        p = subprocess.Popen([sys.executable, CLI, "send", "--project", self.project, "--request-file", self.req],
+        p = subprocess.Popen([sys.executable, CLI, "send", "--level", "review", "--project", self.project, "--request-file", self.req],
                              stdout=subprocess.PIPE, text=True, env=e)
         first = p.stdout.readline()
         self.assertIn('"accepted"', first)
@@ -502,369 +501,16 @@ class Bridge(unittest.TestCase):
         self.assertIn("第一点", text)
         self.assertIn(copy, self.calls()[0]["stdin"])
 
-
-class DeepSeekViaOpenCode(Bridge):
-    """执行方 deepseek，经 opencode adapter。复用 Bridge 的辅助方法，但只跑这里的测试。"""
-
-    def setUp(self):
-        super().setUp()
-        self.oc_log = os.path.join(self.tmp, "oc.log")
-        self.env["FAKE_OC_LOG"] = self.oc_log
-        os.chmod(FAKE_OC, os.stat(FAKE_OC).st_mode | stat.S_IXUSR)
-        rc, ev = self.run_cli("setup", "--non-interactive", "--force", "--workers", "codex,deepseek",
-                              "--bin", f"codex={FAKE}", "--bin", f"deepseek={FAKE_OC}", "--adapter", "deepseek=opencode",
-                              "--model", "deepseek=deepseek/deepseek-v4-pro", "--effort", "deepseek=high",
-                              "--recent-hours", "0")
-        self.assertEqual(rc, 0, ev)
-        # 写入任务：假执行方跑不进真沙箱，用测试专用的直通写入保护；opencode 专用状态根里放一个假的登录文件
-        self.env["AGENT_BRIDGE_TEST_GUARD"] = "passthrough"
-        auth_dir = os.path.join(self.data, "agent-state", "opencode", "data", "opencode")
-        os.makedirs(auth_dir, exist_ok=True)
-        with open(os.path.join(auth_dir, "auth.json"), "w") as fh:
-            fh.write('{"deepseek": {"type": "api", "key": "test-not-a-real-key"}}')
-
-    def oc_calls(self):
-        with open(self.oc_log, encoding="utf-8") as fh:
-            return [json.loads(line) for line in fh]
-
-    def ds(self, *extra, mode="ok"):
-        return self.run_cli("send", "--worker", "deepseek", "--project", self.project,
-                            "--request-file", self.req, *extra, env={"FAKE_OC_MODE": mode})
-
-    def test_send_resume_readonly_agent(self):
-        rc, ev = self.ds()
-        self.assertEqual(rc, 0, ev)
-        self.assertEqual(ev[-1]["verdict"], "approve")
-        run_id, sid = ev[-1]["run_id"], ev[-1]["native_session_id"]
-        call = self.oc_calls()[0]
-        argv = call["argv"]
-        self.assertEqual(argv[argv.index("--agent") + 1], "bridge-review")
-        self.assertEqual(argv[argv.index("-m") + 1], "deepseek/deepseek-v4-pro")
-        self.assertEqual(argv[argv.index("--variant") + 1], "high")
-        self.assertIn("JSON Schema", call["stdin"])
-        perm = json.loads(call["config"])["agent"]["bridge-review"]["permission"]
-        self.assertEqual(perm["*"], "deny")
-        self.assertNotIn("edit", [k for k, v in perm.items() if v == "allow"])
-        rc, ev = self.run_cli("resume", "--run", run_id, "--request-file", self.req, env={"FAKE_OC_MODE": "ok"})
-        self.assertEqual(rc, 0, ev)
-        self.assertEqual(ev[-1]["native_session_id"], sid)
-        argv = self.oc_calls()[1]["argv"]
-        self.assertEqual(argv[argv.index("--session") + 1], sid)
-
-    def test_fenced_json_is_extracted(self):
-        rc, ev = self.ds(mode="fenced")
-        self.assertEqual(rc, 0, ev)
-
-    def test_multiple_fences_pick_valid_json(self):
-        rc, ev = self.ds(mode="two_fences")
-        self.assertEqual(rc, 0, ev)
-
-    def test_prose_reply_fails_validation(self):
-        rc, ev = self.ds(mode="prose")
-        self.assertEqual(rc, 1)
-        self.assertEqual(ev[-1]["error"]["code"], "bad_json")
-
-    def test_not_stopped_is_not_completed(self):
-        rc, ev = self.ds(mode="no_stop")
-        self.assertEqual(rc, 1)
-        self.assertEqual(ev[-1]["error"]["code"], "not_completed")
-
-    def test_implement_task_writes_only_project_and_reports_actual_changes(self):
-        rc, ev = self.ds("--task", "implement")
-        self.assertEqual(rc, 0, ev)
-        self.assertEqual(ev[-1]["result"], "done")
-        self.assertEqual(ev[-1]["changes"]["added"], ["hello.txt"])
-        call = self.oc_calls()[-1]
-        argv = call["argv"]
-        self.assertEqual(argv[argv.index("--agent") + 1], "bridge-implement")
-        perm = json.loads(call["config"])["agent"]["bridge-implement"]["permission"]
-        self.assertEqual(perm["external_directory"], "allow")   # 0.5.0：读不限，写入由 Seatbelt 限制
-        self.assertEqual(perm["bash"], "deny")
-        self.assertEqual(perm["edit"], "allow")
-
-    def test_implement_claim_mismatch_flagged(self):
-        rc, ev = self.ds("--task", "implement", mode="lie")
-        self.assertEqual(rc, 0, ev)
-        with open(ev[-1]["reply_md"], encoding="utf-8") as fh:
-            self.assertIn("与实际不一致", fh.read())
-
-    def test_implement_failure_keeps_changes_and_evidence(self):
-        rc, ev = self.ds("--task", "implement", mode="prose")
-        self.assertEqual(rc, 1, ev)
-        self.assertEqual(ev[-1]["error"]["code"], "bad_json")
-        self.assertIn("evidence", ev[-1])
-        self.assertEqual(ev[-1]["changes"]["added"], ["hello.txt"])
-        self.assertTrue(os.path.exists(os.path.join(ev[-1]["evidence"], "reply.invalid.json")))
-
-    def codex_calls(self):
-        with open(self.log, encoding="utf-8") as fh:
-            return [json.loads(line) for line in fh]
-
-    def test_codex_implement_suspended_in_050(self):
-        """方案 C：codex 自带沙箱拦不住子目录仓库和项目内 hooks 目录，0.5.0 暂停它的写入任务（accepted 之前拒绝）。"""
-        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,
-                              "--request-file", self.req, "--task", "implement")
-        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
-        self.assertNotIn("accepted", [e.get("event") for e in ev])
-        self.assertFalse(os.path.exists(self.log) and self.codex_calls())
-
-    def codex_adapter(self, extra_env=None):
-        from agent_bridge.adapters.codex import CodexAdapter
-        patcher = mock.patch.dict(os.environ, dict(self.env, **(extra_env or {})), clear=True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return CodexAdapter({"adapter": "codex", "bin": FAKE})
-
-    def test_codex_write_args_and_mcp_disabling_kept_for_later(self):
-        """暂停期间保留并测试启动参数和 MCP 关闭逻辑（以后有能禁止写 git 元数据的后端再开放）。"""
-        from agent_bridge.adapters.base import RoundRequest
-        adapter = self.codex_adapter()
-        tmp = os.path.join(self.tmp, "round-tmp")
-        adapter.prepare_write(self.data, None, {"project": self.project, "state": [], "tmp": tmp})
-        listing = [c for c in self.codex_calls() if c.get("mcp_list")]
-        self.assertEqual(len(listing), 2)                     # 读一次、关掉后复查一次
-        req = RoundRequest(prompt="", project_dir=self.project, schema_path="s", reply_tmp="r", stdout_path="o",
-                           stderr_path="e", timeout_s=1, task="implement")
-        run = adapter.build_cmd(req)
-        self.assertEqual(run[run.index("-s") + 1], "workspace-write")
-        self.assertIn(f'sandbox_workspace_write.writable_roots=["{tmp}"]', run)
-        for flag in ("sandbox_workspace_write.exclude_tmpdir_env_var=true", "sandbox_workspace_write.exclude_slash_tmp=true",
-                     "sandbox_workspace_write.network_access=false", "features.plugins=false", "features.apps=false",
-                     "features.hooks=false", 'web_search="disabled"', "notify=[]",
-                     "mcp_servers={node_repl={enabled=false},computer-use={enabled=false}}"):
-            self.assertIn(flag, run)
-        req.native_session_id = "sid"
-        run2 = adapter.build_cmd(req)
-        self.assertIn("resume", run2)
-        self.assertEqual(run2[run2.index("-s") + 1], "workspace-write")
-
-    def test_codex_mcp_that_cannot_be_disabled_refuses(self):
-        adapter = self.codex_adapter({"FAKE_CODEX_MCP_STUCK": "1"})
-        with self.assertRaises(BridgeError) as cm:
-            adapter.prepare_write(self.data, None, {"project": self.project, "state": [], "tmp": "/t"})
-        self.assertEqual((cm.exception.code, cm.exception.details["servers"]),
-                         ("write_guard_unavailable", ["node_repl", "computer-use"]))
-
     def test_codex_odd_server_names_are_quoted(self):
+        """MCP 服务器名作 TOML 键：带点的名字加引号（点路径会指错），裸键能表示的不加。"""
         from agent_bridge.adapters.base import RoundRequest
-        adapter = self.codex_adapter({"FAKE_CODEX_MCP": "a.b,plain"})
-        adapter.prepare_write(self.data, None, {"project": self.project, "state": [], "tmp": "/t"})
-        run = adapter.build_cmd(RoundRequest(prompt="", project_dir=self.project, schema_path="s", reply_tmp="r",
-                                             stdout_path="o", stderr_path="e", timeout_s=1, task="implement"))
-        self.assertIn('mcp_servers={"a.b"={enabled=false},plain={enabled=false}}', run)
-
-    def oc_adapter(self, version="1.19.6"):
-        from types import SimpleNamespace
-        from agent_bridge.adapters.opencode import OpenCodeAdapter
-        adapter = OpenCodeAdapter({"adapter": "opencode", "bin": FAKE_OC})
-        adapter.probe = SimpleNamespace(version=version)
-        return adapter
-
-    def test_opencode_state_dirs_linked_outside_are_refused_untouched(self):
-        outside = os.path.join(self.tmp, "outside")
-        os.makedirs(outside)
-        data = os.path.join(self.tmp, "data2")
-        os.makedirs(data)
-        os.symlink(outside, os.path.join(data, "agent-state"))
-        with self.assertRaises(BridgeError) as cm:
-            self.oc_adapter().prepare_write(data, "deepseek/x", {"tmp": "/t"})
-        self.assertEqual(cm.exception.code, "write_guard_unavailable")
-        self.assertEqual(os.listdir(outside), [])               # 什么都没在外面建
-
-    def test_opencode_auth_file_must_hold_a_deepseek_key(self):
-        auth = os.path.join(self.data, "agent-state", "opencode", "data", "opencode", "auth.json")
-        for text in ("", "not json", "{}", '{"deepseek": {"type": "oauth", "key": "k"}}',
-                     '{"deepseek": {"type": "api", "key": "  "}}', '{"moonshot": {"type": "api", "key": "k"}}'):
-            with self.subTest(text=text):
-                with open(auth, "w") as fh:
-                    fh.write(text)
-                with self.assertRaises(BridgeError) as cm:
-                    self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-                self.assertEqual(cm.exception.code, "opencode_login_required")
-                self.assertNotIn("command", json.dumps(cm.exception.details.get("state_root", "")))
-
-    def test_opencode_write_needs_verified_version_and_no_managed_config(self):
-        from agent_bridge.adapters import opencode
-        with self.assertRaises(BridgeError) as cm:
-            self.oc_adapter("1.19.7").prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-        self.assertEqual(cm.exception.code, "write_guard_unavailable")
-        managed = os.path.join(self.tmp, "managed")
-        os.makedirs(managed)
-        with mock.patch.object(opencode, "MANAGED_CONFIG", (managed,)):
-            with self.assertRaises(BridgeError) as cm:
-                self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-        self.assertEqual(cm.exception.details["managed"], [managed])
-
-    def test_opencode_write_env_drops_inherited_keys_and_config(self):
-        adapter = self.oc_adapter()
-        adapter.prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": "x", "OPENCODE_CONFIG": "/evil.json",
-                                          "SOME_API_TOKEN": "y", "KEEP_ME": "1"}):
-            env = adapter.env()
-        self.assertNotIn("DEEPSEEK_API_KEY", env)
-        self.assertNotIn("SOME_API_TOKEN", env)
-        self.assertNotIn("OPENCODE_CONFIG", env)
-        self.assertEqual(env["KEEP_ME"], "1")
-        self.assertTrue(env["OPENCODE_DB"].endswith(os.path.join("agent-state", "opencode", "db", "opencode.db")))
-
-    def test_opencode_bridge_config_dir_must_stay_empty(self):
-        adapter = self.oc_adapter()
-        adapter.prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-        cfg_dir = os.path.join(os.path.realpath(self.data), "agent-state", "opencode", "bridge-config")
-        self.assertEqual(adapter.env()["XDG_CONFIG_HOME"], cfg_dir)
-        self.assertEqual(sorted(os.listdir(os.path.join(cfg_dir, "opencode"))), [".gitignore", "opencode.jsonc"])
-        cases = [(os.path.join(cfg_dir, "opencode.json"), '{"mcp": {}}', "opencode.json"),
-                 (os.path.join(cfg_dir, "opencode", "plugins.json"), "{}", "opencode/plugins.json")]
-        for path, text, shown in cases:
-            with self.subTest(path=path):
-                with open(path, "w") as fh:
-                    fh.write(text)
-                with self.assertRaises(BridgeError) as cm:
-                    self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-                self.assertEqual(cm.exception.details["entries"], [shown])
-                os.unlink(path)
-        with open(os.path.join(cfg_dir, "opencode", "opencode.jsonc"), "w") as fh:     # 内容被改
-            fh.write('{"mcp": {"x": {"type": "local", "command": ["true"]}}}')
-        with self.assertRaises(BridgeError) as cm:
-            self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-        self.assertIn("opencode/opencode.jsonc（不是本用户的普通文件，或内容不对）", cm.exception.details["entries"])
-
-    def test_opencode_bridge_config_fifo_or_link_refused_quickly(self):
-        adapter = self.oc_adapter()
-        adapter.prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-        target = os.path.join(os.path.realpath(self.data), "agent-state", "opencode", "bridge-config", "opencode",
-                              "opencode.jsonc")
-        for make in (lambda: os.mkfifo(target), lambda: os.symlink("/etc/hosts", target)):
-            os.unlink(target)
-            make()
-            start = time.monotonic()
-            with self.assertRaises(BridgeError) as cm:
-                self.oc_adapter().prepare_write(self.data, "deepseek/x", {"tmp": "/t"})
-            self.assertLess(time.monotonic() - start, 5)
-            self.assertEqual(cm.exception.code, "write_guard_unavailable")
-        os.unlink(target)
-
-    def test_opencode_node_bin_still_on_path(self):
-        from agent_bridge.adapters.opencode import OpenCodeAdapter
-        node_dir = os.path.join(self.tmp, "nodebin")
-        os.makedirs(node_dir)
-        adapter = OpenCodeAdapter({"adapter": "opencode", "bin": FAKE_OC, "node_bin": os.path.join(node_dir, "node")})
-        self.assertTrue(adapter.env_for_version()["PATH"].startswith(node_dir + os.pathsep))
-        self.assertTrue(adapter.env()["PATH"].startswith(node_dir + os.pathsep))
-
-    def test_passthrough_guard_never_applies_to_real_workers(self):
-        from agent_bridge import write_guard
-        with mock.patch.dict(os.environ, {"AGENT_BRIDGE_TESTING": "1", "AGENT_BRIDGE_TEST_GUARD": "passthrough"}):
-            self.assertIsInstance(write_guard.get_guard("seatbelt", "w", "/usr/local/bin/opencode"),
-                                  write_guard.SeatbeltGuard)
-            self.assertIsInstance(write_guard.get_guard("seatbelt", "w", FAKE_OC), write_guard.PassthroughGuard)
-
-    def test_suspended_worker_refused_before_version_probe_and_doctor_agrees(self):
-        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project, "--request-file", self.req,
-                              "--task", "implement", env={"FAKE_CODEX_VERSION": "garbage"})
-        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
-        rc, ev = self.run_cli("doctor")
-        workers = ev[-1]["workers"]
-        self.assertEqual(workers["codex"]["write_guard"], "unavailable")
-        self.assertNotIn("implement", workers["codex"]["available_tasks"])
-        self.assertEqual(workers["deepseek"]["write_guard"], "seatbelt")
-        state = os.path.join(os.path.realpath(self.data), "agent-state", "opencode")
-        self.assertEqual(workers["deepseek"]["write_state"], {"state_root": state, "logged_in": True, "blockers": []})
-        self.assertEqual(workers["deepseek"]["implement"], "needs_project_check")
-        self.assertIn("implement", workers["deepseek"]["available_tasks"])
-        self.assertNotIn("write_state", workers["codex"])
-        self.assertEqual(workers["codex"]["implement"], "unavailable")
-
-    def test_doctor_blocks_implement_without_sandbox_exec(self):
-        from agent_bridge import seatbelt
-        rc, ev = self.run_cli("doctor", env={seatbelt.TEST_SANDBOX_ENV: os.path.join(self.tmp, "no-sandbox-exec")})
-        w = ev[-1]["workers"]["deepseek"]
-        self.assertEqual(w["implement"], "blocked")
-        self.assertNotIn("implement", w["available_tasks"])
-        self.assertTrue(any("Seatbelt" in b for b in w["write_state"]["blockers"]), w)
-
-    def test_doctor_does_not_follow_linked_state_dir(self):
-        """agent-state 被换成指向已登录目录的链接：派发会拒绝，doctor 也要报 blocked，不能说已登录。"""
-        state = os.path.join(self.data, "agent-state")
-        moved = os.path.join(self.tmp, "elsewhere-state")
-        os.rename(state, moved)
-        os.symlink(moved, state)
-        rc, ev = self.run_cli("doctor")
-        w = ev[-1]["workers"]["deepseek"]
-        self.assertEqual(w["implement"], "blocked")
-        self.assertFalse(w["write_state"]["logged_in"])
-        self.assertTrue(any("链接" in b for b in w["write_state"]["blockers"]), w)
-        self.assertNotIn("login_command", w["write_state"])          # 照做可能把凭据写到链接指向的地方
-        self.assertFalse(any("auth login" in n for n in ev[-1]["notes"]), ev[-1]["notes"])
-
-    def test_login_command_quotes_paths_and_uses_configured_binary(self):
-        import shlex
-        from agent_bridge.adapters import opencode
-        argv = shlex.split(opencode.login_command("/data dir/agent-state/opencode", "/opt/my tools/opencode",
-                                                  "/n b/node"))
-        self.assertIn("XDG_DATA_HOME=/data dir/agent-state/opencode/data", argv)
-        self.assertEqual(argv[-5:], ["/opt/my tools/opencode", "auth", "login", "-p", "deepseek"])
-        self.assertTrue(argv[0].startswith("PATH=/n b:"), argv)
-
-    def test_doctor_reports_login_needed_without_creating_state(self):
-        shutil.rmtree(os.path.join(self.data, "agent-state"))
-        rc, ev = self.run_cli("doctor")
-        w = ev[-1]["workers"]["deepseek"]
-        ws = w["write_state"]
-        self.assertFalse(ws["logged_in"])
-        self.assertTrue(ws["login_command"].endswith(" auth login -p deepseek"), ws)
-        self.assertEqual((w["implement"], "implement" in w["available_tasks"]), ("blocked", False))
-        self.assertTrue(ws["blockers"])
-        self.assertTrue(any("opencode_login_required" in n for n in ev[-1]["notes"]), ev[-1]["notes"])
-        self.assertFalse(os.path.exists(os.path.join(self.data, "agent-state")))
-
-    def test_opencode_implement_needs_login_in_state_root(self):
-        os.unlink(os.path.join(self.data, "agent-state", "opencode", "data", "opencode", "auth.json"))
-        rc, ev = self.ds("--task", "implement")
-        self.assertEqual((rc, ev[-1]["code"]), (2, "opencode_login_required"), ev)
-        self.assertTrue(ev[-1]["command"].endswith("fake_opencode.py auth login -p deepseek"), ev[-1])
-
-    def test_opencode_implement_only_for_verified_provider(self):
-        rc, ev = self.ds("--task", "implement", "--model", "moonshot/kimi-k2")
-        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
-
-    def test_opencode_implement_env_and_config(self):
-        rc, ev = self.ds("--task", "implement")
-        self.assertEqual(rc, 0, ev)
-        call = self.oc_calls()[-1]
-        cfg = json.loads(call["config"])
-        self.assertIs(cfg["snapshot"], False)
-        self.assertEqual(cfg["agent"]["bridge-implement"]["permission"]["external_directory"], "allow")
-        self.assertEqual(cfg["agent"]["bridge-implement"]["permission"]["bash"], "deny")
-
-    def test_same_conversation_two_workers(self):
-        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,
-                              "--request-file", self.req, "--host-session", "S")
-        self.assertEqual(rc, 0, ev)
-        rc, ev = self.run_cli("send", "--worker", "deepseek", "--project", self.project, "--task", "implement",
-                              "--request-file", self.req, "--host-session", "S", env={"FAKE_OC_MODE": "ok"})
-        self.assertEqual(rc, 0, ev)
-        rc, ev = self.run_cli("find", "--host-session", "S")
-        self.assertEqual(sorted((r["worker"], r["task"]) for r in ev[0]["runs"]),
-                         [("codex", "review"), ("deepseek", "implement")])
-        rc, ev = self.run_cli("send", "--worker", "codex", "--project", self.project,
-                              "--request-file", self.req, "--host-session", "S")
-        self.assertEqual(rc, 3)
-
-    def test_session_mismatch(self):
-        rc, ev = self.ds()
-        rc, ev = self.run_cli("resume", "--run", ev[-1]["run_id"], "--request-file", self.req,
-                              env={"FAKE_OC_MODE": "mismatch"})
-        self.assertEqual(ev[-1]["error"]["code"], "session_mismatch")
-
-
-def load_tests(loader, tests, pattern):
-    suite = unittest.TestSuite()
-    suite.addTests(loader.loadTestsFromTestCase(Bridge))
-    for name in loader.getTestCaseNames(DeepSeekViaOpenCode):
-        if name in DeepSeekViaOpenCode.__dict__:
-            suite.addTest(DeepSeekViaOpenCode(name))
-    return suite
+        from agent_bridge.adapters.codex import CodexAdapter
+        with mock.patch.dict(os.environ, dict(self.env, FAKE_CODEX_MCP="a.b,plain"), clear=True):
+            adapter = CodexAdapter({"adapter": "codex", "bin": FAKE})
+            adapter.prepare_review(self.project)
+        cmd = adapter.build_cmd(RoundRequest(prompt="", project_dir=self.project, schema_path="s", reply_tmp="r",
+                                             stdout_path="o", stderr_path="e", timeout_s=1))
+        self.assertIn('mcp_servers={"a.b"={enabled=false},plain={enabled=false}}', cmd)
 
 
 if __name__ == "__main__":

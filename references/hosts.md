@@ -26,9 +26,8 @@ Codex 在受限沙箱（如 workspace-write + on-request）里时，下面几步
 |---|---|
 | 写请求文件 | 写到工作区外时需要写权限（放在工作区里可以避免） |
 | `send` / `resume` / `clean` | 写数据目录（会话锁、`sessions.json`、run 目录）；写不进去时报 `data_dir_unwritable`，什么都不派发 |
-| deepseek-oc 写入任务 | 桥接层要给执行方套 Seatbelt（`sandbox-exec`）并在本机起出站代理；主窗口命令已经在 Seatbelt 里时套不上，预检报 `sandbox_unavailable`、不派发。需要用户批准不受沙箱限制地运行 |
 | 派给 codex 执行方 | Codex 执行方要自己套一层只读 Seatbelt；主窗口命令已经在 Seatbelt 里时套不上（实测退出码 71），预检报 `sandbox_unavailable`、不派发。这种情况下 Codex 不会报错，只会在回复里说命令没跑起来，所以只能靠派发前预检 |
-| 启动 claude / opencode | 执行外部程序、联网 |
+| 启动 claude / dsh | 执行外部程序、联网 |
 | Claude 执行方保存会话 | Claude 自己写 `~/.claude/projects/…`（续接要用） |
 | DeepSeek（dsh）执行方启动 | 写 `~/.dsh`（headless 每次启动都会重写 `~/.dsh/profiles/headless/cordis.yml`，并保存会话）；没有写权限时报 `EPERM … cordis.yml`，看起来像配置错误，其实是沙箱拦截 |
 
@@ -36,11 +35,10 @@ Codex 在受限沙箱（如 workspace-write + on-request）里时，下面几步
 
 ## Claude 执行方的隔离（主窗口不是 Claude 时）
 
-Claude 执行方做只读审核和写入任务，靠的是参数组合，不是系统沙箱：
+Claude 执行方做只读审核，靠的是参数组合，不是系统沙箱：
 
 - `--safe-mode`、`--setting-sources ""`、`--strict-mcp-config`：不加载 CLAUDE.md、skills、插件、hooks、MCP（含 claude.ai 连接器）和设置文件。
 - 只读审核：`--tools Read,Grep,Glob` + `--allowedTools Read,Grep,Glob` + `--permission-mode dontAsk`：只能读（可以读项目外的附件副本），不能写、不能执行命令。
-- 写入任务：0.5.0 不开放（报 `write_guard_unavailable`），0.5.1 改为系统级写入保护后再开放。
 - 走订阅登录（不用 `--bare`）。
 
 已实测（claude 2.1.316）：项目 hook、项目 MCP、CLAUDE.md 都不触发；写文件、执行命令被拒；能读项目外文件；续接 ID 不变。
@@ -99,13 +97,12 @@ Codex 执行方的只读审核靠 Codex 自己的只读沙箱（macOS 上是 Sea
 - 网页搜索是服务端托管的工具，本地读不出实际生效的搜索模式：`codex debug prompt-input` 在 disabled / cached / live 三种模式下内容相同，会话记录里没有这一项，截下的模型请求在三种模式下也只有 ID 不同（搜索是服务端按账号挂上的）。所以“搜不了”的证据只能是：派发时传了 `disabled`、两轮都没有任何搜索事件（开始或结束）、模型报告没有这个工具，再加上同配置层只换成 `cached` 的对照组能看到搜索事件。
 - MCP 预检只验证检查那一刻的配置快照。预检之后还要登记 run、输出 accepted，再启动 Codex，这段时间没有固定上限。其间用户配置或受信任的项目配置（`<项目>/.codex/config.toml`）有变化，比如新增了 MCP 服务器，预检就漏查了。Codex 0.172 的 `-c mcp_servers={}` 会和已有配置合并，替换不掉整张表，所以只能按名字逐个关。
 - 服务器下发的托管策略（cloud requirements）本地检测不到。如果你的组织用了这类策略，要自己确认。
-- 写入任务仍不开放（`write_guard_unavailable`），见 backlog。
 
 ## DeepSeek（dsh）执行方的隔离
 
 `deepseek` 默认走 DeepSeek 官方 harness 的 headless 模式（`dsh --profile headless --json`）：
 
-- 只读审核用 read-only 预设（写入任务 0.5.0 不开放，报 `write_guard_unavailable`），并加 `--approval-policy never`（headless 没有批准通道，需要升级的操作直接拒绝）。macOS 上由 Seatbelt 系统沙箱执行：read-only 禁止一切写入；workspace-write 只能写项目目录和系统临时目录。读不受限制。
+- 只读审核用 read-only 预设，并加 `--approval-policy never`（headless 没有批准通道，需要升级的操作直接拒绝）。macOS 上由 Seatbelt 系统沙箱执行：read-only 禁止一切写入，读不受限制。dsh 的沙箱不限制联网，联网工具靠下面的 patch 关掉。
 - 每轮生成一个 patch 覆盖层（在 run 目录的 `rounds/NN/dsh.patch.yml`），关掉执行命令、后台任务、联网搜索和抓取、子 agent、agent-team、workflow / PTC、skills、项目里的 AGENTS.md、MCP 资源，只留文件读写、搜索、工作目录和 todo 工具。
 - 认证：headless 不读桌面版的登录，只读 `DEEPSEEK_API_KEY`（环境变量、`<项目>/.env`、`~/.dsh/.env`）。没有时报 `MISSING_CREDENTIAL`。
 - 只在已验证的版本范围（0.2.x，≥ 0.2.2-rc.5，预发行按语义化版本比较）启用。`allow_unverified_version` 放行的旧版本只用 `DSH_PERMISSION_MODE`，不传命令行开关。
@@ -115,8 +112,3 @@ Codex 执行方的只读审核靠 Codex 自己的只读沙箱（macOS 上是 Sea
 ## 其他宿主
 
 原则相同：显式传 `--host <名字>`；能后台运行就后台运行，结束后读 final 回执；不能后台就前台等待。宿主不支持会话 ID 时省略 `--host-session`，靠对话里记下的 run_id 续接。
-
-## OpenCode（deepseek-oc）执行方
-
-- 只读审核：0.4.0 起只在已实测的 headless 发行线（1.19.x，≥ 1.19.6）启用，靠 OpenCode 的工具权限（不是系统沙箱），不同发行线的权限配置语义可能变化。版本不符报 `version_unverified`；重新实测后可以加 `"allow_unverified_version": true`。
-- 写入任务（0.5.0 起）：桥接层 Seatbelt 系统沙箱 + 出站代理，在专用状态目录 `<数据目录>/agent-state/opencode` 里运行，第一次要用户本人登录（`opencode_login_required`）。只在实测验收过的 1.19.6 / arm64 上启用，`allow_unverified_version` 管不到。边界、实测和已知限制见 `implement.md`。

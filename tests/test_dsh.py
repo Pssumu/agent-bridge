@@ -13,7 +13,6 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "scripts", "agent-bridge")
 FAKE_DSH = os.path.join(ROOT, "tests", "fake_dsh.py")
-FAKE_OC = os.path.join(ROOT, "tests", "fake_opencode.py")
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 from agent_bridge.adapters.dsh import DISABLED_ROWS, build_patch  # noqa: E402
@@ -33,8 +32,7 @@ class Dsh(unittest.TestCase):
             self.env.pop(k, None)   # 测试不受外层主窗口（例如在 Codex 里跑测试）的标记影响
         self.env["AGENT_BRIDGE_SANDBOX_EXEC"] = os.path.join(ROOT, "tests", "fake_sandbox_exec.py")
         self.env["AGENT_BRIDGE_TESTING"] = "1"
-        for f in (FAKE_DSH, FAKE_OC):
-            os.chmod(f, os.stat(f).st_mode | stat.S_IXUSR)
+        os.chmod(FAKE_DSH, os.stat(FAKE_DSH).st_mode | stat.S_IXUSR)
         rc, out = self.run_cli("setup", "--non-interactive", "--workers", "deepseek",
                                "--adapter", "deepseek=dsh", "--bin", f"deepseek={FAKE_DSH}",
                                "--model", "deepseek=deepseek-pro", "--effort", "deepseek=high",
@@ -54,7 +52,7 @@ class Dsh(unittest.TestCase):
         return p.returncode, events or p.stdout + p.stderr
 
     def send(self, *extra, session="s1", env=None):
-        return self.run_cli("send", "--host", "claude", "--host-session", session, "--project", self.project,
+        return self.run_cli("send", "--level", "review", "--host", "claude", "--host-session", session, "--project", self.project,
                             "--request-file", self.req, *extra, env=env)
 
     def calls(self):
@@ -140,14 +138,6 @@ class Dsh(unittest.TestCase):
         rc, ev = self.send("--timeout-minutes", "0.03", env={"FAKE_DSH_MODE": "timeout"})
         self.assertEqual(ev[-1]["status"], "timeout")
 
-    def test_implement_refused_until_verified(self):
-        """0.5.0：dsh 的写入任务还没通过系统级写入保护验收，在 accepted 之前拒绝，不启动执行方。"""
-        before = len(self.calls()) if os.path.exists(self.log) else 0
-        rc, ev = self.send("--task", "implement")
-        self.assertEqual((rc, ev[-1]["code"]), (2, "write_guard_unavailable"), ev)
-        self.assertNotIn("accepted", [e.get("event") for e in ev])
-        self.assertEqual(len(self.calls()) if os.path.exists(self.log) else 0, before)
-
     def test_patch_model_provider_split(self):
         patch = build_patch("openrouter/deepseek-v4", None)
         self.assertIn('provider: "openrouter"', patch)
@@ -156,13 +146,6 @@ class Dsh(unittest.TestCase):
         self.assertEqual(build_patch(None, None).count("disabled: true"), len(DISABLED_ROWS))
 
     def test_default_aliases(self):
-        rc, ev = self.run_cli("setup", "--non-interactive", "--force", "--workers", "deepseek-oc",
-                              "--bin", f"deepseek-oc={FAKE_OC}")
-        self.assertEqual(rc, 0, ev)
-        with open(self.cfg_path, encoding="utf-8") as fh:
-            workers = json.load(fh)["workers"]
-        self.assertEqual(workers["deepseek-oc"]["adapter"], "opencode")
-        self.assertEqual(workers["deepseek"]["adapter"], "dsh")      # 已有的保留
         tmp_cfg = os.path.join(self.tmp, "cfg2", "config.json")
         rc, ev = self.run_cli("setup", "--non-interactive", "--workers", "deepseek", "--bin", f"deepseek={FAKE_DSH}",
                               "--data-dir", "d2", env={"AGENT_BRIDGE_CONFIG": tmp_cfg})
@@ -170,17 +153,18 @@ class Dsh(unittest.TestCase):
         with open(tmp_cfg, encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)["workers"]["deepseek"]["adapter"], "dsh")   # 新装默认走 dsh
 
-    def test_setup_force_does_not_switch_existing_adapter(self):
-        # 已有 opencode 实现的 deepseek：--force 不会因为内置别名改动而换实现
+    def test_setup_force_refuses_a_worker_whose_adapter_was_removed(self):
+        """旧配置里 deepseek 还是 opencode（0.6.1 移除）：setup --force 不会悄悄换成 dsh，而是拒绝并指出怎么删。"""
         with open(self.cfg_path, encoding="utf-8") as fh:
             cfg = json.load(fh)
-        cfg["workers"]["deepseek"].update(adapter="opencode", bin=FAKE_OC)
+        cfg["workers"]["deepseek"].update(adapter="opencode", agent="opencode")
         with open(self.cfg_path, "w", encoding="utf-8") as fh:
             json.dump(cfg, fh)
         rc, ev = self.run_cli("setup", "--non-interactive", "--force", "--workers", "deepseek")
-        self.assertEqual(rc, 0, ev)
+        self.assertEqual((rc, ev[-1]["code"]), (2, "bad_config"), ev)
+        self.assertIn("--remove-worker deepseek", ev[-1]["message"])
         with open(self.cfg_path, encoding="utf-8") as fh:
-            self.assertEqual(json.load(fh)["workers"]["deepseek"]["adapter"], "opencode")
+            self.assertEqual(json.load(fh)["workers"]["deepseek"]["adapter"], "opencode")   # 配置没被改
 
 
 if __name__ == "__main__":

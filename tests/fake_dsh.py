@@ -50,13 +50,7 @@ if mode == "timeout":
 if mode == "late_conflict":
     say({"type": "final", "sessionId": f"session-{uuid.uuid4()}", "reason": {"kind": "completed"}, "text": ""})
     time.sleep(120)
-implement = os.environ.get("DSH_PERMISSION_MODE") == "workspace-write"
-if implement:
-    with open(os.path.join(os.getcwd(), "hello.txt"), "w", encoding="utf-8") as fh:
-        fh.write("hi")
-    reply = {"status": "done", "summary": "写好了", "files_changed": ["hello.txt"], "notes": [], "questions": []}
-else:
-    reply = {"verdict": "approve", "summary": "dsh 测试摘要", "issues": [], "questions": []}
+reply = {"verdict": "approve", "summary": "dsh 测试摘要", "issues": [], "questions": []}
 text = json.dumps(reply, ensure_ascii=False)
 if mode == "fenced":
     text = "结果：\n```json\n" + text + "\n```"

@@ -19,7 +19,6 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CLI = os.path.join(ROOT, "scripts", "agent-bridge")
 FAKE = os.path.join(ROOT, "tests", "fake_script.py")
 REPLY = {"verdict": "approve", "summary": "ok", "issues": [], "questions": []}
-IMPL_REPLY = {"status": "done", "summary": "写好了", "files_changed": [], "notes": [], "questions": []}
 
 
 def j(obj):
@@ -28,12 +27,6 @@ def j(obj):
 
 CODEX_OK = {"lines": [j({"type": "thread.started", "thread_id": "{SID}"}), j({"type": "turn.completed"})],
             "reply": j(REPLY)}
-
-
-def oc_lines(reply):
-    return [j({"type": "step_start", "sessionID": "{SID}", "part": {}}),
-            j({"type": "text", "sessionID": "{SID}", "part": {"text": j(reply)}}),
-            j({"type": "step_finish", "sessionID": "{SID}", "part": {"reason": "stop"}})]
 
 
 class Phase2(unittest.TestCase):
@@ -45,23 +38,17 @@ class Phase2(unittest.TestCase):
         os.chmod(FAKE, os.stat(FAKE).st_mode | stat.S_IXUSR)
         self.env = dict(os.environ, AGENT_BRIDGE_CONFIG=os.path.join(self.tmp, "cfg", "config.json"),
                         AGENT_BRIDGE_TESTING="1", FAKE_SCRIPT_CHILD=self.pidfile,
-                        FAKE_SCRIPT_VERSION="1.19.6",   # opencode 已验证；对 codex 是更新的发行线（放行并提醒）
+                        FAKE_SCRIPT_VERSION="0.172.0",
                         FAKE_SCRIPT_LOG=os.path.join(self.tmp, "calls.log"),
                         AGENT_BRIDGE_SANDBOX_EXEC=os.path.join(ROOT, "tests", "fake_sandbox_exec.py"))
         for k in ("AGENT_BRIDGE_HOME", "AGENT_BRIDGE_HOST", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
                   "FAKE_SANDBOX_MODE", "AGENT_BRIDGE_TEST_LIMITS", "FAKE_SCRIPT_FORCE_SID"):
             self.env.pop(k, None)
-        rc, out = self.cli("setup", "--non-interactive", "--workers", "codex,oc", "--bin", f"codex={FAKE}",
-                           "--bin", f"oc={FAKE}", "--adapter", "oc=opencode", "--default-worker", "codex",
+        rc, out = self.cli("setup", "--non-interactive", "--workers", "codex,cx2", "--bin", f"codex={FAKE}",
+                           "--bin", f"cx2={FAKE}", "--adapter", "cx2=codex", "--default-worker", "codex",
                            "--data-dir", "data", "--recent-hours", "0")
         self.assertEqual(rc, 0, out)
         self.data = os.path.join(self.tmp, "cfg", "data")
-        # 写入任务：假执行方跑不进真沙箱，用测试专用的直通写入保护；opencode 专用状态根里放一个假的登录文件
-        self.env["AGENT_BRIDGE_TEST_GUARD"] = "passthrough"
-        auth_dir = os.path.join(self.data, "agent-state", "opencode", "data", "opencode")
-        os.makedirs(auth_dir, exist_ok=True)
-        with open(os.path.join(auth_dir, "auth.json"), "w") as fh:
-            fh.write('{"deepseek": {"type": "api", "key": "test-not-a-real-key"}}')
         self.req = os.path.join(self.tmp, "req.md")
         with open(self.req, "w", encoding="utf-8") as fh:
             fh.write("# 测试\n\n内容")
@@ -83,13 +70,14 @@ class Phase2(unittest.TestCase):
         self.env["FAKE_SCRIPT"] = path
 
     def cli(self, *args, env=None, timeout=90):
-        p = subprocess.run([sys.executable, CLI, *args], capture_output=True, text=True,
-                           env=dict(self.env, **(env or {})), timeout=timeout)
+        e = dict(self.env, **(env or {}))
+        p = subprocess.run([sys.executable, CLI, *args], capture_output=True, text=True, env=e,
+                           timeout=timeout)
         events = [json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
         return p.returncode, events or p.stdout + p.stderr
 
     def send(self, *extra, session="s1", env=None):
-        return self.cli("send", "--host", "claude", "--project", self.project, "--request-file", self.req,
+        return self.cli("send", "--level", "review", "--host", "claude", "--project", self.project, "--request-file", self.req,
                         "--host-session", session, *extra, env=env)
 
     def resume(self, run_id, session="s1"):
@@ -186,7 +174,7 @@ class Phase2(unittest.TestCase):
                     mock.patch.object(runner, "stop_group",
                                       return_value={"state": "alive", "pgid": 1, "signals": ["TERM", "KILL"]}), \
                     mock.patch("agent_bridge.core.emit", side_effect=out.append):
-                rc = cli.main(["send", "--host", "claude", "--project", self.project, "--request-file", self.req,
+                rc = cli.main(["send", "--level", "review", "--host", "claude", "--project", self.project, "--request-file", self.req,
                                "--host-session", "s1"])
         finally:
             os.environ.clear()
@@ -272,7 +260,7 @@ class Phase2(unittest.TestCase):
 
     def test_sigterm_records_cleanup(self):
         self.script(dict(CODEX_OK, lines=CODEX_OK["lines"][:1], hang=60))
-        p = subprocess.Popen([sys.executable, CLI, "send", "--host", "claude", "--project", self.project,
+        p = subprocess.Popen([sys.executable, CLI, "send", "--level", "review", "--host", "claude", "--project", self.project,
                               "--request-file", self.req, "--host-session", "s1"],
                              stdout=subprocess.PIPE, text=True, env=self.env)
         try:                                     # 断言失败也要停掉 CLI、关闭 stdout 管道（在 tearDown 删目录之前）
@@ -313,7 +301,7 @@ class Phase2(unittest.TestCase):
             with mock.patch.object(core.mailbox, "save_meta", side_effect=save), \
                     mock.patch("agent_bridge.core.emit", side_effect=out.append):
                 with self.assertRaises(SystemExit) as cm:
-                    cli.main(["send", "--host", "claude", "--project", self.project, "--request-file", self.req,
+                    cli.main(["send", "--level", "review", "--host", "claude", "--project", self.project, "--request-file", self.req,
                               "--host-session", "s1"])
         finally:
             os.environ.clear()
@@ -325,58 +313,6 @@ class Phase2(unittest.TestCase):
         self.assertIn(final["cleanup"]["state"], ("gone", "zombies_only"))
         self.assertNotIn("cleanup_pending", final)
         self.assertNotIn("cleanup_pending", self.meta(final["run_id"])["rounds"][0])
-
-    # --- 写入任务的目录锁 ---
-
-    def impl_send(self, session, *extra):
-        return self.cli("send", "--host", "claude", "--worker", "oc", "--task", "implement",
-                        "--project", self.project, "--request-file", self.req, "--host-session", session, *extra)
-
-    def test_implement_dir_lock_busy_while_running(self):
-        self.script({"lines": oc_lines(IMPL_REPLY)[:1], "hang": 8})
-        first = subprocess.Popen([sys.executable, CLI, "send", "--host", "claude", "--worker", "oc", "--task",
-                                  "implement", "--project", self.project, "--request-file", self.req,
-                                  "--host-session", "a"], stdout=subprocess.PIPE, text=True, env=self.env)
-        try:
-            self.assertIn('"accepted"', first.stdout.readline())
-            rc, ev = self.impl_send("b", "--new")
-            self.assertEqual((rc, ev[-1]["code"]), (2, "busy"), ev)
-            self.assertIn("目录", ev[-1]["message"])
-            # 只读审核不受目录锁影响
-            self.script(CODEX_OK)
-            rc, ev = self.send(session="c")
-            self.assertEqual(rc, 0, ev)
-        finally:
-            self._reap(first)                    # 杀掉、回收，并关闭 stdout 管道
-
-    def test_implement_pending_marker_blocks_other_implement_and_warns_review(self):
-        self.script({"lines": oc_lines(IMPL_REPLY), "child": {"setsid": True}})
-        rc, ev = self.impl_send("a")
-        self.assertEqual(rc, 1, ev)
-        final = ev[-1]
-        self.assertEqual(final["changes"]["final"], False)
-        self.assertNotIn("added", final["changes"])
-        run_a = final["run_id"]
-
-        self.script({"lines": oc_lines(IMPL_REPLY)})
-        before = self.calls()
-        for extra in ((), ("--new",)):
-            rc, ev = self.impl_send("b", *extra)
-            self.assertEqual((rc, ev[-1]["code"]), (3, "cleanup_unconfirmed"), ev)
-            self.assertEqual(ev[-1]["markers"][0]["run_id"], run_a)
-        self.assertEqual(self.calls(), before)
-        # 换执行方也绕不过（目录锁按目录，不按执行方）——这里只有 oc 支持写入，用 review 验证提醒
-        self.script(CODEX_OK)
-        rc, ev = self.send(session="c")
-        self.assertEqual(rc, 0, ev)
-        self.assertTrue(any("implement_cleanup_pending" in w for w in ev[0]["warnings"]), ev[0])
-
-        rc, ev = self.cli("release", "--run", run_a, "--marker", final["cleanup_pending"]["id"])
-        self.assertEqual(rc, 0, ev)
-        self.script({"lines": oc_lines(IMPL_REPLY)})
-        rc, ev = self.impl_send("b")
-        self.assertEqual(rc, 0, ev)
-
 
     # --- agent 身份（第 6 步）---
 
@@ -399,33 +335,25 @@ class Phase2(unittest.TestCase):
         with open(self.env["AGENT_BRIDGE_CONFIG"], encoding="utf-8") as fh:
             cfg = json.load(fh)
         self.assertEqual(cfg["workers"]["codex"]["agent"], "codex")
-        self.assertEqual(cfg["workers"]["oc"]["agent"], "opencode")
+        self.assertEqual(cfg["workers"]["cx2"]["agent"], "codex")
 
     def test_unknown_host_falls_back_to_adapter_name(self):
         """未知主窗口按旧规则（主窗口名 == adapter 名）判断：--host dsh 派 dsh 仍被拒。"""
         rc, ev = self.cli("setup", "--non-interactive", "--force", "--workers", "dsh", "--bin", f"dsh={FAKE}")
         self.assertEqual(rc, 0, ev)
-        rc, ev = self.cli("send", "--host", "dsh", "--worker", "dsh", "--project", self.project,
+        rc, ev = self.cli("send", "--level", "review", "--host", "dsh", "--worker", "dsh", "--project", self.project,
                           "--request-file", self.req, "--host-session", "s1")
         self.assertEqual((rc, ev[-1]["code"]), (2, "self_dispatch"), ev)
 
-    def test_kimi_host_may_use_opencode_with_kimi_model(self):
-        """“自己”指同一个 agent 程序：OpenCode 里选 Kimi 模型，程序是 opencode，Kimi 主窗口可以派。"""
-        self.script({"lines": oc_lines(REPLY)})
-        rc, ev = self.cli("send", "--host", "kimi", "--worker", "oc", "--model", "moonshot/kimi-k2",
-                          "--project", self.project, "--request-file", self.req, "--host-session", "s1")
-        self.assertEqual(rc, 0, ev)
-        self.assertEqual(self.meta(ev[-1]["run_id"])["agent"], "opencode")
-
     def test_known_host_compares_agent(self):
-        rc, ev = self.cli("send", "--host", "codex", "--worker", "codex", "--project", self.project,
+        rc, ev = self.cli("send", "--level", "review", "--host", "codex", "--worker", "codex", "--project", self.project,
                           "--request-file", self.req, "--host-session", "s1")
         self.assertEqual((rc, ev[-1]["code"]), (2, "self_dispatch"))
         self.assertEqual(ev[-1]["agent"], "codex")
 
     def test_config_agent_must_match_adapter(self):
-        self.edit_config(lambda c: c["workers"]["oc"].update(agent="claude"))
-        rc, ev = self.cli("send", "--host", "claude", "--worker", "oc", "--project", self.project,
+        self.edit_config(lambda c: c["workers"]["cx2"].update(agent="claude"))
+        rc, ev = self.cli("send", "--level", "review", "--host", "claude", "--worker", "cx2", "--project", self.project,
                           "--request-file", self.req, "--host-session", "s1")
         self.assertEqual((rc, ev[-1]["code"]), (2, "bad_config"), ev)   # 不能靠改配置绕过“不派给自己”
         # setup 也校验没列出的已有执行方
@@ -434,7 +362,7 @@ class Phase2(unittest.TestCase):
 
     def test_legacy_config_without_agent_still_works(self):
         self.edit_config(lambda c: [w.pop("agent", None) for w in c["workers"].values()])
-        rc, ev = self.cli("send", "--host", "codex", "--worker", "codex", "--project", self.project,
+        rc, ev = self.cli("send", "--level", "review", "--host", "codex", "--worker", "codex", "--project", self.project,
                           "--request-file", self.req, "--host-session", "s1")
         self.assertEqual(ev[-1]["code"], "self_dispatch")   # 按 adapter 推断
         rc, ev = self.send()

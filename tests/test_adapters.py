@@ -28,7 +28,6 @@ from agent_bridge.adapters.base import RoundRequest             # noqa: E402
 from agent_bridge.adapters.claude import ClaudeAdapter          # noqa: E402
 from agent_bridge.adapters.codex import CodexAdapter, isolation_args   # noqa: E402
 from agent_bridge.adapters.dsh import DshAdapter                # noqa: E402
-from agent_bridge.adapters.opencode import OpenCodeAdapter      # noqa: E402
 from agent_bridge.config import skill_file                      # noqa: E402
 from agent_bridge.validate import validate                      # noqa: E402
 
@@ -38,8 +37,7 @@ FAKE_REPLAY = os.path.join(TESTS, "fake_replay.py")
 FIXTURES = os.path.join(TESTS, "fixtures")
 SCHEMA = skill_file("schemas", "review.schema.json")
 # 每个 adapter 的专用假 CLI（端到端测试用）
-FAKE_CLIS = {"codex": "fake_codex.py", "claude": "fake_claude.py", "dsh": "fake_dsh.py",
-             "opencode": "fake_opencode.py"}
+FAKE_CLIS = {"codex": "fake_codex.py", "claude": "fake_claude.py", "dsh": "fake_dsh.py"}
 REPLY = {"verdict": "approve", "summary": "ok", "issues": [], "questions": []}
 REPLY_TEXT = json.dumps(REPLY, ensure_ascii=False)
 
@@ -65,19 +63,14 @@ OK_SCRIPTS = {
                       j({"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}}),
                       j({"type": "final", "sessionId": "{SID}", "reason": {"kind": "completed"},
                          "text": REPLY_TEXT})]},
-    "opencode": {"version": "1.19.6",
-                 "lines": [j({"type": "step_start", "sessionID": "{SID}", "part": {}}),
-                           j({"type": "text", "sessionID": "{SID}", "part": {"text": REPLY_TEXT}}),
-                           j({"type": "step_finish", "sessionID": "{SID}", "part": {"reason": "stop"}})]},
 }
 # 每个 adapter 的“会话事件”：用来造冲突
 SESSION_LINE = {
     "codex": lambda sid: j({"type": "thread.started", "thread_id": sid}),
     "claude": lambda sid: j({"type": "assistant", "session_id": sid}),
     "dsh": lambda sid: j({"type": "session", "sessionId": sid}),
-    "opencode": lambda sid: j({"type": "text", "sessionID": sid, "part": {}}),
 }
-CLASSES = {"codex": CodexAdapter, "claude": ClaudeAdapter, "dsh": DshAdapter, "opencode": OpenCodeAdapter}
+CLASSES = {"codex": CodexAdapter, "claude": ClaudeAdapter, "dsh": DshAdapter}
 
 
 class Harness(unittest.TestCase):
@@ -196,8 +189,6 @@ class Characterize(Harness):
             "dsh": {"version": "0.2.2", "lines": [j({"type": "status", "phase": "turn_end",
                                                      "reason": {"kind": "completed"}}),
                                                   j({"type": "final", "text": REPLY_TEXT})]},
-            "opencode": {"lines": [j({"type": "text", "part": {"text": REPLY_TEXT}}),
-                                   j({"type": "step_finish", "part": {"reason": "stop"}})]},
         }
         for kind, script in silent.items():
             with self.subTest(kind):
@@ -223,8 +214,6 @@ class Characterize(Harness):
             "dsh": {"version": "0.2.2", "lines": [j({"type": "session", "sessionId": "{SID}"}),
                                                   j({"type": "final", "sessionId": "{SID}",
                                                      "reason": {"kind": "error"}, "text": REPLY_TEXT})]},
-            "opencode": {"lines": [j({"type": "text", "sessionID": "{SID}", "part": {"text": REPLY_TEXT}}),
-                                   j({"type": "step_finish", "sessionID": "{SID}", "part": {"reason": "length"}})]},
         }
         for kind, script in cases.items():
             with self.subTest(kind):
@@ -293,10 +282,6 @@ class Characterize(Harness):
             ("dsh", "0.2.2", False, "ok"),
             ("dsh", "0.2.2-rc.4", False, "blocked"),            # 预发行按语义化版本比较
             ("dsh", "0.2.1-rc.5", True, "allowed"),
-            ("opencode", "1.19.6", False, "ok"),
-            ("opencode", "1.19.5", False, "blocked"),
-            ("opencode", "1.20.0", False, "blocked"),
-            ("opencode", "2.0.14", True, "allowed"),
         ]
         for kind, text, override, want in cases:
             with self.subTest(kind=kind, version=text, override=override):
@@ -680,7 +665,8 @@ class Registry(unittest.TestCase):
             [self.make(), self.make()],                                              # 重复 ID
             [self.make(setup_aliases={"y": {}}), self.make(id="y")],                 # 别名和 ID 冲突
             [self.make(tasks={"deploy": TaskSpec("sandbox", "f")})],                 # 未知任务
-            [self.make(tasks={"implement": TaskSpec("vibes", "f")})],                # 不认识的隔离机制
+            [self.make(tasks={"implement": TaskSpec("sandbox", "f")})],              # 写入任务 0.6.1 移除，不再是已知任务
+            [self.make(tasks={"review": TaskSpec("vibes", "f")})],                   # 不认识的隔离机制
             [self.make(tasks={"review": TaskSpec("sandbox", "")})],                  # 缺权限启动配置
             [self.make(reply_protocol="guess")],
             [self.make(version_policy=VersionPolicy(floors=("1.0.0", "1.0.5")))],    # 同一发行线两个下限
@@ -693,12 +679,12 @@ class Registry(unittest.TestCase):
 
     def test_builtin_declarations(self):
         from agent_bridge.adapters import SETUP_ALIASES
-        self.assertEqual(SETUP_ALIASES, {"deepseek": "dsh", "deepseek-oc": "opencode"})
+        self.assertEqual(SETUP_ALIASES, {"deepseek": "dsh"})
         for kind, cls in REGISTRY.items():
             for task, tspec in cls.spec.tasks.items():
                 self.assertIn(tspec.isolation, ("sandbox", "tool_permissions"), (kind, task))
         self.assertEqual({k: c.spec.agent for k, c in REGISTRY.items()},
-                         {"codex": "codex", "claude": "claude", "dsh": "deepseek", "opencode": "opencode"})
+                         {"codex": "codex", "claude": "claude", "dsh": "deepseek"})
 
 
 class Contract(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""从执行方回复文本里取 JSON（执行方不强制 schema 时用：OpenCode、dsh）。"""
+"""从执行方回复文本里取 JSON（执行方不强制 schema 时用：dsh）。"""
 
 import json
 import re

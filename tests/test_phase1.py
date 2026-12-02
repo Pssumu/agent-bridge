@@ -87,7 +87,7 @@ class Phase1(unittest.TestCase):
 
     def send(self, *extra, host="claude", session="s1", env=None):
         host_args = ["--host", host] if host else []
-        return self.run_cli("send", *host_args, "--host-session", session, "--project", self.project,
+        return self.run_cli("send", "--level", "review", *host_args, "--host-session", session, "--project", self.project,
                             "--request-file", self.req, *extra, env=env)
 
     def calls(self, log):
@@ -369,7 +369,7 @@ class Phase1(unittest.TestCase):
         old = ev[-1]["run_id"]
         old_value = self.sessions()["bindings"]["claude:s1#codex#review"]
         rc, ev = self.run_inproc(
-            "send", "--host", "claude", "--host-session", "s1", "--project", self.project,
+            "send", "--level", "review", "--host", "claude", "--host-session", "s1", "--project", self.project,
             "--request-file", self.req, "--new",
             patches=[("agent_bridge.core.convert.prepare",
                       {"side_effect": BridgeError("attachment_unreadable", "x")})])
@@ -386,7 +386,7 @@ class Phase1(unittest.TestCase):
     def test_sessions_write_failure_publishes_nothing(self):
         boom = StorageError("data_dir_unwritable", "x", path="sessions.json")
         rc, ev = self.run_inproc(
-            "send", "--host", "claude", "--host-session", "s1", "--project", self.project,
+            "send", "--level", "review", "--host", "claude", "--host-session", "s1", "--project", self.project,
             "--request-file", self.req,
             patches=[("agent_bridge.sessions.atomic_write_json", {"side_effect": boom}),
                      ("agent_bridge.core.atomic_write_json", {"side_effect": boom})])
@@ -530,7 +530,7 @@ class Phase1(unittest.TestCase):
 
     def test_not_dispatched_run_is_not_a_recent_candidate(self):
         self.set_config(recent_hours=12)
-        args = ("send", "--host", "claude", "--project", self.project, "--request-file", self.req)
+        args = ("send", "--level", "review", "--host", "claude", "--project", self.project, "--request-file", self.req)
         rc, ev = self.run_inproc(*args, patches=[self.failing_prepare()])   # 没有会话 ID
         self.assertEqual((rc, ev[-1]["code"]), (2, "attachment_unreadable"))
         rc, ev = self.run_cli(*args)   # 修好后用同一条命令重试：不该被 recent_runs 挡住
@@ -541,7 +541,7 @@ class Phase1(unittest.TestCase):
         rc, ev = self.send()
         original = self.sessions()["bindings"]["claude:s1#codex#review"]
         for _ in range(2):
-            rc, ev = self.run_inproc("send", "--host", "claude", "--host-session", "s1", "--new",
+            rc, ev = self.run_inproc("send", "--level", "review", "--host", "claude", "--host-session", "s1", "--new",
                                      "--project", self.project, "--request-file", self.req,
                                      patches=[self.failing_prepare()])
             self.assertEqual(rc, 2, ev)
@@ -557,7 +557,7 @@ class Phase1(unittest.TestCase):
             if meta.get("status") == "running":
                 raise StorageError("data_dir_unwritable", "x", path=run_dir)
             return real_save(run_dir, meta)
-        rc, ev = self.run_inproc("send", "--host", "claude", "--host-session", "s1", "--new",
+        rc, ev = self.run_inproc("send", "--level", "review", "--host", "claude", "--host-session", "s1", "--new",
                                  "--project", self.project, "--request-file", self.req,
                                  patches=[("agent_bridge.core.mailbox.save_meta", {"side_effect": save})])
         self.assertEqual((rc, ev[-1]["code"]), (2, "data_dir_unwritable"))
@@ -587,7 +587,7 @@ class Phase1(unittest.TestCase):
             if op == fcntl.LOCK_UN:
                 raise OSError(5, "Input/output error")
             return real_flock(fd, op)
-        rc, ev = self.run_inproc("send", "--host", "claude", "--host-session", "s1", "--project", self.project,
+        rc, ev = self.run_inproc("send", "--level", "review", "--host", "claude", "--host-session", "s1", "--project", self.project,
                                  "--request-file", self.req,
                                  patches=[("agent_bridge.fsutil.fcntl.flock", {"side_effect": flock})])
         self.assertEqual(rc, 0, ev)
@@ -622,7 +622,7 @@ class Phase1(unittest.TestCase):
     def test_log_open_failure_says_worker_may_not_have_started(self):
         def boom(req):
             raise PermissionError(13, "Permission denied", req.stdout_path)
-        rc, ev = self.run_inproc("send", "--host", "claude", "--host-session", "s1", "--project", self.project,
+        rc, ev = self.run_inproc("send", "--level", "review", "--host", "claude", "--host-session", "s1", "--project", self.project,
                                  "--request-file", self.req,
                                  patches=[("agent_bridge.adapters.codex.CodexAdapter.run_round",
                                            {"side_effect": boom, "autospec": False})])
@@ -678,10 +678,10 @@ class Phase1(unittest.TestCase):
         self.set_config(recent_hours=12)
 
         def other_session_dispatches():
-            rc, ev = self.run_cli("send", "--host", "claude", "--host-session", "other", "--project",
+            rc, ev = self.run_cli("send", "--level", "review", "--host", "claude", "--host-session", "other", "--project",
                                   self.project, "--request-file", self.req)
             self.assertEqual(rc, 0, ev)
-        rc, ev = self.run_inproc("send", "--host", "claude", "--host-session", "s1", "--project", self.project,
+        rc, ev = self.run_inproc("send", "--level", "review", "--host", "claude", "--host-session", "s1", "--project", self.project,
                                  "--request-file", self.req, patches=[self.wrap_prepare(other_session_dispatches)])
         self.assertEqual((rc, ev[-1]["code"]), (3, "recent_runs"))
         self.assertNotIn("claude:s1#codex#review", self.sessions()["bindings"])
@@ -699,7 +699,7 @@ class Phase1(unittest.TestCase):
             if obj.get("event") == "accepted":
                 raise BrokenPipeError(32, "Broken pipe")
             return real_emit(obj)
-        rc, ev = self.run_inproc("send", "--host", "claude", "--host-session", "s1", "--new",
+        rc, ev = self.run_inproc("send", "--level", "review", "--host", "claude", "--host-session", "s1", "--new",
                                  "--project", self.project, "--request-file", self.req,
                                  patches=[("agent_bridge.core.emit", {"side_effect": emit})])
         self.assertEqual(rc, 2)
@@ -780,7 +780,7 @@ class Phase1(unittest.TestCase):
             if obj.get("event") == "final":
                 raise BrokenPipeError(32, "Broken pipe")
             return real_emit(obj)
-        rc, ev = self.run_inproc("send", "--host", "claude", "--host-session", "s1", "--project", self.project,
+        rc, ev = self.run_inproc("send", "--level", "review", "--host", "claude", "--host-session", "s1", "--project", self.project,
                                  "--request-file", self.req,
                                  patches=[("agent_bridge.core.emit", {"side_effect": emit})])
         self.assertEqual([e["event"] for e in ev], ["accepted"])
@@ -799,7 +799,7 @@ class Phase1(unittest.TestCase):
             if meta.get("status") in ("running", "failed"):   # running 登记和随后的 not_dispatched 补偿都写不进去
                 raise StorageError("data_io_failed", "No space left on device", path=run_dir)
             return real_save(run_dir, meta)
-        rc, ev = self.run_inproc("send", "--host", "claude", "--host-session", "s1", "--project", self.project,
+        rc, ev = self.run_inproc("send", "--level", "review", "--host", "claude", "--host-session", "s1", "--project", self.project,
                                  "--request-file", self.req,
                                  patches=[("agent_bridge.core.mailbox.save_meta", {"side_effect": save})])
         self.assertEqual((rc, ev[-1]["code"]), (2, "data_io_failed"))

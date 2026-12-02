@@ -7,7 +7,7 @@
 - 事件流（NDJSON）：session{sessionId} → status{phase} / text / thinking / tool_call / tool_result → final{text}。
   一轮完成 = 退出码 0 + 最后一个 turn_end（或 final.reason，新版才有）的 reason.kind == "completed"。
   runner 在回合外出错时写 error 事件、没有 final。
-- 只读 / 写入：权限预设。环境变量 DSH_PERMISSION_MODE（read-only / workspace-write）新旧版本都认；
+- 只读：权限预设。环境变量 DSH_PERMISSION_MODE=read-only 新旧版本都认；
   新版本还支持 `--permission-mode` 和 `--approval-policy never`（headless 没有批准通道，never 直接拒绝需要批准的调用）。
   macOS 上 read-only 是 Seatbelt 沙箱：禁止写文件，读不限制（项目外的附件副本也能读），网络不限制。
 - 额外收紧（每轮生成一个 --patch 覆盖层）：关掉 bash / 后台任务、联网搜索和抓取、子 agent、workflow、
@@ -15,7 +15,7 @@
 - 模型：--patch 覆盖 agent-default-model（provider/model/reasoningEffort）；model 写成 "provider/model"，
   不带 provider 时用 deepseek-official。
 - 认证：headless 不读桌面版保存的登录，只读环境变量 DEEPSEEK_API_KEY、<cwd>/.env、$DSH_HOME/.env。
-- 不强制 JSON schema：由桥接层把 schema 写进提示，从 final.text 里取 JSON 再校验（同 OpenCode）。
+- 不强制 JSON schema：由桥接层把 schema 写进提示，从 final.text 里取 JSON 再校验。
 """
 
 import json
@@ -46,7 +46,7 @@ DISABLED_ROWS = (
     "mcp-resources",
     "tool-goal", "goal-round-driver", "command-goal", "goal",  # 自动续跑目标
 )
-MODES = {"review": "read-only", "implement": "workspace-write"}
+MODES = {"review": "read-only"}
 
 
 def _yaml_str(value):
@@ -73,8 +73,7 @@ class DshAdapter(Adapter):
     spec = AdapterSpec(
         id="dsh", agent="deepseek", bin_names=("dsh",), known_locations=(APP_BIN,),
         tasks={"review": TaskSpec("sandbox", "DSH_PERMISSION_MODE=read-only（≥ 0.2.2-rc.5 另加 --permission-mode "
-                                             "read-only --approval-policy never）+ --patch 关掉执行命令、联网、子 agent"),
-               "implement": TaskSpec("sandbox", "DSH_PERMISSION_MODE=workspace-write（同上）+ 同一 --patch")},
+                                             "read-only --approval-policy never）+ --patch 关掉执行命令、联网、子 agent")},
         reply_protocol="text_json",
         # 实测通过：0.2.2-rc.5（2026-11-26）。只认 0.2.x 且不低于它；预发行按语义化版本比较
         version_policy=VersionPolicy(floors=("0.2.2-rc.5",), newer="reject", probe_timeout=60),

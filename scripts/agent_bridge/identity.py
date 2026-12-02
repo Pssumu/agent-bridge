@@ -1,10 +1,10 @@
 """agent 身份：判断“是不是派给自己”、续接时执行方有没有换实现。
 
-- 执行方的规范 agent 来自注册表（adapter 的 spec.agent）：codex → codex、claude → claude、dsh → deepseek、
-  opencode → opencode。配置里可以写 agent，但必须和 adapter 的注册值一致，不能靠改配置绕过检查。
+- 执行方的规范 agent 来自注册表（adapter 的 spec.agent）：codex → codex、claude → claude、dsh → deepseek。
+  配置里可以写 agent，但必须和 adapter 的注册值一致，不能靠改配置绕过检查。
   旧配置没有这个字段：在内存里按 adapter 推断，不回写。
 - 主窗口名用于归属和绑定；已知主窗口（hosts.HOSTS）另有 agent 字段参与身份比较。
-- “自己”= 同一个 agent 程序（实际启动的程序），不是同一个模型：OpenCode 里选 Kimi 模型，程序仍是 opencode。
+- “自己”= 同一个 agent 程序（实际启动的程序），不是同一个模型。
 - 未知主窗口（不在 hosts.HOSTS 里）没有可靠的 agent 字段：主窗口名和执行方的 adapter 名、执行方名、
   规范 agent 名任一相同，都按“派给自己”拒绝（--host dsh / --host deepseek 派 dsh 都会被拦）。
 """

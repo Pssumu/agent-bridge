@@ -7,7 +7,8 @@ import os
 import shutil
 import sys
 
-from .adapters import REGISTRY, SETUP_ALIASES, spec_of
+from . import capabilities
+from .adapters import REGISTRY, REMOVED_ADAPTERS, SETUP_ALIASES, spec_of
 from .adapters.versions import probe as probe_version
 from .config import DEFAULTS, config_path, load_config, resolve_data_dir, save_config
 from .errors import BridgeError, StorageError
@@ -17,8 +18,14 @@ from .identity import is_self, worker_agent
 
 EXTRA_PATHS = ["~/.local/node/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin", "~/.npm-global/bin"]
 # 执行方名字 → adapter 的默认映射（SETUP_ALIASES）来自各 adapter 的 spec.setup_aliases，
-# 如 deepseek → dsh、deepseek-oc → opencode。只影响新加的执行方：已有配置里的执行方保留原来的 adapter。
+# 如 deepseek → dsh。只影响新加的执行方：已有配置里的执行方保留原来的 adapter。
 KNOWN_HOSTS = tuple(HOSTS)
+
+
+def _removed(name, adapter):
+    return BridgeError("bad_config", f"执行方 {name} 的 adapter {adapter} 在 {REMOVED_ADAPTERS[adapter]} 移除了：要么加 "
+                       f"--remove-worker {name} 把它删掉，要么保留这个名字、改绑到现有的 adapter（如 --workers {name} "
+                       f"--adapter {name}=dsh --bin {name}=<路径>）", worker=name, adapter=adapter)
 
 
 def model_prefix(name, adapter):
@@ -60,7 +67,7 @@ def node_for(bin_path):
 
 def detect(models=True):
     """探测本机能当执行方的 agent（按注册表的 bin_names 和 known_locations），以及版本。
-    models=False 时跳过模型发现（opencode 要跑最长 60 秒的 models 命令）。"""
+    models=False 时跳过模型发现。"""
     agents = {}
     for kind, cls in REGISTRY.items():
         spec = cls.spec
@@ -75,6 +82,12 @@ def detect(models=True):
         p = probe_version(path, env, spec.version_policy)
         info["version"] = {"status": p.status, "version": p.version, "reason": p.reason or None,
                            "newer": p.newer}
+        # 版本门槛（能不能派发）和能力证据（doctor 的能力说明）是两回事：证据只认验收时的确切版本
+        entry = capabilities.REGISTRY.get(kind, {}).get("review") or {}
+        info["capability_evidence"] = {"verified_on": entry.get("verified_on"),
+                                       "platforms": list(entry.get("platforms") or ()),
+                                       "arches": list(entry.get("arches") or ()),
+                                       "current": capabilities.evidence_current(kind, p.version)}
         detector = getattr(cls, "detect_models", None)
         if models and detector:
             info["models"], info["default_model"], info["default_effort"] = detector(path)
@@ -150,6 +163,19 @@ def run(args):
         _kv(args.effort, "--effort"), _kv(args.role, "--role")
     explicit_adapters = _kv(getattr(args, "adapter", None), "--adapter")
     prev_workers = dict((existing or {}).get("workers") or {})
+    for name in getattr(args, "remove_worker", None) or []:   # 用户明确要删的执行方（例如 0.6.1 移除的 opencode）
+        if name not in prev_workers:
+            raise BridgeError("bad_argument", f"配置里没有执行方 {name}，删不了", workers=sorted(prev_workers))
+        if name in (args.workers or []):
+            raise BridgeError("bad_argument", f"{name} 同时出现在 --workers 和 --remove-worker 里")
+        prev_workers.pop(name)
+        if cfg.get("default_worker") == name:
+            if not args.default_worker:
+                raise BridgeError("bad_argument", f"{name} 是默认执行方：删掉它时请用 --default-worker 指定新的默认执行方",
+                                  workers=sorted(prev_workers))
+            cfg["default_worker"] = None
+        by_host = cfg.get("default_worker_by_host") or {}
+        cfg["default_worker_by_host"] = {h: w for h, w in by_host.items() if w != name}   # 退回全局默认执行方
 
     if interactive:
         print("agent-bridge 首次部署（回车采用方括号里的默认值）\n")
@@ -192,6 +218,8 @@ def run(args):
         # 显式 --adapter > 已有配置 > 内置别名 > 同名 adapter：改了内置别名也不会悄悄换掉已有执行方的实现
         adapter = explicit_adapters.get(name) or prev.get("adapter") or SETUP_ALIASES.get(name) \
             or (name if name in REGISTRY else None)
+        if adapter in REMOVED_ADAPTERS:
+            raise _removed(name, adapter)
         if adapter not in REGISTRY:
             raise BridgeError("unsupported_worker", f"{name} 暂时不能当执行方",
                               supported=sorted(REGISTRY), aliases=SETUP_ALIASES)
@@ -232,6 +260,8 @@ def run(args):
     if not cfg["workers"]:
         raise BridgeError("no_worker", "没有可用的执行方")
     for name, wcfg in cfg["workers"].items():   # 全部执行方（含没列出的已有执行方）都校验身份
+        if wcfg.get("adapter") in REMOVED_ADAPTERS:
+            raise _removed(name, wcfg["adapter"])
         if wcfg.get("adapter") not in REGISTRY:
             raise BridgeError("bad_config", f"执行方 {name} 的 adapter 不认识：{wcfg.get('adapter')}",
                               supported=sorted(REGISTRY))
